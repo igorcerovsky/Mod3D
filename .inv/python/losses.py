@@ -155,7 +155,8 @@ class CompoundInversionLoss(nn.Module):
                  e_rel=0.05, depth_boost=0.5, halo_boost=3.0, forward_op=None,
                  lambda_nll=0.06, beta_nll=0.5, lambda_coarse=0.20, lambda_amp=0.08,
                  use_v6_losses=False, tversky_alpha=0.35, tversky_beta=0.65, lambda_rho_init=0.10,
-                 lambda_tier=0.20, lambda_peak_amp=None, lambda_focus=None, lambda_coherence=None):
+                 lambda_tier=0.20, lambda_peak_amp=None, lambda_focus=None, lambda_coherence=None,
+                 lambda_keel=None, lambda_denoise=None):
         super().__init__()
         self.lambda_data, self.lambda_ms, self.lambda_cls = lambda_data, lambda_ms, lambda_cls
         self.body_boost, self.e_rel = body_boost, e_rel
@@ -172,10 +173,13 @@ class CompoundInversionLoss(nn.Module):
         self.lambda_peak_amp = None if lambda_peak_amp is None else float(lambda_peak_amp)
         self.lambda_focus = None if lambda_focus is None else float(lambda_focus)
         self.lambda_coherence = None if lambda_coherence is None else float(lambda_coherence)
+        self.lambda_keel = None if lambda_keel is None else float(lambda_keel)
+        self.lambda_denoise = None if lambda_denoise is None else float(lambda_denoise)
         self.forward_op = forward_op
         self.zhdanov = ZhdanovFocusingLoss()
         self._bp_cache = {}
         self._incompat_cache = {}
+        self._xy_cache = {}
 
     def _border_project_2d(self, g: torch.Tensor) -> torch.Tensor:
         """Project out perimeter-fitted affine plane P_BP(g) for detrend-invariant residual loss."""
@@ -208,6 +212,154 @@ class CompoundInversionLoss(nn.Module):
         w_b, phi = cached
         coeffs = F.conv2d(g, w_b)
         return g - (coeffs * phi).sum(dim=1, keepdim=True)
+
+    def _get_xy_flat(self, h: int, w: int, device, dtype):
+        key = (int(h), int(w), str(device), str(dtype))
+        xy = self._xy_cache.get(key)
+        if xy is None:
+            yy, xx = torch.meshgrid(
+                torch.linspace(-1.0, 1.0, h, device=device, dtype=dtype),
+                torch.linspace(-1.0, 1.0, w, device=device, dtype=dtype),
+                indexing="ij",
+            )
+            xy = (xx.reshape(1, 1, h * w), yy.reshape(1, 1, h * w))
+            self._xy_cache[key] = xy
+        return xy
+
+    @staticmethod
+    def _remove_affine_trend(e: torch.Tensor, vm: torch.Tensor, xy=None) -> torch.Tensor:
+        """Project out per-sample least-squares affine plane ``a + b*x + c*y`` over valid stations.
+
+        Centers ``(x, y)`` by their ``vm``-weighted mean — exact in pure on-device FP32 (zero CPU sync,
+        zero float64). Supports multi-channel ``e (B, C, H, W)`` so ``(err, clean)`` share one 2x2 solve.
+        """
+        b, c, h, w = e.shape
+        if xy is None:
+            yy, xx = torch.meshgrid(
+                torch.linspace(-1.0, 1.0, h, device=e.device, dtype=e.dtype),
+                torch.linspace(-1.0, 1.0, w, device=e.device, dtype=e.dtype),
+                indexing="ij",
+            )
+            xf, yf = xx.reshape(1, 1, h * w), yy.reshape(1, 1, h * w)
+        else:
+            xf, yf = xy
+        with torch.no_grad():
+            wv_raw = vm.reshape(b, 1, h * w)
+            wv = wv_raw / wv_raw.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            dx = xf - (wv * xf).sum(dim=-1, keepdim=True)
+            dy = yf - (wv * yf).sum(dim=-1, keepdim=True)
+            sxx = (wv * dx * dx).sum(dim=-1, keepdim=True) + 1e-6
+            syy = (wv * dy * dy).sum(dim=-1, keepdim=True) + 1e-6
+            sxy = (wv * dx * dy).sum(dim=-1, keepdim=True)
+            inv_det = 1.0 / (sxx * syy - sxy * sxy).clamp_min(1e-12)
+            w_dx = wv * dx
+            w_dy = wv * dy
+        ef = e.reshape(b, c, h * w)
+        me = (wv * ef).sum(dim=-1, keepdim=True)
+        de = ef - me
+        r_x = (w_dx * de).sum(dim=-1, keepdim=True)
+        r_y = (w_dy * de).sum(dim=-1, keepdim=True)
+        bx = (syy * r_x - sxy * r_y) * inv_det
+        by = (sxx * r_y - sxy * r_x) * inv_det
+        plane = (me + bx * dx + by * dy).reshape(b, c, h, w)
+        return (e - plane) * vm
+
+    @staticmethod
+    def _asym_centroid_err(zp: torch.Tensor, zt: torch.Tensor) -> torch.Tensor:
+        """Gentle asymmetric depth-centroid error: nudges against shallow bias (1.10 vs 0.95) without deep overshoot."""
+        return 1.10 * F.relu(zt - zp) + 0.95 * F.relu(zp - zt)
+
+    def _compute_keel_centroid_loss(
+        self,
+        m_pred: torch.Tensor,
+        m_true: torch.Tensor,
+        sub_mask: torch.Tensor,
+        fg_mask: torch.Tensor,
+        pos_mask: torch.Tensor,
+        neg_mask: torch.Tensor,
+        d3_pos: torch.Tensor,
+        d3_neg: torch.Tensor,
+        a: torch.Tensor,
+        u_id_masks: torch.Tensor | None = None,
+        u_id_d3: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Sign-separated (+rho / -rho) & per-unit_id asymmetric centroid depth + deep-half keel loss.
+
+        Strictly zero at exact match; uses contiguous ``torch.bmm`` and reuses precomputed 3D dilations.
+        """
+        b, _, d, _, _ = m_true.shape
+        dev, dt = m_pred.device, m_pred.dtype
+        if not bool((fg_mask > 0).any()):
+            return torch.zeros((), device=dev, dtype=dt)
+
+        z_rel = (torch.arange(d, device=dev, dtype=dt) + 0.5) / float(d)
+        z_grid = z_rel.view(1, 1, d, 1, 1)
+
+        sign_cent_acc = torch.zeros(b, device=dev, dtype=dt)
+        sign_keel_acc = torch.zeros(b, device=dev, dtype=dt)
+        sign_cnt = torch.zeros(b, device=dev, dtype=dt)
+
+        for s_mask, d3_s, p_same, sgn_val in (
+            (pos_mask, d3_pos, F.relu(m_pred), 1.0),
+            (neg_mask, d3_neg, F.relu(-m_pred), -1.0),
+        ):
+            has_s = s_mask.flatten(1).sum(1) > 0
+            if not bool(has_s.any()):
+                continue
+            w_t = m_true.abs() * s_mask
+            w_p = p_same * d3_s
+            t_sum = w_t.sum(dim=(1, 2, 3, 4)).clamp_min(1e-6)
+            p_sum = w_p.sum(dim=(1, 2, 3, 4))
+            zt_s = (w_t * z_grid).sum(dim=(1, 2, 3, 4)) / t_sum
+            zp_s = ((w_p * z_grid).sum(dim=(1, 2, 3, 4)) + 1e-3 * zt_s) / (p_sum + 1e-3)
+            c_err_s = torch.where(has_s, self._asym_centroid_err(zp_s, zt_s), torch.zeros_like(zt_s))
+            sign_cent_acc = sign_cent_acc + c_err_s
+            sign_cnt = sign_cnt + has_s.to(dt)
+
+            keel_s = s_mask * (z_grid >= zt_s.view(b, 1, 1, 1, 1)).to(dt)
+            t_abs_n = m_true.abs() / a
+            p_ali_n = F.relu((m_pred / a) * sgn_val)
+            under_k = 0.55 * F.relu(t_abs_n - p_ali_n) + 0.55 * (m_pred / a - m_true / a).abs()
+            k_cnt = keel_s.sum(dim=(1, 2, 3, 4))
+            has_k = k_cnt > 0
+            k_err_s = torch.where(
+                has_k,
+                (under_k * keel_s).sum(dim=(1, 2, 3, 4)) / k_cnt.clamp_min(1.0),
+                torch.zeros_like(k_cnt),
+            )
+            sign_keel_acc = sign_keel_acc + k_err_s
+
+        has_any = sign_cnt > 0
+        l_cent_sign = torch.where(has_any, sign_cent_acc / sign_cnt.clamp_min(1.0), torch.zeros_like(sign_cnt)).mean()
+        l_keel_mass = torch.where(has_any, sign_keel_acc / sign_cnt.clamp_min(1.0), torch.zeros_like(sign_cnt)).mean()
+
+        if u_id_masks is not None and u_id_masks.shape[1] >= 2:
+            with torch.no_grad():
+                u_d3 = u_id_d3 if u_id_d3 is not None else _dilate3d(_dilate3d(u_id_masks, 2), 1)
+                u_zone_flat = (u_d3 * sub_mask * (1.0 - (fg_mask - u_id_masks)).clamp_min(0.0)).flatten(2)
+                u_net = (m_true * u_id_masks).flatten(2).sum(2)
+                u_is_pos = (u_net >= 0).to(dt)
+                present_u = (u_id_masks.flatten(2).sum(2) > 0).to(dt)
+                t_abs_1 = m_true.abs()
+                t_pair = torch.cat([t_abs_1.reshape(b, -1, 1), (t_abs_1 * z_grid).reshape(b, -1, 1)], dim=2)
+                tu_pair = torch.bmm(u_id_masks.flatten(2), t_pair)
+                zt_u = tu_pair[:, :, 1] / tu_pair[:, :, 0].clamp_min(1e-6)
+            p_pos = F.relu(m_pred)
+            p_neg = F.relu(-m_pred)
+            p_pos_pair = torch.cat([p_pos.reshape(b, -1, 1), (p_pos * z_grid).reshape(b, -1, 1)], dim=2)
+            p_neg_pair = torch.cat([p_neg.reshape(b, -1, 1), (p_neg * z_grid).reshape(b, -1, 1)], dim=2)
+            pu_pos = torch.bmm(u_zone_flat, p_pos_pair)
+            pu_neg = torch.bmm(u_zone_flat, p_neg_pair)
+            u_w_pos = u_is_pos.unsqueeze(-1)
+            pu_pair = u_w_pos * pu_pos + (1.0 - u_w_pos) * pu_neg
+            zp_u = (pu_pair[:, :, 1] + 1e-3 * zt_u) / (pu_pair[:, :, 0] + 1e-3)
+            u_err = self._asym_centroid_err(zp_u, zt_u) * present_u
+            l_cent_unit = (u_err.sum(dim=1) / present_u.sum(dim=1).clamp_min(1.0)).mean()
+            l_cent = 0.50 * l_cent_sign + 0.50 * l_cent_unit
+        else:
+            l_cent = l_cent_sign
+
+        return l_cent + 0.35 * l_keel_mass
 
     @staticmethod
     @torch.no_grad()
@@ -509,13 +661,16 @@ class CompoundInversionLoss(nn.Module):
         return 0.50 * l_inst_iou + 0.50 * l_unit_iou
 
     def _unit_and_instance_iou_loss_v6(self, pn, tn, fg_mask, d3, w_z, sub_mask,
-                                       u_masks, u_d3, t_dil3, unit_id=None):
-        """V6 unit_id-aware asymmetric Tversky + smooth unit support IoU (recall-weighted)."""
+                                       u_masks, u_d3, t_dil3, unit_id=None,
+                                       symmetric: bool = False, pre_unit_masks=None, pre_unit_d3=None):
+        """Unit_id-aware Tversky / symmetric Dice + smooth unit support IoU (fast contiguous bmm)."""
         _, _, D, H, W = tn.shape
         kd = 9 if D >= 9 else (D if D % 2 == 1 else max(1, D - 1))
         kh = 9 if H >= 9 else (H if H % 2 == 1 else max(1, H - 1))
         kw = 9 if W >= 9 else (W if W % 2 == 1 else max(1, W - 1))
-        alpha, beta = self.tversky_alpha, self.tversky_beta
+        alpha, beta = (0.5, 0.5) if symmetric else (self.tversky_alpha, self.tversky_beta)
+        iso_alpha, iso_beta = (1.0, 1.0) if symmetric else (alpha, beta)
+        sig_slope = 8.0 if symmetric else 6.0
         with torch.no_grad():
             bg_ref = (
                 (tn.abs() * fg_mask).flatten(1).sum(1) / fg_mask.flatten(1).sum(1).clamp_min(1.0)
@@ -530,15 +685,18 @@ class CompoundInversionLoss(nn.Module):
             w_vol = (1.0 / v_loc.sqrt()) * w_bg_far * w_z
             t_loc = (tn / t_ref_full) * fg_mask
             t_abs_loc = t_loc.abs()
-            t0_sig = torch.sigmoid(pn.new_tensor(-3.0))
-            t1_sig = torch.sigmoid(pn.new_tensor(3.0))
+            t0_sig = torch.sigmoid(pn.new_tensor(-0.5 * sig_slope))
+            t1_sig = torch.sigmoid(pn.new_tensor(0.5 * sig_slope))
             inv_span = 1.0 / (t1_sig - t0_sig)
             u_true = t_abs_loc.clamp(0.0, 1.0)
             a_true_1ch = (
-                0.85 * ((torch.sigmoid(6.0 * (u_true - 0.5)) - t0_sig) * inv_span) + 0.15 * u_true
+                0.85 * ((torch.sigmoid(sig_slope * (u_true - 0.5)) - t0_sig) * inv_span) + 0.15 * u_true
             ).clamp(0.0, 1.0) * fg_mask
 
-            if unit_id is not None and int(unit_id.amax().item()) > 0:
+            if pre_unit_masks is not None:
+                grp_masks = pre_unit_masks
+                grp_d3 = pre_unit_d3 if pre_unit_d3 is not None else _dilate3d(_dilate3d(grp_masks, 2), 1)
+            elif unit_id is not None and int(unit_id.amax().item()) > 0:
                 uid_3d = unit_id[:, 0].long()
                 max_u = min(16, int(uid_3d.amax().item()))
                 grp_masks = (
@@ -546,12 +704,14 @@ class CompoundInversionLoss(nn.Module):
                     .permute(0, 4, 1, 2, 3)
                     .to(pn.dtype)
                 )
-                grp_d3 = _dilate3d(grp_masks, 3)
+                grp_d3 = _dilate3d(_dilate3d(grp_masks, 2), 1)
             else:
                 grp_masks = u_masks
                 grp_d3 = u_d3
             grp_zone = grp_d3 * (1.0 - (fg_mask - grp_masks)).clamp_min(0.0) * sub_mask
             present_u = (grp_masks.flatten(2).sum(2) > 0).to(pn.dtype)
+            gm_w = (grp_masks * w_z).flatten(2)
+            gz_w = (grp_zone * w_z).flatten(2)
 
         p_loc = (pn / t_ref_full) * sub_mask
         p_abs_loc = p_loc.abs()
@@ -568,21 +728,29 @@ class CompoundInversionLoss(nn.Module):
         p_eff = torch.where(fg_mask > 0.5, p_ali_fg, p_abs_loc)
         u_pred = p_eff.clamp(0.0, 1.0)
         a_pred_1ch = (
-            0.85 * ((torch.sigmoid(6.0 * (u_pred - 0.5)) - t0_sig) * inv_span) + 0.15 * u_pred
+            0.85 * ((torch.sigmoid(sig_slope * (u_pred - 0.5)) - t0_sig) * inv_span) + 0.15 * u_pred
         ).clamp(0.0, 1.0) * w_bg_far
         iso_tp_vox = torch.minimum(a_pred_1ch, a_true_1ch)
         iso_fp_vox = F.relu(a_pred_1ch - a_true_1ch)
         iso_fn_vox = F.relu(a_true_1ch - a_pred_1ch)
 
-        u_tp = (tp_vox * grp_masks * w_z).flatten(2).sum(2)
-        u_fp = (fp_vox * grp_zone * w_z).flatten(2).sum(2)
-        u_fn = (fn_vox * grp_masks * w_z).flatten(2).sum(2)
+        b_sz = pn.shape[0]
+        fg4 = torch.cat([
+            tp_vox.reshape(b_sz, -1, 1),
+            fn_vox.reshape(b_sz, -1, 1),
+            iso_tp_vox.reshape(b_sz, -1, 1),
+            iso_fn_vox.reshape(b_sz, -1, 1),
+        ], dim=2)
+        fp2 = torch.cat([
+            fp_vox.reshape(b_sz, -1, 1),
+            iso_fp_vox.reshape(b_sz, -1, 1),
+        ], dim=2)
+        u_fg4 = torch.bmm(gm_w, fg4)
+        u_fp2 = torch.bmm(gz_w, fp2)
+        u_tp, u_fn, iso_tp, iso_fn = u_fg4[:, :, 0], u_fg4[:, :, 1], u_fg4[:, :, 2], u_fg4[:, :, 3]
+        u_fp, iso_fp = u_fp2[:, :, 0], u_fp2[:, :, 1]
         u_tver = (1.0 - (u_tp + 1e-6) / (u_tp + alpha * u_fp + beta * u_fn + 1e-6)).clamp_min(0.0)
-
-        iso_tp = (iso_tp_vox * grp_masks * w_z).flatten(2).sum(2)
-        iso_fp = (iso_fp_vox * grp_zone * w_z).flatten(2).sum(2)
-        iso_fn = (iso_fn_vox * grp_masks * w_z).flatten(2).sum(2)
-        u_iso = (1.0 - (iso_tp + 1e-6) / (iso_tp + alpha * iso_fp + beta * iso_fn + 1e-6)).clamp_min(0.0)
+        u_iso = (1.0 - (iso_tp + 1e-6) / (iso_tp + iso_alpha * iso_fp + iso_beta * iso_fn + 1e-6)).clamp_min(0.0)
 
         u_comb = (0.5 * u_tver + 0.5 * u_iso) * present_u
         l_unit_iou = (u_comb.sum(1) / present_u.sum(1).clamp_min(1.0)).mean()
@@ -590,6 +758,7 @@ class CompoundInversionLoss(nn.Module):
 
     def forward(self, m_pred, m_true, d_clean=None, z_obs=None, aux=None, unit_id=None):
         force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
+        is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
         is_v9 = bool(aux is not None and aux.get("is_v9", False))
         is_v7 = bool(aux is not None and aux.get("is_v7", False))
         is_v6 = False if (force_v3_loss or is_v9) else bool(
@@ -598,6 +767,7 @@ class CompoundInversionLoss(nn.Module):
             or is_v7
             or (aux is not None and (aux.get("is_v6", False) or "rho_init" in aux))
         )
+        use_unit_id_v9_2 = bool(is_v9_2 and (not force_v3_loss))
         m_pred = m_pred.float()
         m_true = m_true.float()
         if d_clean is not None:
@@ -660,13 +830,33 @@ class CompoundInversionLoss(nn.Module):
             d7_sub = _dilate3d(d3_all[:, :3], 4)
 
             d1, d3, d7 = d1_all[:, 0:1], d3_all[:, 0:1], d7_sub[:, 0:1]
+            d3_pos_m = d3_all[:, 1:2] * sub_mask
+            d3_neg_m = d3_all[:, 2:3] * sub_mask
             pos_prox = d1_all[:, 1:2] + d3_all[:, 1:2] + d7_sub[:, 1:2]
             neg_prox = d1_all[:, 2:3] + d3_all[:, 2:3] + d7_sub[:, 2:3]
             band_d1 = (d1_all[:, 3:4], d1_all[:, 4:5], d1_all[:, 5:6], d1_all[:, 6:7])
             band_d3 = d3_all[:, 3:7]
             t_dil3 = d3_all[:, 7:8]
 
+            u_id_masks = None
+            u_id_d2 = None
+            u_id_d3 = None
+            if (is_v6 or use_unit_id_v9_2) and unit_id is not None:
+                uid_3d = unit_id[:, 0].long()
+                max_u = min(16, int(uid_3d.amax().item()))
+                if max_u > 0:
+                    u_id_masks = (
+                        F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:]
+                        .permute(0, 4, 1, 2, 3)
+                        .to(pn.dtype)
+                    )
+                    u_id_d2 = _dilate3d(u_id_masks, 2)
+                    u_id_d3 = _dilate3d(u_id_d2, 1)
+
             gap_mask = _gap_saddle_mask(fg_mask, max_gap=3)
+            if use_unit_id_v9_2 and u_id_d2 is not None and u_id_d2.shape[1] >= 2:
+                multi_unit_gap = (u_id_d2.sum(dim=1, keepdim=True) >= 1.5).to(pn.dtype) * (1.0 - fg_mask)
+                gap_mask = torch.maximum(gap_mask, multi_unit_gap)
             contact_vox = _internal_unit_contact_mask(tn, fg_mask, unit_id=unit_id)
             edt_tgt = (_interior_edt_proxy(fg_mask, steps=4, contact_mask=contact_vox)
                        if (aux is not None and "edt" in aux) else None)
@@ -691,9 +881,11 @@ class CompoundInversionLoss(nn.Module):
         p_aligned = F.relu(pn * torch.sign(tn))
         inter = torch.minimum(p_aligned, tn.abs()).flatten(1).sum(1)
         l_dice = (1.0 - (2.0 * inter + 1e-6) / sum_l1).clamp_min(0.0).mean()
-        if is_v6:
+        if is_v6 or use_unit_id_v9_2:
             l_unit_inst_iou = self._unit_and_instance_iou_loss_v6(
-                pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, band_d3, t_dil3, unit_id=unit_id
+                pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, band_d3, t_dil3,
+                unit_id=unit_id, symmetric=use_unit_id_v9_2,
+                pre_unit_masks=u_id_masks, pre_unit_d3=u_id_d3,
             )
         else:
             l_unit_inst_iou = self._unit_and_instance_iou_loss(
@@ -715,7 +907,7 @@ class CompoundInversionLoss(nn.Module):
         )
         g_diff = sum(((p - t).abs() * wz).flatten(1).sum(1) for p, t, wz in zip(dp, dt, wz_faces))
         g_true = sum((t.abs() * wz).flatten(1).sum(1) for t, wz in zip(dt, wz_faces)) + 1e-4
-        if is_v6:
+        if is_v6 or use_unit_id_v9_2:
             if unit_id is not None:
                 uid = unit_id.long()
                 uid_pairs = (
@@ -926,7 +1118,23 @@ class CompoundInversionLoss(nn.Module):
             g_num = (dx_e ** 2).flatten(1).sum(1) + (dy_e ** 2).flatten(1).sum(1)
             g_den = (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-12
             l_dgrad = _charbonnier_rmse(g_num, g_den)
-            if is_v6 and d_err.shape[-2] >= 4 and d_err.shape[-1] >= 4:
+            if is_v9_2:
+                with torch.no_grad():
+                    rms_g = torch.sqrt((d_clean ** 2).mean(dim=(1, 2, 3), keepdim=True) + 1e-12)
+                    min_hw = min(int(d_err.shape[-2]), int(d_err.shape[-1]))
+                    k_loc = 9 if min_hw >= 9 else max(1, (min_hw // 2) * 2 - 1)
+                    loc_s = torch.sqrt(
+                        F.avg_pool2d(d_clean ** 2, k_loc, stride=1, padding=k_loc // 2)
+                        + (0.15 * rms_g) ** 2
+                    ).clamp_min(1e-6)
+                r_amp = (torch.sqrt(num / den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0)
+                r_grad = (torch.sqrt(g_num / g_den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0)
+                loc_num = ((d_err / loc_s) ** 2).flatten(1).sum(1)
+                loc_den = ((d_clean / loc_s) ** 2).flatten(1).sum(1) + 1e-12
+                r_loc = (torch.sqrt(loc_num / loc_den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0)
+                r_comb = 0.45 * r_amp + 0.30 * r_grad + 0.25 * r_loc
+                l_data = (2.0 * torch.log1p(0.5 * r_comb)).mean()
+            elif is_v6 and d_err.shape[-2] >= 4 and d_err.shape[-1] >= 4:
                 d_err_bp = self._border_project_2d(d_err)
                 d_clean_bp = self._border_project_2d(d_clean)
                 bp_num = (d_err_bp ** 2).flatten(1).sum(1)
@@ -998,9 +1206,69 @@ class CompoundInversionLoss(nn.Module):
                 contact_vox=contact_vox, unit_id=unit_id, is_v6=is_v6,
             )
 
+        # v9.2: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
+        eff_lambda_keel = (0.06 if is_v9_2 else 0.0) if self.lambda_keel is None else self.lambda_keel
+        l_keel = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
+        if eff_lambda_keel > 0.0:
+            l_keel = self._compute_keel_centroid_loss(
+                m_pred, m_true, sub_mask, fg_mask, pos_mask, neg_mask,
+                d3_pos_m, d3_neg_m, a, u_id_masks=u_id_masks, u_id_d3=u_id_d3,
+            )
+
+        # v9.2: affine-detrend-invariant noise-free dual 2D denoiser supervision
+        eff_lambda_denoise = (0.18 if is_v9_2 else 0.0) if self.lambda_denoise is None else self.lambda_denoise
+        l_denoise = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
+        if (
+            eff_lambda_denoise > 0.0
+            and aux is not None
+            and "d_nuis_64" in aux
+            and "gn_eff" in aux
+            and d_clean is not None
+        ):
+            s_scale = aux["s_scale"].float().clamp_min(1e-6)
+            w_bp = aux["w_bp"].float()
+            vm = aux["valid_mask"].float()
+            d_clean_n = d_clean / s_scale
+            d_clean_eff = ((1.0 - w_bp) * d_clean_n + w_bp * self._border_project_2d(d_clean_n)) * vm
+            denoised_64 = aux["gn_eff"].float() - aux["d_nuis_64"].float()
+            xy_64 = self._get_xy_flat(d_clean_eff.shape[-2], d_clean_eff.shape[-1], m_pred.device, d_clean_eff.dtype)
+            dt_64 = self._remove_affine_trend(torch.cat([denoised_64 - d_clean_eff, d_clean_eff], dim=1), vm, xy=xy_64)
+            err_64, d_clean_dt = dt_64[:, 0:1], dt_64[:, 1:2]
+            l_d64 = _charbonnier_rmse(
+                (err_64 ** 2).flatten(1).sum(1),
+                (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+            )
+            dx_e = err_64[:, :, 1:, :] - err_64[:, :, :-1, :]
+            dy_e = err_64[:, :, :, 1:] - err_64[:, :, :, :-1]
+            dx_c = d_clean_dt[:, :, 1:, :] - d_clean_dt[:, :, :-1, :]
+            dy_c = d_clean_dt[:, :, :, 1:] - d_clean_dt[:, :, :, :-1]
+            l_g64 = _charbonnier_rmse(
+                (dx_e ** 2).flatten(1).sum(1) + (dy_e ** 2).flatten(1).sum(1),
+                (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
+            )
+            l_denoise = 0.65 * l_d64 + 0.35 * l_g64
+
+            if "d_nuis_mid" in aux and "gn_mid_eff" in aux:
+                vm_m = aux["valid_mid"].float()
+                d_mid_n = F.avg_pool2d(d_clean_n, 2)
+                d_mid_eff = ((1.0 - w_bp) * d_mid_n + w_bp * self._border_project_2d(d_mid_n)) * vm_m
+                denoised_mid = aux["gn_mid_eff"].float() - aux["d_nuis_mid"].float()
+                xy_m = self._get_xy_flat(d_mid_eff.shape[-2], d_mid_eff.shape[-1], m_pred.device, d_mid_eff.dtype)
+                dt_m = self._remove_affine_trend(
+                    torch.cat([denoised_mid - d_mid_eff, d_mid_eff], dim=1), vm_m, xy=xy_m,
+                )
+                err_mid, d_mid_dt = dt_m[:, 0:1], dt_m[:, 1:2]
+                l_dm = _charbonnier_rmse(
+                    (err_mid ** 2).flatten(1).sum(1),
+                    (d_mid_dt ** 2).flatten(1).sum(1) + 1e-6,
+                )
+                l_denoise = 0.75 * l_denoise + 0.25 * l_dm
+
         w_sup = l_sup
         w_cls = self.lambda_cls * l_cls
         w_coherence = eff_lambda_coh * l_coherence
+        w_keel = eff_lambda_keel * l_keel
+        w_denoise = eff_lambda_denoise * l_denoise
         w_edt = l_edt
         w_coarse = self.lambda_coarse * l_coarse
         w_tier = self.lambda_tier * l_tier
@@ -1011,11 +1279,11 @@ class CompoundInversionLoss(nn.Module):
         w_focus = eff_lambda_focus * l_focus
         w_iter_data = l_iter_data
 
-        total = (w_sup + w_cls + w_coherence + w_edt
+        total = (w_sup + w_cls + w_coherence + w_keel + w_denoise + w_edt
                  + w_coarse + w_tier + w_rho_init
                  + w_nll + w_data + w_peak_amp + w_focus
                  + w_iter_data)
-        return total, {
+        stats = {
             "loss_total": total.item(),
             "loss_sup": l_sup.item(),
             "loss_data": l_data.item(),
@@ -1048,3 +1316,10 @@ class CompoundInversionLoss(nn.Module):
             "wloss_focus": w_focus.item(),
             "wloss_iter_data": w_iter_data.item(),
         }
+        if eff_lambda_keel > 0.0 or is_v9_2:
+            stats["loss_keel"] = l_keel.item()
+            stats["wloss_keel"] = w_keel.item()
+        if eff_lambda_denoise > 0.0 or is_v9_2:
+            stats["loss_denoise"] = l_denoise.item()
+            stats["wloss_denoise"] = w_denoise.item()
+        return total, stats

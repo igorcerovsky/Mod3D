@@ -19,6 +19,7 @@ from model_swin3d import (
     PotentialFieldTransformer3DV9,
     V9_SIZE_PRESETS,
     V9_1_SIZE_PRESETS,
+    V9_2_SIZE_PRESETS,
     create_model,
 )
 from test_inv_v7_model import _make_probe_input
@@ -256,6 +257,192 @@ def test_v9_1_train_cli_v3data_cpu_smoke():
         dash_html = (Path(td) / "dashboard.html").read_text(encoding="utf-8")
         assert "val_coherence" in dash_html and "train_coherence" in dash_html
         assert "svgLossComp" in dash_html and "cardLossComp" in dash_html
+
+
+def test_v9_2_presets_denoiser_losses_and_warmstart_from_v9_1():
+    assert set(V9_2_SIZE_PRESETS.keys()) == {"slim", "base", "heavy"}
+    torch.manual_seed(92)
+    B, D, H, W = 2, 32, 64, 64
+    x6 = _make_probe_input(batch=B, channels=6, nx=H, ny=W)
+    x6[0, 5] = 0.0  # raw mode
+    x6[1, 5] = 1.0  # detrended mode
+
+    # 1. Exact warm-start compatibility: every v9.1 key loads cleanly; only dual_mid.* & dual_64.* are new
+    m91 = create_model(H, W, D, **V9_1_SIZE_PRESETS["slim"]).eval()
+    m92 = create_model(H, W, D, **V9_2_SIZE_PRESETS["slim"]).eval()
+    assert isinstance(m92, PotentialFieldTransformer3DV9) and m92.variant == "v9.2" and m92.use_dual_denoiser
+    missing, unexpected = m92.load_state_dict(m91.state_dict(), strict=False)
+    assert not unexpected, f"Unexpected keys when warm-starting v9.2 from v9.1: {unexpected}"
+    assert missing and all(k.startswith(("dual_mid.", "dual_64.")) for k in missing), (
+        f"Expected only dual_mid/dual_64 missing keys, got: {missing}"
+    )
+
+    with torch.no_grad():
+        pred91, _ = m91(x6, return_aux=True)
+        pred92, aux92 = m92(x6, return_aux=True)
+        pred92_u, lv92_u = m92.forward_uncertainty(x6)
+    assert pred92.shape == (B, 1, D, H, W) and lv92_u.shape == (B, 1, D, H, W)
+    assert torch.isfinite(pred92).all() and torch.isfinite(lv92_u).all()
+    assert torch.allclose(pred92, pred92_u, atol=1e-6)
+    assert aux92["is_v9"] is True and aux92["is_v9_1"] is True and aux92["is_v9_2"] is True
+    for k in ("s_scale", "w_bp", "gn_eff", "d_nuis_64", "valid_mid", "gn_mid_eff", "d_nuis_mid"):
+        assert k in aux92 and torch.isfinite(aux92[k]).all()
+    # Zero-init denoiser head produces strictly zero nuisance at step 0 and preserves v9.1 predictions closely
+    assert float(aux92["d_nuis_64"].abs().max()) == 0.0
+    assert float(aux92["d_nuis_mid"].abs().max()) == 0.0
+    rel_step0 = float((pred92 - pred91).abs().max() / (pred91.abs().max() + 1e-6))
+    assert rel_step0 < 0.08, f"Step-0 warm-start drift too large vs v9.1: {rel_step0:.4f}"
+
+    # 2. Keel centroid + denoiser loss zero-at-exact, affine-plane invariance, and shallow-bias asymmetry
+    m_true = torch.zeros(B, 1, D, H, W)
+    unit_id = torch.zeros(B, 1, D, H, W, dtype=torch.int32)
+    m_true[0, 0, 10:18, 22:34, 22:34] = 1.10
+    unit_id[0, 0, 10:18, 22:34, 22:34] = 1
+    m_true[0, 0, 20:26, 22:34, 22:34] = -0.75
+    unit_id[0, 0, 20:26, 22:34, 22:34] = 2
+    m_true[1, 0, 12:20, 24:36, 24:36] = -1.25
+    unit_id[1, 0, 12:20, 24:36, 24:36] = 1
+
+    op = TerrainGravityOperator(H, W, D, 50.0, 50.0, 50.0, h_min=-220.0)
+    z_obs = torch.full((B, H, W), -0.35)
+    d_clean = op(m_true, z_obs)
+    crit = CompoundInversionLoss(
+        lambda_data=0.50, lambda_ms=0.05, lambda_cls=0.25,
+        depth_boost=0.5, forward_op=op, use_v6_losses=False,
+    )
+
+    # Exact match + affine plane offset on gn_eff -> l_keel == 0 and l_denoise ~ 0
+    s_ex = d_clean.abs().amax(dim=(2, 3), keepdim=True).clamp_min(1e-6)
+    d_n = d_clean / s_ex
+    yy, xx = torch.meshgrid(torch.linspace(-1.0, 1.0, H), torch.linspace(-1.0, 1.0, W), indexing="ij")
+    plane = (0.35 + 0.25 * xx - 0.18 * yy).view(1, 1, H, W)
+    aux_exact = {
+        "is_v9": True, "is_v9_1": True, "is_v9_2": True,
+        "mask": torch.ones_like(m_true),
+        "valid_mask": torch.ones(B, 1, H, W),
+        "s_scale": s_ex,
+        "w_bp": torch.zeros(B, 1, 1, 1),
+        "gn_eff": d_n + plane,
+        "d_nuis_64": torch.zeros_like(d_n),
+        "valid_mid": torch.ones(B, 1, H // 2, W // 2),
+        "gn_mid_eff": torch.nn.functional.avg_pool2d(d_n + plane, 2),
+        "d_nuis_mid": torch.zeros(B, 1, H // 2, W // 2),
+    }
+    _, st_ex = crit(m_true.clone(), m_true, d_clean=d_clean, z_obs=z_obs, aux=aux_exact, unit_id=unit_id)
+    assert st_ex["loss_keel"] < 1e-6, f"Expected ~0 keel loss at exact match, got {st_ex['loss_keel']}"
+    assert st_ex["loss_denoise"] < 1e-3, f"Expected ~0 affine-invariant denoise loss, got {st_ex['loss_denoise']}"
+    assert st_ex["loss_data"] < 1e-6, f"Expected ~0 locally normalized data loss at exact match, got {st_ex['loss_data']}"
+
+    # Wide-dynamic-range field loss: scale-invariant across 100x amplitude & sensitive to small secondary bodies
+    m_pair = torch.zeros(1, 1, D, H, W)
+    m_pair[0, 0, 6:16, 10:26, 10:26] = 1.60   # large strong body
+    m_pair[0, 0, 8:11, 46:52, 46:52] = -0.35  # small weak body far away
+    m_pair_drop = m_pair.clone()
+    m_pair_drop[0, 0, 8:11, 46:52, 46:52] = 0.0
+    z1 = z_obs[:1]
+    d_pair = op(m_pair, z1)
+    _, st_d_v91 = crit(m_pair_drop, m_pair, d_clean=d_pair, z_obs=z1, aux={"is_v9": True, "is_v9_1": True, "mask": torch.ones_like(m_pair)})
+    _, st_d_v92 = crit(m_pair_drop, m_pair, d_clean=d_pair, z_obs=z1, aux={"is_v9": True, "is_v9_1": True, "is_v9_2": True, "mask": torch.ones_like(m_pair)})
+    _, st_d_v92_100x = crit(m_pair_drop * 100.0, m_pair * 100.0, d_clean=d_pair * 100.0, z_obs=z1, aux={"is_v9": True, "is_v9_1": True, "is_v9_2": True, "mask": torch.ones_like(m_pair)})
+    assert abs(st_d_v92["loss_data"] - st_d_v92_100x["loss_data"]) < 1e-5, (
+        f"Expected scale-invariant l_data, got {st_d_v92['loss_data']:.6f} vs {st_d_v92_100x['loss_data']:.6f}"
+    )
+    assert st_d_v92["loss_data"] > st_d_v91["loss_data"] * 1.15, (
+        f"Expected v9.2 local-RMS l_data ({st_d_v92['loss_data']:.4f}) > v9.1 global l_data ({st_d_v91['loss_data']:.4f}) on weak secondary body"
+    )
+
+    # Shallow-shifted prediction penalized harder than equal deep-shifted prediction
+    m_shallow = torch.zeros_like(m_true)
+    m_shallow[:, :, :-2] = m_true[:, :, 2:]
+    m_deep = torch.zeros_like(m_true)
+    m_deep[:, :, 2:] = m_true[:, :, :-2]
+    _, st_sh = crit(m_shallow, m_true, d_clean=d_clean, z_obs=z_obs, aux=aux_exact, unit_id=unit_id)
+    _, st_dp = crit(m_deep, m_true, d_clean=d_clean, z_obs=z_obs, aux=aux_exact, unit_id=unit_id)
+    assert st_sh["loss_keel"] > st_dp["loss_keel"] * 1.15, (
+        f"Expected shallow keel error ({st_sh['loss_keel']:.4f}) > deep ({st_dp['loss_keel']:.4f})"
+    )
+
+    # 3. Full training step: gradients flow cleanly into dual_mid & dual_64 on step 1, and wloss sum == loss_total
+    m92.train()
+    pred_tr, aux_tr = m92(x6, return_aux=True)
+    loss_tr, st_tr = crit(pred_tr, m_true, d_clean=d_clean, z_obs=z_obs, aux=aux_tr, unit_id=unit_id)
+    assert st_tr["wloss_keel"] > 0.0 and st_tr["wloss_denoise"] > 0.0
+    w_sum = sum(v for k, v in st_tr.items() if k.startswith("wloss_"))
+    assert abs(w_sum - st_tr["loss_total"]) < 1e-4, f"wloss sum {w_sum} != total {st_tr['loss_total']}"
+    loss_tr.backward()
+    named = dict(m92.named_parameters())
+    for p_name in ("dual_mid.head.weight", "dual_mid.head.bias", "dual_64.head.weight", "dual_64.head.bias"):
+        p = named[p_name]
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Invalid grad on {p_name}"
+        assert float(p.grad.abs().sum()) > 0.0, f"Zero grad on {p_name}"
+
+
+def test_v9_2_onnx_export_coreml_and_mps_fp16():
+    torch.manual_seed(920)
+    model = create_model(64, 64, 32, **V9_2_SIZE_PRESETS["slim"]).eval()
+    with tempfile.TemporaryDirectory(prefix="v9_2_onnx_") as td:
+        ckpt_path = Path(td) / "v9_2_slim.pt"
+        onnx_path = Path(td) / "v9_2_slim.onnx"
+        torch.save({
+            "model_state_dict": model.state_dict(),
+            "arch": dict(V9_2_SIZE_PRESETS["slim"]),
+            "grid": {"nx": 64, "ny": 64, "nz": 32, "cell": 50.0},
+        }, ckpt_path)
+        export_checkpoint_to_onnx(str(ckpt_path), str(onnx_path), opset=17, verify=True, verify_mps=True)
+        assert onnx_path.is_file() and onnx_path.stat().st_size > 1_000_000
+
+
+def test_v9_2_train_cli_warmstart_cpu_smoke():
+    inv_py_dir = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="v9_2_warm_smoke_") as td:
+        v91_ckpt = Path(td) / "v9_1_slim.pt"
+        m91 = create_model(64, 64, 32, **V9_1_SIZE_PRESETS["slim"]).eval()
+        torch.save({
+            "epoch": 5,
+            "model_state_dict": m91.state_dict(),
+            "raw_model_state_dict": m91.state_dict(),
+            "ema_state_dict": m91.state_dict(),
+            "val_loss": 0.50,
+            "grid": {"nx": 64, "ny": 64, "nz": 32, "cell": 50.0},
+            "arch": dict(V9_1_SIZE_PRESETS["slim"]),
+        }, v91_ckpt)
+        save_dir = Path(td) / "ckpt_v9_2"
+        cmd = [
+            sys.executable, "-u", str(inv_py_dir / "train.py"),
+            "--variant", "v9.2",
+            "--model-size", "slim",
+            "--v3-data",
+            "--resume", str(v91_ckpt),
+            "--warm-restart",
+            "--reset-best",
+            "--epochs", "1",
+            "--steps", "2",
+            "--batch-size", "2",
+            "--n-val", "4",
+            "--num-workers", "0",
+            "--device", "cpu",
+            "--save-dir", str(save_dir),
+        ]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(inv_py_dir) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+        out = proc.stdout + proc.stderr
+        assert "Warm-starting v9.2 (slim) from v9.1 checkpoint" in out
+        assert "Architecture: v9.2 (slim)" in out
+        assert (save_dir / "best_swin3d.pt").is_file()
+        assert (save_dir / "last_swin3d.pt").is_file()
+        ck = torch.load(save_dir / "best_swin3d.pt", map_location="cpu")
+        assert ck["arch"]["variant"] == "v9.2"
+        with open(save_dir / "training_history.json", encoding="utf-8") as f:
+            hist = json.load(f)
+        ep0 = hist["epochs"][0]
+        assert ep0.get("train_wloss_keel", 0.0) > 0.0 and ep0.get("val_wloss_keel", 0.0) > 0.0
+        assert ep0.get("train_wloss_denoise", 0.0) > 0.0 and ep0.get("val_wloss_denoise", 0.0) > 0.0
+        tr_wsum = sum(v for k, v in ep0.items() if k.startswith("train_wloss_"))
+        va_wsum = sum(v for k, v in ep0.items() if k.startswith("val_wloss_"))
+        assert abs(tr_wsum - ep0["train_loss"]) < 1e-4, f"train wloss sum {tr_wsum} != {ep0['train_loss']}"
+        assert abs(va_wsum - ep0["val_loss"]) < 1e-4, f"val wloss sum {va_wsum} != {ep0['val_loss']}"
+        assert (save_dir / "dashboard.html").is_file()
 
 
 if __name__ == "__main__":

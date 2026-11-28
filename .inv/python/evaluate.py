@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt, label
 
 from dataset import align_pred_field_to_obs_detrend, apply_mod3d_detrend
-from losses import _dilate3d
+from losses import _dilate3d, _gap_saddle_mask
 from vol3d_io import write_vol3d_sidecars
 
 
@@ -131,6 +131,8 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
     """
     keys = (
         "l1_rel", "body_l1_rel", "data_rel_misfit", "iou", "centroid_dz",
+        "signed_centroid_dz", "pos_centroid_dz", "neg_centroid_dz",
+        "keel_mass_ratio", "gap_leak", "far_fp_frac",
         "amp_ratio", "mass_d1", "mass_d3", "halo_opp", "sediment_recall", "mafic_recall",
     )
     if detrend_modes is not None:
@@ -144,8 +146,20 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
         dp_dt_all = d_dt_all = None
     pos_m, neg_m = (truth > 0).float(), (truth < 0).float()
     fg_m = (truth != 0).float()
-    d1_m = _dilate3d(fg_m, 1) > 0
-    d3_m = _dilate3d(fg_m, 3) > 0
+    d1_f = _dilate3d(fg_m, 1)
+    d3_f = _dilate3d(d1_f, 2)
+    d7_f = _dilate3d(d3_f, 4)
+    d1_m, d3_m, d7_m = d1_f > 0, d3_f > 0, d7_f > 0
+    d3_pos_m = _dilate3d(pos_m, 3) > 0
+    d3_neg_m = _dilate3d(neg_m, 3) > 0
+    gap_m = _gap_saddle_mask(fg_m, max_gap=3) > 0
+    if unit_id is not None:
+        uid_3d = unit_id[:, 0].long()
+        max_u = min(16, int(uid_3d.amax().item()))
+        if max_u >= 2:
+            u_m = F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:].permute(0, 4, 1, 2, 3).float()
+            gap_u = (_dilate3d(u_m, 2).sum(dim=1, keepdim=True) >= 1.5) & (truth == 0)
+            gap_m = gap_m | gap_u
     pos_p = _dilate3d(pos_m, 1) + _dilate3d(pos_m, 3) + _dilate3d(pos_m, 7)
     neg_p = _dilate3d(neg_m, 1) + _dilate3d(neg_m, 3) + _dilate3d(neg_m, 7)
     for i in range(pred.shape[0]):
@@ -211,6 +225,32 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
         out["iou"].append(inter / union if union > 1e-12 else 1.0)
         uid_i_dz = unit_id[i, 0] if unit_id is not None else None
         out["centroid_dz"].append(_sample_centroid_dz(p, t, dz, uid=uid_i_dz))
+        zp_g = _centroid_depth(p, dz)
+        zt_g = _centroid_depth(t, dz)
+        out["signed_centroid_dz"].append(zp_g - zt_g if not (np.isnan(zp_g) or np.isnan(zt_g)) else float("nan"))
+        # Sign-separated (+rho / -rho) signed centroid bias [m]
+        zp_pos = _centroid_depth(F.relu(p) * d3_pos_m[i, 0].to(p.dtype), dz)
+        zt_pos = _centroid_depth(F.relu(t), dz)
+        out["pos_centroid_dz"].append(zp_pos - zt_pos if not (np.isnan(zp_pos) or np.isnan(zt_pos)) else float("nan"))
+        zp_neg = _centroid_depth(F.relu(-p) * d3_neg_m[i, 0].to(p.dtype), dz)
+        zt_neg = _centroid_depth(F.relu(-t), dz)
+        out["neg_centroid_dz"].append(zp_neg - zt_neg if not (np.isnan(zp_neg) or np.isnan(zt_neg)) else float("nan"))
+        # 3D inter-body gap fusion & distant (>7-cell) false-positive fraction
+        gap_i = gap_m[i, 0]
+        out["gap_leak"].append(float(pa[gap_i].mean()) / a if gap_i.any() else float("nan"))
+        pa_sum = float(pa.sum())
+        out["far_fp_frac"].append(float(pa[~d7_m[i, 0]].sum()) / pa_sum if pa_sum > 1e-12 else 0.0)
+        if body.any():
+            z_idx = (torch.arange(t.shape[0], device=t.device, dtype=t.dtype) + 0.5) * dz
+            zt_ref = zt_g if not np.isnan(zt_g) else float(z_idx.mean())
+            keel_m = body & (z_idx[:, None, None] >= zt_ref)
+            if keel_m.any():
+                k_mass = float(ta[keel_m].sum()) + 1e-12
+                out["keel_mass_ratio"].append(float((p * torch.sign(t))[keel_m].sum()) / k_mass)
+            else:
+                out["keel_mass_ratio"].append(float("nan"))
+        else:
+            out["keel_mass_ratio"].append(float("nan"))
         t_mass = float(ta.sum()) + 1e-12
         out["amp_ratio"].append(float((p * torch.sign(t))[body].sum()) / t_mass)
         pp, np_ = pos_p[i, 0], neg_p[i, 0]
@@ -659,7 +699,7 @@ def _infer_eval_model_cfg(model, clearance_clamp=None):
     model_variant = str(getattr(model, "variant", "") or "").lower()
     model_in_ch = getattr(model, "in_channels", None)
     is_v7 = (
-        model_variant in ("v7", "v8", "v9", "v9.1")
+        model_variant in ("v7", "v8", "v9", "v9.1", "v9.2")
         or "V7" in type(model).__name__
         or "V8" in type(model).__name__
         or "V9" in type(model).__name__
@@ -887,8 +927,8 @@ def main():
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
     model.load_state_dict(ck["model_state_dict"])
     model.to(args.device).eval()
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1")
-    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2")
+    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2")
     h_min = -220.0 if is_v6_family else -85.0
     op = TerrainGravityOperator(*grid, h_min=h_min).to(args.device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_family else 4.0

@@ -88,6 +88,22 @@ Building on the controlled `v3`–`v8` ablation findings (where `v7`/`v8`'s 3-ti
   * Returns exact weighted loss contributions (`wloss_*` summing to `loss_total`) and logs `train_coherence`, `val_coherence`, `train_wloss_*`, and `val_wloss_*` per epoch in `training_history.json`.
   * Plots coherence in `svgMisfit` and `training_monitor.png`, and adds a full-width **Final Loss Components** chart (`svgLossComp`) with **Val/Train** and **Log/Lin** toggles, interactive legend filtering, and per-epoch `%` share.
 
+### 1.3 `v9.2` Upgrades Summary
+
+Building directly on **`v9.1`**'s sharp unified 3D architecture (`PotentialFieldTransformer3DV9`, preserving 1-to-1 warm-start compatibility from `checkpoints_v9.1_hard/best_swin3d.pt`), **`v9.2`** adds three focused, low-overhead physics and training upgrades (`+23k` parameters, `< 0.7%` overhead):
+
+* **Dual 2D Observation Denoiser (`DualResidualDenoiser2D` in [`model_swin3d.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/model_swin3d.py))**:
+  * Strips spatially correlated noise and mild quadratic drift from the Stage-1 (`32x32`) and Stage-2 (`64x64`) surface residuals *before* adjoint back-projection and 2D/3D residual feedback.
+  * Zero-initialized nuisance head (`d_nuis = 0` at step 0, initial trust `sigmoid(2.5) ~ 0.924`) preserves `v9.1_hard` step-0 accuracy on warm-start while immediately providing gradients on noisy/drifted stations.
+* **Extended Physics & Geology Curriculum (`v10_physics=True` in [`dataset.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/dataset.py))**:
+  * Adds rooted `salt_dome` diapir scenes (`7%`, halite + caprock + rim syncline), wider `40–82°` dipping dykes, `48%` graded rock contrasts, and spatially correlated Gaussian noise ($\sigma_c \in [0.8, 2.2]$ cells) + mild quadratic bowl drift strictly on `obs_noisy` (leaving `obs_clean` 100% noise-free).
+* **Targeted `v9.2` Losses & Diagnostics ([`losses.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/losses.py), [`evaluate.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/evaluate.py), [`dashboard.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/dashboard.py))**:
+  * **Symmetric `unit_id`-Aware IoU, 3D Gap Barrier & Contacts**: Uses symmetric Dice (`0.5/0.5`) + crisp Jaccard support (`1.0/1.0`, slope `8.0`, fast contiguous `bmm`), unions 3D multi-unit gaps into `gap_mask`, and uses `unit_id`-based `contact_faces` / `same_faces` (preserving graded rock interiors without recall bloat).
+  * **Sign-Separated & Per-Unit Keel/Centroid Loss (`--lambda-keel`, default `0.06`)**: Gentle asymmetric centroid error (`1.10×` shallow vs `0.95×` deep) per sign (`+ρ`/`−ρ`) and per `unit_id` plus balanced deep-half keel mass (`0.35×` weight) to prevent shallow bias without overshooting large bodies.
+  * **Locally Normalized Wide-Dynamic-Range Field Loss (`l_data`)**: Combines global relative RMSE (`0.45`), horizontal gradient RMSE (`0.30`), and `9×9` local-RMS-normalized field error (`0.25`, floored at `0.15·RMS`) with per-sample `2·log1p(0.5·r)` outlier damping so small secondary bodies and quiet-zone ghosts stay visible alongside large anomalies without early tiny-field spikes.
+  * **Affine-Detrend-Invariant Denoiser Loss (`--lambda-denoise`, default `0.18`)**: Supervises `dual_64` and `dual_mid` strictly against noise-free `d_clean` after pure on-device FP32 centered affine trend projection.
+  * Tracks `signed_centroid_dz`, `pos_centroid_dz`, `neg_centroid_dz`, `keel_mass_ratio`, `gap_leak`, `far_fp_frac`, and `wloss_keel` / `wloss_denoise` in training logs and `dashboard.html`.
+
 ---
 
 ## 2. Prerequisites & Environment Setup

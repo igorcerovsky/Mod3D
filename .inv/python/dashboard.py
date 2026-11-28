@@ -121,9 +121,9 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
         "" if demo_mode else
         """      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
       <span style="font-weight:600;" title="Choose which epoch 3D prediction snapshot is displayed">3D Ep:</span>
-      <button type="button" class="vol3d-btn active" data-vol3d-ep="best" title="Always show the best checkpoint 3D volume (falls back to latest)">Best</button>
-      <button type="button" class="vol3d-btn" data-vol3d-ep="latest" title="Always show the latest recorded 3D volume">Latest</button>
-      <button type="button" class="vol3d-btn" data-vol3d-ep="match" title="Show the 3D snapshot matching the selected Epoch slider">Match</button>"""
+      <button type="button" class="vol3d-btn active" data-vol3d-ep="match" title="Show the latest 3D snapshot at or before the selected Epoch slider">Match</button>
+      <button type="button" class="vol3d-btn" data-vol3d-ep="best" title="Always show the best checkpoint 3D volume (falls back to latest)">Best</button>
+      <button type="button" class="vol3d-btn" data-vol3d-ep="latest" title="Always show the latest recorded 3D volume">Latest</button>"""
     )
     charts_html = (
         "" if demo_mode else
@@ -946,6 +946,14 @@ __PLAYBACK_CONTROLS_HTML__
         <input type="radio" name="renderMode" value="3d" id="radRender3D" style="cursor:pointer;"> 3D
       </label>
     </div>
+    <div id="slice2dSourceGroup" style="display:none;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="2D image source: per-epoch fixed 2D cross-section vs arbitrary profile sliced from 3D checkpoint">
+      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblSlice2dFixed" title="Per-epoch fixed 2D X-Z cross-section (saved for every epoch)">
+        <input type="radio" name="slice2dSource" value="fixed" id="radSlice2dFixed" checked style="cursor:pointer;"> Fixed 2D
+      </label>
+      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblSlice2d3D" title="Arbitrary E-W / S-N profile sliced from the latest 3D checkpoint at or before the selected epoch">
+        <input type="radio" name="slice2dSource" value="3d" id="radSlice2d3D" style="cursor:pointer;"> 3D Profile
+      </label>
+    </div>
     <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Palette mode for 2D cross-sections and 3D volumes">
       <button type="button" class="layout-btn active" id="btnTopColormapPhysics" title="Continuous coolwarm relative density contrast (&plusmn;&Delta;&rho;)">Physics</button>
       <button type="button" class="layout-btn" id="btnTopColormapLitho" title="Discrete geological rock &amp; cavity classes">Lithology</button>
@@ -1160,7 +1168,8 @@ __DATA_SCRIPTS_HTML__
 
   // Shared 3D camera & transfer-function state (guarantees identical transforms for Truth, Pred, Diff)
   const cam3d = { yaw: -0.62, pitch: -0.22, dist: 4.0 };
-  const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', fieldMode: 'inv', epMode: 'best' };
+  const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', fieldMode: 'inv', epMode: IS_DEMO_MODE ? 'best' : 'match' };
+  let slice2dSource = IS_DEMO_MODE ? '3d' : 'fixed';
   const vol3dCache = new Map();
   const terr3dCache = new Map();
   const terrDepthCache = new Map();
@@ -1199,6 +1208,11 @@ __DATA_SCRIPTS_HTML__
   const radRender3D = document.getElementById('radRender3D');
   const lblRender2D = document.getElementById('lblRender2D');
   const lblRender3D = document.getElementById('lblRender3D');
+  const slice2dSourceGroup = document.getElementById('slice2dSourceGroup');
+  const radSlice2dFixed = document.getElementById('radSlice2dFixed');
+  const radSlice2d3D = document.getElementById('radSlice2d3D');
+  const lblSlice2dFixed = document.getElementById('lblSlice2dFixed');
+  const lblSlice2d3D = document.getElementById('lblSlice2d3D');
   const btnRayComposite = document.getElementById('btnRayComposite');
   const btnRayMip = document.getElementById('btnRayMip');
   const vol3dThreshSlider = document.getElementById('vol3dThreshSlider');
@@ -1579,12 +1593,44 @@ __DATA_SCRIPTS_HTML__
           : 'Hover over any voxel cell to inspect numerical values';
       }
       updateMetaDisplay();
-      if (renderMode === '3d' && !IS_DEMO_MODE) ensureVol3dForCurrentEpoch();
+      if (!IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
       renderCurrentVoxelData();
+      renderProfileCanvas();
+    }
+
+    function setSlice2dSource(src) {
+      slice2dSource = IS_DEMO_MODE ? '3d' : (src === '3d' ? '3d' : 'fixed');
+      if (!IS_DEMO_MODE) {
+        try { localStorage.setItem('mod3d_dashboard_2d_source', slice2dSource); } catch (_) {}
+      }
+      for (const [m, rad, lbl] of [['fixed', radSlice2dFixed, lblSlice2dFixed], ['3d', radSlice2d3D, lblSlice2d3D]]) {
+        const active = slice2dSource === m;
+        if (rad) rad.checked = active;
+        if (lbl) {
+          lbl.style.background = active ? '#0284c7' : 'transparent';
+          lbl.style.color = active ? '#fff' : 'inherit';
+        }
+      }
+      syncSlice2dToolbar();
+      if (slice2dSource === '3d' && !IS_DEMO_MODE) ensureVol3dForCurrentEpoch();
+      if (renderMode === '2d') {
+        updateMetaDisplay();
+        renderCurrentVoxelData();
+        renderProfileCanvas();
+      }
     }
 
     if (radRender2D) radRender2D.addEventListener('change', () => setRenderMode('2d'));
     if (radRender3D) radRender3D.addEventListener('change', () => setRenderMode('3d'));
+    if (radSlice2dFixed) radSlice2dFixed.addEventListener('change', () => setSlice2dSource('fixed'));
+    if (radSlice2d3D) radSlice2d3D.addEventListener('change', () => setSlice2dSource('3d'));
+
+    if (!IS_DEMO_MODE) {
+      try {
+        const saved2dSrc = localStorage.getItem('mod3d_dashboard_2d_source');
+        if (saved2dSrc === 'fixed' || saved2dSrc === '3d') slice2dSource = saved2dSrc;
+      } catch (_) {}
+    }
 
     try {
       const rKey = IS_DEMO_MODE ? 'mod3d_demo_render_mode' : 'mod3d_dashboard_render_mode';
@@ -1741,18 +1787,19 @@ __DATA_SCRIPTS_HTML__
 
     function setVol3dEpMode(mode) {
       vol3dOpts.epMode = (mode === 'latest' || mode === 'match') ? mode : 'best';
-      try { localStorage.setItem('mod3d_dashboard_vol3d_ep_mode', vol3dOpts.epMode); } catch (_) {}
+      try { localStorage.setItem('mod3d_dashboard_vol3d_ep_mode_v2', vol3dOpts.epMode); } catch (_) {}
       document.querySelectorAll('[data-vol3d-ep]').forEach(b => {
         b.classList.toggle('active', b.dataset.vol3dEp === vol3dOpts.epMode);
       });
-      if (renderMode === '3d') {
+      if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
         ensureVol3dForCurrentEpoch();
-        scheduleVol3dRender();
+        if (renderMode === '3d') scheduleVol3dRender();
+        else { renderCurrentVoxelData(); renderProfileCanvas(); }
       }
     }
     if (!IS_DEMO_MODE) {
       try {
-        const savedEpMode = localStorage.getItem('mod3d_dashboard_vol3d_ep_mode');
+        const savedEpMode = localStorage.getItem('mod3d_dashboard_vol3d_ep_mode_v2');
         if (savedEpMode === 'best' || savedEpMode === 'latest' || savedEpMode === 'match') {
           vol3dOpts.epMode = savedEpMode;
         }
@@ -1766,6 +1813,7 @@ __DATA_SCRIPTS_HTML__
     }
 
     [cvsTruth, cvsPred, cvsDiff].forEach(bind3dPointerEvents);
+    setSlice2dSource(slice2dSource);
     setRenderMode(renderMode);
 
     function setLayout(rows, cols, opts) {
@@ -2251,7 +2299,10 @@ __DATA_SCRIPTS_HTML__
             window.VOL3D_EPOCHS[bd.epoch] = bd;
             window.VOL3D_BEST_EPOCH = bd.epoch;
           }
-          if (renderMode === '3d') renderCurrentVoxelData();
+          if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
+            renderCurrentVoxelData();
+          }
+          renderProfileCanvas();
         });
       }
     });
@@ -2261,7 +2312,10 @@ __DATA_SCRIPTS_HTML__
         window.VOL3D_EPOCHS[d.epoch] = d;
         window.VOL3D_LATEST_EPOCH = d.epoch;
       }
-      if (renderMode === '3d') renderCurrentVoxelData();
+      if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
+        renderCurrentVoxelData();
+      }
+      renderProfileCanvas();
     });
   }
 
@@ -2285,7 +2339,26 @@ __DATA_SCRIPTS_HTML__
     if (vol3dOpts.epMode === 'latest') {
       return pickLoadedOrId([idxInfo.latest, window.VOL3D_LATEST_EPOCH, idxInfo.best, window.VOL3D_BEST_EPOCH, sliderEp]);
     }
-    return sliderEp;
+    // 'match': pick the latest available 3D checkpoint at or before sliderEp (e.g. ep 50 for slider ep 56)
+    const epSet = new Set();
+    if (Array.isArray(idxInfo.epochs)) {
+      for (const e of idxInfo.epochs) { if (e != null && !isNaN(e)) epSet.add(Number(e)); }
+    }
+    for (const c of [idxInfo.best, idxInfo.latest, window.VOL3D_BEST_EPOCH, window.VOL3D_LATEST_EPOCH]) {
+      if (c != null && !isNaN(c)) epSet.add(Number(c));
+    }
+    for (const k of Object.keys(store)) {
+      const n = parseInt(k, 10);
+      if (!isNaN(n)) epSet.add(n);
+    }
+    const avail = Array.from(epSet).sort((a, b) => a - b);
+    if (!avail.length) return sliderEp;
+    let bestBefore = null;
+    for (const e of avail) {
+      if (e <= sliderEp) bestBefore = e;
+      else break;
+    }
+    return bestBefore != null ? bestBefore : avail[0];
   }
 
   function ensureVol3dForCurrentEpoch() {
@@ -2315,7 +2388,10 @@ __DATA_SCRIPTS_HTML__
         if (fileBase === 'vol3d_best') window.VOL3D_BEST_EPOCH = d.epoch;
         if (fileBase === 'vol3d_latest') window.VOL3D_LATEST_EPOCH = d.epoch;
       }
-      if (renderMode === '3d') renderCurrentVoxelData();
+      if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
+        renderCurrentVoxelData();
+      }
+      renderProfileCanvas();
     });
   }
 
@@ -2350,7 +2426,7 @@ __DATA_SCRIPTS_HTML__
       if (mHaloOpp) mHaloOpp.textContent = entry.halo_opp != null ? entry.halo_opp.toFixed(3) : '--';
     }
 
-    if (renderMode === '3d' && !IS_DEMO_MODE) ensureVol3dForCurrentEpoch();
+    if (!IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
     renderCurrentVoxelData();
     renderProfileCanvas();
     if (!IS_DEMO_MODE) updateChartScrubbers(currentIndex);
@@ -2673,8 +2749,12 @@ __DATA_SCRIPTS_HTML__
   }
 
   function syncSlice2dToolbar() {
+    const has3d = hasVol3dSamples();
+    if (slice2dSourceGroup) {
+      slice2dSourceGroup.style.display = (!IS_DEMO_MODE && renderMode === '2d' && has3d) ? 'flex' : 'none';
+    }
     if (!slice2dToolbar) return;
-    const show = (renderMode === '2d') && hasVol3dSamples();
+    const show = (renderMode === '2d') && has3d && (IS_DEMO_MODE || slice2dSource === '3d');
     slice2dToolbar.classList.toggle('visible', show);
     if (!show) return;
     const meta = getMeta() || {};
@@ -2794,7 +2874,8 @@ __DATA_SCRIPTS_HTML__
     const cell = (vMeta && vMeta.cell) || meta.cell || 50.0;
     const vmax = (vs && vs.vmax) || (sm && sm.vmax) || (entry && entry.slice && entry.slice.vmax) || meta.vmax || 0.6;
 
-    if (vs && vs.truth_b64) {
+    const use3dProfiles = (IS_DEMO_MODE || slice2dSource === '3d');
+    if (use3dProfiles && vs && vs.truth_b64) {
       const st = getSampleSlice2dState(sampleIdx);
       const axis = st.axis;
       const sliceIdx = (axis === 'sn') ? st.sn : st.ew;
@@ -2834,6 +2915,8 @@ __DATA_SCRIPTS_HTML__
       const coordKm = ((sliceIdx + 0.5) * cell / 1000.0).toFixed(2);
       return {
         from3d: true,
+        ep3dKey,
+        hasPred3d: Boolean(pB64),
         axis,
         sliceIdx,
         nHoriz: axis === 'sn' ? ny : nx,
@@ -2851,7 +2934,7 @@ __DATA_SCRIPTS_HTML__
       };
     }
 
-    // Legacy fallback (no 3D sidecar)
+    // Fixed 2D per-epoch cross-section (or legacy fallback when no 3D sidecar exists)
     const truthSlice = (sm && sm.truth_slice) || (entry && entry.slice && entry.slice.truth) || meta.truth_slice || [];
     let predSlice = [];
     if (entry && entry.pred_slices && Array.isArray(entry.pred_slices) && entry.pred_slices[sampleIdx]) {
@@ -2859,11 +2942,24 @@ __DATA_SCRIPTS_HTML__
     } else if (sampleIdx === 0 && entry) {
       predSlice = entry.pred_slice || (entry.slice && entry.slice.pred) || [];
     }
+    const iyFixed = (sm && sm.iy != null) ? sm.iy : Math.floor(ny / 2);
+    let predProfile = (sm && Array.isArray(sm.pred_profile)) ? sm.pred_profile : [];
+    if (!predProfile.length && vs) {
+      const ep = (entry && entry.epoch) || (currentIndex + 1);
+      const ep3dKey = resolveVol3dEpoch(ep);
+      const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
+      const pfB64 = (ep3d && Array.isArray(ep3d.pred_field_b64)) ? ep3d.pred_field_b64[sampleIdx] : null;
+      if (pfB64) {
+        const pfVmax = (ep3d && Array.isArray(ep3d.pred_field_vmax) && ep3d.pred_field_vmax[sampleIdx]) || (vs.obs_field_vmax || 1.0);
+        const predObj = decodeFieldI16Cached(`inv:${ep3dKey}:${sampleIdx}`, pfB64, nx, ny, pfVmax);
+        if (predObj) predProfile = extractMap1dProfile(predObj.data, nx, ny, 'ew', iyFixed);
+      }
+    }
     const yKm = (sm && sm.y_km != null) ? sm.y_km : '--';
     return {
       from3d: false,
       axis: 'ew',
-      sliceIdx: (sm && sm.iy != null) ? sm.iy : Math.floor(ny / 2),
+      sliceIdx: iyFixed,
       nHoriz: nx,
       nz,
       cell,
@@ -2872,7 +2968,7 @@ __DATA_SCRIPTS_HTML__
       predSlice,
       terrain: (sm && sm.terrain) || (entry && entry.slice && entry.slice.terrain) || meta.terrain || [],
       obsProfile: (sm && sm.obs_profile) || meta.obs_profile || [],
-      predProfile: (sm && Array.isArray(sm.pred_profile)) ? sm.pred_profile : [],
+      predProfile,
       horizAxisChar: 'X',
       coordLabel: `Y = ${yKm} km`,
       shortCoord: `Y=${yKm}km`,
@@ -3716,7 +3812,8 @@ void main() {
 
   function updatePredEpochBadge(sliderEp, ep3dKey, hasPred) {
     if (!predEpochBadge) return;
-    if (renderMode !== '3d') {
+    const uses3d = (renderMode === '3d') || (renderMode === '2d' && (IS_DEMO_MODE || slice2dSource === '3d'));
+    if (!uses3d) {
       predEpochBadge.textContent = `Epoch ${sliderEp}`;
       return;
     }
@@ -3724,6 +3821,8 @@ void main() {
       predEpochBadge.textContent = `Best Ep ${ep3dKey}`;
     } else if (vol3dOpts.epMode === 'latest' && hasPred && ep3dKey != null) {
       predEpochBadge.textContent = `Latest Ep ${ep3dKey}`;
+    } else if (hasPred && ep3dKey != null && ep3dKey !== sliderEp) {
+      predEpochBadge.textContent = `Ep ${sliderEp} (3D Ep ${ep3dKey})`;
     } else {
       predEpochBadge.textContent = `Epoch ${sliderEp}`;
     }
@@ -3731,17 +3830,18 @@ void main() {
 
   function updateVol3dStatusPill(sliderEp, ep3dKey, hasPred) {
     if (!vol3dStatusPill) return;
-    if (renderMode !== '3d' || (IS_DEMO_MODE && hasPred)) {
+    const uses3d = (renderMode === '3d') || (renderMode === '2d' && slice2dSource === '3d');
+    if (!uses3d || (IS_DEMO_MODE && hasPred)) {
       vol3dStatusPill.style.display = 'none';
       vol3dStatusPill.onclick = null;
       return;
     }
     const idxInfo = window.VOL3D_INDEX || {};
     if (hasPred) {
-      if (vol3dOpts.epMode !== 'match' && ep3dKey != null && ep3dKey !== sliderEp) {
-        const label = vol3dOpts.epMode === 'best' ? 'Best' : 'Latest';
+      if (ep3dKey != null && ep3dKey !== sliderEp) {
+        const label = vol3dOpts.epMode === 'best' ? 'Best' : (vol3dOpts.epMode === 'latest' ? 'Latest' : '\u2264 ' + sliderEp);
         vol3dStatusPill.style.display = 'inline-block';
-        vol3dStatusPill.textContent = `3D: ${label} Ep ${ep3dKey}`;
+        vol3dStatusPill.textContent = vol3dOpts.epMode === 'match' ? `3D: Ep ${ep3dKey} (${label})` : `3D: ${label} Ep ${ep3dKey}`;
         vol3dStatusPill.onclick = () => {
           const epochs = getEpochs();
           const found = epochs.findIndex(e => (e.epoch || 0) === ep3dKey);
@@ -3863,10 +3963,11 @@ void main() {
       return;
     }
 
-    updatePredEpochBadge(entry.epoch || (currentIndex + 1), null, true);
-    updateVol3dStatusPill(0, null, true);
+    const epCur = entry.epoch || (currentIndex + 1);
     updateFieldScaleBadge(null);
     const sd = getSample2DSliceData(currentSampleIndex, entry);
+    updatePredEpochBadge(epCur, sd.from3d ? sd.ep3dKey : null, sd.from3d ? sd.hasPred3d : true);
+    updateVol3dStatusPill(epCur, sd.from3d ? sd.ep3dKey : null, sd.from3d ? sd.hasPred3d : true);
     const vmax = sd.vmax;
     const terrain = sd.terrain;
     const truthSlice = sd.truthSlice;
@@ -4041,8 +4142,11 @@ void main() {
       return;
     }
 
-    updatePredEpochBadge(entry.epoch || (currentIndex + 1), null, true);
-    updateVol3dStatusPill(0, null, true);
+    const epCur = entry.epoch || (currentIndex + 1);
+    const ep3d2d = (IS_DEMO_MODE || slice2dSource === '3d') ? resolveVol3dEpoch(epCur) : null;
+    const has3d2d = ep3d2d != null && Boolean(window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3d2d]);
+    updatePredEpochBadge(epCur, ep3d2d, ep3d2d != null ? has3d2d : true);
+    updateVol3dStatusPill(epCur, ep3d2d, ep3d2d != null ? has3d2d : true);
     updateFieldScaleBadge(null);
     // Paint each visible sample's truth and predicted cross-sections
     for (let i = start; i < end; ++i) {
@@ -4375,6 +4479,8 @@ void main() {
       { key: 'body_l1_rel', color: '#f59e0b', label: 'Body Rel L1' },
       { key: 'l1_rel', color: pal.lossColor, label: 'Full Rel L1' },
       { key: 'halo_opp', color: pal.dzColor, label: 'Opp Halo', dash: true },
+      { key: 'gap_leak', color: '#a855f7', label: 'Gap Fusion', dash: true },
+      { key: 'far_fp_frac', color: '#06b6d4', label: 'Far FP >7', dash: true },
       { key: 'val_coherence', color: '#ec4899', label: 'Val Coherence' },
       { key: 'train_coherence', color: '#ec4899', label: 'Train Coherence', dash: true }
     ], 0.0, null, false);
@@ -4383,6 +4489,7 @@ void main() {
     renderSvgChart('svgIoU', 'legIoU', [
       { key: 'iou', color: pal.valColor, label: '3D IoU' },
       { key: 'amp_ratio', color: pal.lossColor, label: 'Amp Ratio' },
+      { key: 'keel_mass_ratio', color: '#ec4899', label: 'Keel Ratio' },
       { key: 'val_gc_iou', color: '#059669', label: 'GC IoU', dash: true },
       { key: 'val_hl_iou', color: '#8b5cf6', label: 'HL IoU', dash: true },
       { key: 'val_air_iou', color: '#06b6d4', label: 'Air IoU', dash: true },
@@ -4400,7 +4507,10 @@ void main() {
     // 5. Centroid Depth Error |dz| [m] (auto-zoomed to data range +/- margin)
     renderSvgChart('svgDz', 'legDz', [
       { key: 'centroid_dz', color: pal.dzColor, label: '|dz| All [m]' },
-      { key: 'hard_dz', color: '#f59e0b', label: '|dz| Hard [m]', dash: true }
+      { key: 'hard_dz', color: '#f59e0b', label: '|dz| Hard [m]', dash: true },
+      { key: 'signed_centroid_dz', color: '#38bdf8', label: 'Signed dz [m]', dash: true },
+      { key: 'pos_centroid_dz', color: '#fb7185', label: 'Signed +dz [m]', dash: true },
+      { key: 'neg_centroid_dz', color: '#60a5fa', label: 'Signed -dz [m]', dash: true }
     ], null, null, false);
 
     // 6. Small/Ratio uncertainty metrics (log scale)
@@ -4429,7 +4539,14 @@ void main() {
       { key: pfx + 'tier', id: 'tier', color: '#84cc16', label: 'Tier' },
       { key: pfx + 'peak_amp', id: 'peak_amp', color: '#a855f7', label: 'PeakAmp' },
       { key: pfx + 'focus', id: 'focus', color: '#14b8a6', label: 'Focus' },
-      { key: pfx + 'iter_data', id: 'iter_data', color: '#e11d48', label: 'IterData' }
+      { key: pfx + 'iter_data', id: 'iter_data', color: '#e11d48', label: 'IterData' },
+      { key: pfx + 'keel', id: 'keel', color: '#0ea5e9', label: 'Keel' },
+      { key: pfx + 'supp', id: 'supp', color: '#d946ef', label: 'Supp FP/FN' },
+      { key: pfx + 'occ', id: 'occ', color: '#f472b6', label: 'Occ Gate' },
+      { key: pfx + 'ftg', id: 'ftg', color: '#22c55e', label: 'FTG (MTP)' },
+      { key: pfx + 'normal', id: 'normal', color: '#eab308', label: 'Normal (MTP)' },
+      { key: pfx + 'denoise', id: 'denoise', color: '#6366f1', label: 'Denoise' },
+      { key: pfx + 'flow', id: 'flow', color: '#f43f5e', label: 'Flow (CFM)' }
     ];
   }
 
@@ -4583,9 +4700,9 @@ void main() {
         yMin = Math.pow(10, lMin - pad);
         yMax = Math.pow(10, lMax + pad);
       } else {
-        if (yMin === yMax) { yMin = 0; yMax = 1; }
+        if (yMin === yMax) { yMin = yMin < 0 ? yMin - 1 : 0; yMax = yMax > 0 ? yMax + 1 : 1; }
         const margin = (yMax - yMin) * 0.08;
-        yMin = Math.max(0, yMin - margin);
+        yMin = (yMin < 0) ? (yMin - margin) : Math.max(0, yMin - margin);
         yMax += margin;
       }
     }
@@ -4601,6 +4718,10 @@ void main() {
 
     const pal = getThemePalette();
     let gridSvg = '';
+    if (!useLog && yMin < 0 && yMax > 0) {
+      const zy = yCoord(0).toFixed(1);
+      gridSvg += `<line x1="${padL}" y1="${zy}" x2="${w - padR}" y2="${zy}" stroke="${pal.axisText}" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3,3"/>`;
+    }
     if (useLog) {
       const k0 = Math.ceil(lMin + 1e-6), k1 = Math.floor(lMax - 1e-6);
       for (let k = k0; k <= k1; ++k) {
@@ -4932,6 +5053,8 @@ class TrainingMonitor:
             if any(r.get(bkey) is not None for r in self.hist):
                 ax[0, 1].plot(ep, [_num(r, bkey) for r in self.hist], ":", color=bcol, label=blbl)
         ax[0, 1].plot(ep, [_num(r, "amp_ratio") for r in self.hist], "s-", color="#3b82f6", label="Amplitude Ratio")
+        if any(r.get("keel_mass_ratio") is not None for r in self.hist):
+            ax[0, 1].plot(ep, [_num(r, "keel_mass_ratio") for r in self.hist], "d-", color="#ec4899", label="Keel Mass Ratio")
         ax[0, 1].plot(ep, [1.0 - _num(r, "body_l1_rel") for r in self.hist], "^--", color="#f59e0b", label="1 - Body Rel L1")
         ax[0, 1].set_ylim(0.0, 1.05)
         ax[0, 1].set_title("3D Body IoU & Amplitude Recovery")
@@ -4941,6 +5064,13 @@ class TrainingMonitor:
 
         # 3. Depth Centroid Error
         ax[0, 2].plot(ep, [_num(r, "centroid_dz") for r in self.hist], "o-", color="#ef4444", label="|dz centroid| [m]")
+        if any(r.get("signed_centroid_dz") is not None for r in self.hist):
+            ax[0, 2].plot(ep, [_num(r, "signed_centroid_dz") for r in self.hist], "s--", color="#38bdf8", label="Signed dz [m]")
+            if any(r.get("pos_centroid_dz") is not None for r in self.hist):
+                ax[0, 2].plot(ep, [_num(r, "pos_centroid_dz") for r in self.hist], "^:", color="#fb7185", label="Signed +dz [m]")
+            if any(r.get("neg_centroid_dz") is not None for r in self.hist):
+                ax[0, 2].plot(ep, [_num(r, "neg_centroid_dz") for r in self.hist], "v:", color="#60a5fa", label="Signed -dz [m]")
+            ax[0, 2].axhline(0.0, color="#94a3b8", linestyle="--", linewidth=0.9)
         ax[0, 2].axhline(CELL, color="#6b7280", linestyle=":", label=f"1 cell ({CELL:.0f} m)")
         ax[0, 2].set_title("3D Depth Centroid Error [m]")
         ax[0, 2].set_xlabel("Epoch")

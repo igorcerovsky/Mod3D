@@ -1416,6 +1416,12 @@ V9_1_SIZE_PRESETS = {
 }
 
 
+V9_2_SIZE_PRESETS = {
+    sz: {**cfg, "variant": "v9.2", "in_channels": 6}
+    for sz, cfg in V5_SIZE_PRESETS.items()
+}
+
+
 def _rep_pad1(t: torch.Tensor) -> torch.Tensor:
     """CoreML-safe 1-pixel replicate padding for 4D ``(B, C, H, W)`` via Slice+Concat (no edge Pad)."""
     t_h = torch.cat([t[:, :, :1, :], t, t[:, :, -1:, :]], dim=2)
@@ -3492,6 +3498,46 @@ class PotentialFieldTransformer3DV8(PotentialFieldTransformer3DV7):
         }
 
 
+class DualResidualDenoiser2D(nn.Module):
+    """Lightweight CoreML-safe 2D nuisance/drift estimator stripping noise before adjoint feedback.
+
+    Zero-initialized nuisance head (``d_nuis = 0`` at step 0) and high initial trust
+    (``sigmoid(2.5) ~ 0.924``) preserve warm-started v9.1 physics feedback on step 0 while
+    retaining strong gradients to down-weight noisy or drifted stations.
+    """
+
+    def __init__(self, ch: int = 24):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(6, ch, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(ch, ch, 3, padding=3, dilation=3),
+            nn.SiLU(),
+            nn.Conv2d(ch, ch, 3, padding=1),
+            nn.SiLU(),
+        )
+        self.head = nn.Conv2d(ch, 2, 1)
+        with torch.no_grad():
+            self.head.weight.zero_()
+            self.head.bias[0] = 0.0
+            self.head.bias[1] = 2.5
+
+    def forward(
+        self,
+        gn_eff: torch.Tensor,
+        g_hat_eff_det: torch.Tensor,
+        r_raw_det: torch.Tensor,
+        valid_mask: torch.Tensor,
+        detrend_mode: torch.Tensor,
+        hf_ratio: torch.Tensor,
+    ):
+        feat = self.net(torch.cat([gn_eff, g_hat_eff_det, r_raw_det, valid_mask, detrend_mode, hf_ratio], dim=1))
+        out = self.head(feat)
+        d_nuis = 0.5 * torch.tanh(out[:, 0:1]) * valid_mask
+        w_d = torch.sigmoid(out[:, 1:2])
+        return d_nuis, w_d
+
+
 class PotentialFieldTransformer3DV9(nn.Module):
     """V9 Unified Full-Resolution Depth-Accurate 3D Inversion Network.
 
@@ -3508,6 +3554,7 @@ class PotentialFieldTransformer3DV9(nn.Module):
         super().__init__()
         assert patch == 4 and nx % (4 * patch) == 0 and ny % (4 * patch) == 0 and nz % 4 == 0
         self.variant = str(variant)
+        self.use_dual_denoiser = (self.variant == "v9.2")
         self.in_channels = int(in_channels)
         self.nx, self.ny, self.nz, self.p, self.n_sub = nx, ny, nz, patch, n_sub
         self.num_classes = num_classes
@@ -3590,6 +3637,8 @@ class PotentialFieldTransformer3DV9(nn.Module):
             p.requires_grad_(False)
         for p in self.bp_mid.parameters():
             p.requires_grad_(False)
+        if self.use_dual_denoiser:
+            self.dual_mid = DualResidualDenoiser2D(ch=max(16, min(24, ch_mid)))
 
         self.res_feedback_2d = nn.Sequential(
             nn.Conv2d(5, ch_mid, 3, padding=1), nn.GELU(),
@@ -3614,6 +3663,8 @@ class PotentialFieldTransformer3DV9(nn.Module):
             p.requires_grad_(False)
         for p in self.bp_64.parameters():
             p.requires_grad_(False)
+        if self.use_dual_denoiser:
+            self.dual_64 = DualResidualDenoiser2D(ch=max(16, min(24, ch_vox)))
 
         self.res_vox_2d = nn.Sequential(
             nn.Conv2d(5, ch_vox, 3, padding=1), nn.GELU(),
@@ -3736,10 +3787,16 @@ class PotentialFieldTransformer3DV9(nn.Module):
 
         s = gz.abs().amax(dim=(2, 3), keepdim=True).clamp_min(1e-6)
         gn = gz / s
+        stem_v5 = PotentialFieldTransformer3DV5._stem_features_v5(self, gn, terr, valid_mask)
         h_in = torch.cat([
-            PotentialFieldTransformer3DV5._stem_features_v5(self, gn, terr, valid_mask),
+            stem_v5,
             detrend_mode * 2.0 - 1.0,
         ], dim=1)
+        hf_ratio = None
+        if self.use_dual_denoiser:
+            r3_abs = torch.sqrt(stem_v5[:, 2:3] * stem_v5[:, 2:3] + 1e-6)
+            r25_abs = torch.sqrt(stem_v5[:, 5:6] * stem_v5[:, 5:6] + 1e-6)
+            hf_ratio = (r3_abs / (r25_abs + 0.25)).clamp(0.0, 4.0) * 0.25
 
         s_flat = s.view(b, 1)
         s_slab = s_flat / SLAB
@@ -3817,9 +3874,20 @@ class PotentialFieldTransformer3DV9(nn.Module):
         valid_mid = F.avg_pool2d(valid_mask, 2)
         detrend_mid = F.avg_pool2d(detrend_mode, 2)
         g_hat_mid = g_coarse_mgal / s
-        r_raw_mid = (gn_mid - g_hat_mid) * valid_mid
-        r_bp_mid = (self.bp_mid(gn_mid) - self.bp_mid(g_hat_mid)) * valid_mid
-        r_mid = (1.0 - w_bp) * r_raw_mid + w_bp * r_bp_mid
+        if self.use_dual_denoiser:
+            hf_mid = F.avg_pool2d(hf_ratio, 2)
+            gn_mid_eff = ((1.0 - w_bp) * gn_mid + w_bp * self.bp_mid(gn_mid)) * valid_mid
+            g_hat_mid_eff = ((1.0 - w_bp) * g_hat_mid + w_bp * self.bp_mid(g_hat_mid)) * valid_mid
+            r_mid_raw = gn_mid_eff - g_hat_mid_eff
+            d_nuis_mid, w_d_mid = self.dual_mid(
+                gn_mid_eff, g_hat_mid_eff.detach(), r_mid_raw.detach(),
+                valid_mid, detrend_mid, hf_mid,
+            )
+            r_mid = w_d_mid * (r_mid_raw - d_nuis_mid)
+        else:
+            r_raw_mid = (gn_mid - g_hat_mid) * valid_mid
+            r_bp_mid = (self.bp_mid(gn_mid) - self.bp_mid(g_hat_mid)) * valid_mid
+            r_mid = (1.0 - w_bp) * r_raw_mid + w_bp * r_bp_mid
 
         d1_mid = (self.g_mid.adjoint(valid_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)).clamp_min(0.15)
         d1_mid_safe = d1_mid + (1.0 - mask_mid.squeeze(1))
@@ -3854,9 +3922,19 @@ class PotentialFieldTransformer3DV9(nn.Module):
 
         g_init_mgal = self.g_64(rho_init.squeeze(1), z_obs_m, aspect)
         g_init_hat = g_init_mgal / s
-        r_raw_64 = (gn - g_init_hat) * valid_mask
-        r_bp_64 = (self.bp_64(gn) - self.bp_64(g_init_hat)) * valid_mask
-        r_64 = (1.0 - w_bp) * r_raw_64 + w_bp * r_bp_64
+        if self.use_dual_denoiser:
+            gn_eff = ((1.0 - w_bp) * gn + w_bp * self.bp_64(gn)) * valid_mask
+            g_init_hat_eff = ((1.0 - w_bp) * g_init_hat + w_bp * self.bp_64(g_init_hat)) * valid_mask
+            r_64_raw = gn_eff - g_init_hat_eff
+            d_nuis_64, w_d_64 = self.dual_64(
+                gn_eff, g_init_hat_eff.detach(), r_64_raw.detach(),
+                valid_mask, detrend_mode, hf_ratio,
+            )
+            r_64 = w_d_64 * (r_64_raw - d_nuis_64)
+        else:
+            r_raw_64 = (gn - g_init_hat) * valid_mask
+            r_bp_64 = (self.bp_64(gn) - self.bp_64(g_init_hat)) * valid_mask
+            r_64 = (1.0 - w_bp) * r_raw_64 + w_bp * r_bp_64
 
         d1_64 = (self.g_64.sensitivity_norm(valid_mask, z_obs_m, aspect) * mask.squeeze(1)).clamp_min(0.15)
         d1_64_safe = d1_64 + (1.0 - mask.squeeze(1))
@@ -3893,9 +3971,10 @@ class PotentialFieldTransformer3DV9(nn.Module):
             return pred, log_var, None
 
         edt = F.softplus(self.edt_head(hv_4d)).reshape(b, self.nz, 1, self.nx, self.ny).permute(0, 2, 1, 3, 4) * mask
-        return pred, log_var, {
+        aux_out = {
             "is_v9": True,
-            "is_v9_1": (self.variant == "v9.1"),
+            "is_v9_1": (self.variant in ("v9.1", "v9.2")),
+            "is_v9_2": (self.variant == "v9.2"),
             "logits": logits,
             "probs": probs,
             "edt": edt,
@@ -3906,6 +3985,17 @@ class PotentialFieldTransformer3DV9(nn.Module):
             "occ": occ * mask,
             "valid_mask": valid_mask,
         }
+        if self.use_dual_denoiser:
+            aux_out.update({
+                "s_scale": s,
+                "w_bp": w_bp,
+                "gn_eff": gn_eff,
+                "d_nuis_64": d_nuis_64,
+                "valid_mid": valid_mid,
+                "gn_mid_eff": gn_mid_eff,
+                "d_nuis_mid": d_nuis_mid,
+            })
+        return pred, log_var, aux_out
 
     def forward_uncertainty(self, x: torch.Tensor):
         """Return ``(density, log_var)`` tensors (used by ONNX export & uncertainty inference)."""
@@ -3920,10 +4010,11 @@ class PotentialFieldTransformer3DV9(nn.Module):
 
 
 def create_model(nx=64, ny=64, nz=32, **arch):
-    """Instantiate v9.1, v9, v8, v7, v6, v5, v4, v3, v2, or legacy v1 from checkpoint ``arch``."""
+    """Instantiate v9.2, v9.1, v9, v8, v7, v6, v5, v4, v3, v2, or legacy v1 from checkpoint ``arch``."""
     cfg = dict(arch)
     variant = cfg.pop("variant", "v1")
     presets_and_cls = {
+        "v9.2": (V9_2_SIZE_PRESETS, PotentialFieldTransformer3DV9),
         "v9.1": (V9_1_SIZE_PRESETS, PotentialFieldTransformer3DV9),
         "v9": (V9_SIZE_PRESETS, PotentialFieldTransformer3DV9),
         "v8": (V8_SIZE_PRESETS, PotentialFieldTransformer3DV8),
@@ -3940,7 +4031,7 @@ def create_model(nx=64, ny=64, nz=32, **arch):
             merged.pop("model_size", None)
             merged.update(cfg)
             cfg = merged
-        if variant in ("v9", "v9.1"):
+        if variant in ("v9", "v9.1", "v9.2"):
             cfg["variant"] = variant
         return cls(nx, ny, nz, **cfg)
     if variant == "v4":

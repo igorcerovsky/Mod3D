@@ -80,6 +80,10 @@ try:
 except ImportError:
     V9_1_SIZE_PRESETS = None
 try:
+    from model_swin3d import V9_2_SIZE_PRESETS
+except ImportError:
+    V9_2_SIZE_PRESETS = None
+try:
     from model_swin3d import PotentialFieldTransformer3DV7
 except ImportError:
     PotentialFieldTransformer3DV7 = None
@@ -108,6 +112,8 @@ if V9_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9"] = dict(V9_SIZE_PRESETS["base"])
 if V9_1_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9.1"] = dict(V9_1_SIZE_PRESETS["base"])
+if V9_2_SIZE_PRESETS is not None:
+    ARCH_BY_VARIANT["v9.2"] = dict(V9_2_SIZE_PRESETS["base"])
 ARCH = ARCH_BY_VARIANT["v5"]
 
 V6_BUCKET_WEIGHTS = {
@@ -257,8 +263,9 @@ def _call_crit(crit, pred, truth, clean, z_obs, aux=None, unit_id=None):
 @torch.no_grad()
 def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
                      dropout_prob: float, sim_kwargs: dict | None = None,
-                     use_v7_input: bool = False, in_channels: int = 5):
-    """Simulate v6/v7 physics + D4 augment (with 2D clearance & unit_id) + build 5-ch or 6-ch input."""
+                     use_v7_input: bool = False, in_channels: int = 5,
+                     v10_physics: bool = False):
+    """Simulate v6/v7/v9.2 physics + D4 augment (with 2D clearance & unit_id) + build 5-ch or 6-ch input."""
     rho, uid, t, clr, nf, _, asp_idx = batch
     rho = rho.to(dev)
     uid = uid.to(dev)
@@ -282,7 +289,7 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
                 o_a, c_a, z_a, v_a, dm_a = simulate_batch(
                     op_i, rho[m_a], t[m_a], clr[m_a], nf[m_a],
                     dropout_prob=dropout_prob, return_mask=True, v6_physics=True,
-                    subvox_cap_op=cap_i, return_detrend_modes=True, **kw,
+                    subvox_cap_op=cap_i, return_detrend_modes=True, v10_physics=v10_physics, **kw,
                 )
                 for src_idx, dst_idx in enumerate(torch.nonzero(m_a, as_tuple=False).flatten().tolist()):
                     dmodes[dst_idx] = dm_a[src_idx]
@@ -310,7 +317,7 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
 
 
 _LOSS_COMP_NAMES = (
-    "sup", "data", "cls", "coherence", "edt", "coarse",
+    "sup", "data", "cls", "coherence", "keel", "denoise", "edt", "coarse",
     "tier", "rho_init", "nll", "peak_amp", "focus", "iter_data",
 )
 
@@ -462,8 +469,11 @@ def _load_ckpt_weights_compat(target_model: torch.nn.Module, state_dict: dict, s
 def parse_args():
     p = argparse.ArgumentParser(description="Train the 3D gravity-inversion transformer")
     p.add_argument("--epochs", type=int, default=20)
-    p.add_argument("--steps", type=int, default=200, help="optimizer steps per epoch")
+    p.add_argument("--steps", type=int, default=200,
+                   help="micro-batches per epoch (optimizer steps = ceil(steps / grad-accum))")
     p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=1,
+                   help="gradient accumulation micro-steps per optimizer update")
     p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--n-val", type=int, default=64)
     p.add_argument("--hard-prob", type=float, default=0.50,
@@ -475,7 +485,11 @@ def parse_args():
     p.add_argument("--lambda-ms", type=float, default=0.05)
     p.add_argument("--lambda-cls", type=float, default=0.25, help="lithology cross-entropy weight")
     p.add_argument("--lambda-coherence", type=float, default=None,
-                   help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1, 0.0 otherwise)")
+                   help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1/v9.2, 0.0 otherwise)")
+    p.add_argument("--lambda-keel", type=float, default=None,
+                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.06 for v9.2, 0.0 otherwise)")
+    p.add_argument("--lambda-denoise", type=float, default=None,
+                   help="affine-detrend-invariant dual 2D denoiser loss weight (default: 0.18 for v9.2, 0.0 otherwise)")
     p.add_argument("--depth-boost", type=float, default=0.5, help="depth sensitivity ramp in loss [0.0 = uniform]")
     p.add_argument("--ema-decay", type=float, default=None,
                    help="EMA decay for eval/best weights (default: 0.997 for v6/v7, 0.995 for v1-v5; 0 disables)")
@@ -486,7 +500,7 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+    p.add_argument("--variant", type=str, default="v5", choices=["v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
                    help="model architecture variant (default: v5)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
                    help="v5/v6/v7 capacity tier: slim, base, heavy")
@@ -525,7 +539,12 @@ def main():
     grid = (NX, NY, NZ, CELL, CELL, CELL)
     depth_total = NZ * CELL
 
-    if args.variant == "v9.1":
+    if args.variant == "v9.2":
+        if V9_2_SIZE_PRESETS is None:
+            raise RuntimeError("--variant v9.2 requires V9_2_SIZE_PRESETS in model_swin3d.py")
+        arch = dict(V9_2_SIZE_PRESETS[args.model_size])
+        arch["dropout"] = float(args.dropout)
+    elif args.variant == "v9.1":
         if V9_1_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9.1 requires V9_1_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_1_SIZE_PRESETS[args.model_size])
@@ -560,7 +579,7 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1") and ck_variant != args.variant:
+        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2") and ck_variant != args.variant:
             migrating = True
             print(
                 f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
@@ -575,12 +594,13 @@ def main():
             print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
-    is_v9 = variant in ("v9", "v9.1")
+    is_v9_2 = variant == "v9.2"
+    is_v9 = variant in ("v9", "v9.1", "v9.2")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v9.1", "v9", "v8", "v7", "v6", "v5")
+    is_v5_or_v6 = variant in ("v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
     use_v6_data = is_v6 and (not args.v3_data)
     num_workers = (4 if use_v6_data else 0) if args.num_workers is None else int(args.num_workers)
     ema_decay = (0.997 if is_v6 else 0.995) if args.ema_decay is None else float(args.ema_decay)
@@ -626,6 +646,7 @@ def main():
         args.steps * args.batch_size, *grid, hard_prob=hard_prob,
         fault_prob=fault_prob, clearance_range=clear_rng, aspect_ratios=asp_list,
         v6_mode=use_v6_data, large_prob=large_prob, ground_prob=ground_prob,
+        v10_physics=is_v9_2,
     )
     loader = _build_train_loader(train_ds, args.batch_size, num_workers)
 
@@ -682,7 +703,7 @@ def main():
     if ck_resumed is not None and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=not migrating)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
@@ -693,11 +714,16 @@ def main():
     crit = CompoundInversionLoss(lambda_data=lambda_data, lambda_ms=args.lambda_ms,
                                  lambda_cls=args.lambda_cls, depth_boost=args.depth_boost,
                                  forward_op=batch_op, use_v6_losses=(is_v6 and (not is_v9) and (not args.v3_loss)),
-                                 lambda_coherence=args.lambda_coherence)
+                                 lambda_coherence=args.lambda_coherence,
+                                 lambda_keel=args.lambda_keel,
+                                 lambda_denoise=args.lambda_denoise)
 
     end_epoch = start_epoch + args.epochs - 1
-    total_steps = max(1, (end_epoch - start_epoch + 1) * args.steps)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    grad_accum = max(1, int(args.grad_accum))
+    opt_steps_per_ep = max(1, math.ceil(args.steps / grad_accum))
+    total_steps = max(1, (end_epoch - start_epoch + 1) * opt_steps_per_ep)
+    opt_params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
     if ck_resumed is not None and not args.warm_restart and not migrating and "optimizer_state_dict" in ck_resumed:
         try:
             opt.load_state_dict(ck_resumed["optimizer_state_dict"])
@@ -707,7 +733,7 @@ def main():
             pass
     if is_v6:
         sched = build_resume_v6_scheduler(
-            opt, None if migrating else ck_resumed, start_epoch, end_epoch, args.steps, args.warmup_epochs,
+            opt, None if migrating else ck_resumed, start_epoch, end_epoch, opt_steps_per_ep, args.warmup_epochs,
             total_epochs=args.total_epochs, warm_restart=(args.warm_restart or migrating), min_lr_frac=0.02,
         )
     elif args.resume:
@@ -809,7 +835,9 @@ def main():
     if args.resume:
         init_vloss, *_ = validate()
         best_ckpt_exists = os.path.exists(os.path.join(args.save_dir, "best_swin3d.pt"))
-        if args.reset_best or not best_ckpt_exists:
+        if not best_ckpt_exists:
+            best = float("inf")
+        elif args.reset_best:
             best = init_vloss
         else:
             best = min(best, init_vloss)
@@ -854,12 +882,15 @@ def main():
         else:
             cur_do = do_prob
         t0, acc, n = time.time(), {}, 0
-        for batch in loader:
+        opt.zero_grad(set_to_none=True)
+        total_batches = len(loader)
+        for step_idx, batch in enumerate(loader, start=1):
             uid = None
             if use_v6_data:
                 x, rho, uid, clean, z_obs = prepare_v6_batch(
                     batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op, cur_do,
                     sim_kwargs=sim_kw, use_v7_input=is_v7, in_channels=val_ch,
+                    v10_physics=is_v9_2,
                 )
             elif is_v5:
                 rho, t, c, nf, _, asp_idx = batch
@@ -907,12 +938,13 @@ def main():
                     aux = {}
                 aux["use_v3_loss"] = True
             loss, m = _call_crit(crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            ema.update(model)
-            sched.step()
+            (loss / float(grad_accum)).backward()
+            if (step_idx % grad_accum == 0) or (step_idx == total_batches):
+                torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                ema.update(model)
+                sched.step()
             for k, v in m.items():
                 acc[k] = acc.get(k, 0.0) + v
             n += 1
@@ -933,6 +965,14 @@ def main():
                 f"sedR {vm.get('sediment_recall', float('nan')):.2f} mafR {vm.get('mafic_recall', float('nan')):.2f} | "
                 f"sp {vm.get('unc_spearman', float('nan')):.2f} aurc {vm.get('aurc', float('nan')):.3f} "
                 f"bd {vm.get('bd_sig_err_ratio', float('nan')):.2f})"
+                + (
+                    f" | sdz {vm.get('signed_centroid_dz', float('nan')):+.0f}m"
+                    f" ({vm.get('pos_centroid_dz', float('nan')):+.0f}/{vm.get('neg_centroid_dz', float('nan')):+.0f})"
+                    f" keel {vm.get('keel_mass_ratio', float('nan')):.2f}"
+                    f" gap {vm.get('gap_leak', float('nan')):.2f}"
+                    f" fp7 {vm.get('far_fp_frac', float('nan')):.3f}"
+                    if is_v9_2 else ""
+                )
             )
             print(msg, flush=True)
             ck = {
