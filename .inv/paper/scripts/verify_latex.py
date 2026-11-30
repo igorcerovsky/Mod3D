@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 _PAPER_DIR = Path(__file__).resolve().parent.parent
+_TEX_DIR = _PAPER_DIR / "tex"
 
 
 def _strip_comments(text: str) -> str:
@@ -102,9 +103,9 @@ def main() -> int:
     errors: list[str] = []
     warnings: list[str] = []
 
-    main_tex = _PAPER_DIR / "main.tex"
-    macros_tex = _PAPER_DIR / "macros_results.tex"
-    bib_file = _PAPER_DIR / "references.bib"
+    main_tex = _TEX_DIR / "main.tex"
+    macros_tex = _TEX_DIR / "macros_results.tex"
+    bib_file = _TEX_DIR / "references.bib"
 
     if not main_tex.is_file():
         print(f"FAIL: missing {main_tex}", file=sys.stderr)
@@ -122,7 +123,7 @@ def main() -> int:
         if forbidden in _strip_comments(main_raw):
             errors.append(f"main.tex contains arXiv-incompatible token: {forbidden!r}")
 
-    tex_files = [main_tex, macros_tex] + sorted(_PAPER_DIR.glob("table_*.tex"))
+    tex_files = [main_tex, macros_tex] + sorted(_TEX_DIR.glob("table_*.tex"))
     combined_stripped = ""
     for tf in tex_files:
         raw = tf.read_text(encoding="utf-8")
@@ -141,7 +142,7 @@ def main() -> int:
     # Check \input targets
     for m in re.finditer(r"\\input\{([^}]+)\}", combined_stripped):
         inc = m.group(1)
-        inc_path = _PAPER_DIR / (inc if inc.endswith(".tex") else f"{inc}.tex")
+        inc_path = _TEX_DIR / (inc if inc.endswith(".tex") else f"{inc}.tex")
         if not inc_path.is_file():
             errors.append(f"Missing \\input target: {inc_path.name}")
 
@@ -176,7 +177,7 @@ def main() -> int:
         if "://" in ft:
             errors.append(f"External URL not permitted in \\includegraphics: {ft}")
             continue
-        fp = _PAPER_DIR / ft
+        fp = _TEX_DIR / ft
         if not fp.is_file() or fp.stat().st_size == 0:
             errors.append(f"Missing or empty figure file: {ft}")
 
