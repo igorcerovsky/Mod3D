@@ -1207,7 +1207,7 @@ class CompoundInversionLoss(nn.Module):
             )
 
         # v9.2: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
-        eff_lambda_keel = (0.06 if is_v9_2 else 0.0) if self.lambda_keel is None else self.lambda_keel
+        eff_lambda_keel = (0.12 if is_v9_2 else 0.0) if self.lambda_keel is None else self.lambda_keel
         l_keel = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
         if eff_lambda_keel > 0.0:
             l_keel = self._compute_keel_centroid_loss(
@@ -1215,7 +1215,7 @@ class CompoundInversionLoss(nn.Module):
                 d3_pos_m, d3_neg_m, a, u_id_masks=u_id_masks, u_id_d3=u_id_d3,
             )
 
-        # v9.2: affine-detrend-invariant noise-free dual 2D denoiser supervision
+        # v9.2: affine-detrend-invariant noise-free dual 2D denoiser supervision (+ affine-nullspace anchor on d_nuis)
         eff_lambda_denoise = (0.18 if is_v9_2 else 0.0) if self.lambda_denoise is None else self.lambda_denoise
         l_denoise = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
         if (
@@ -1230,10 +1230,13 @@ class CompoundInversionLoss(nn.Module):
             vm = aux["valid_mask"].float()
             d_clean_n = d_clean / s_scale
             d_clean_eff = ((1.0 - w_bp) * d_clean_n + w_bp * self._border_project_2d(d_clean_n)) * vm
-            denoised_64 = aux["gn_eff"].float() - aux["d_nuis_64"].float()
+            d_nuis_64 = aux["d_nuis_64"].float()
+            denoised_64 = aux["gn_eff"].float() - d_nuis_64
             xy_64 = self._get_xy_flat(d_clean_eff.shape[-2], d_clean_eff.shape[-1], m_pred.device, d_clean_eff.dtype)
-            dt_64 = self._remove_affine_trend(torch.cat([denoised_64 - d_clean_eff, d_clean_eff], dim=1), vm, xy=xy_64)
-            err_64, d_clean_dt = dt_64[:, 0:1], dt_64[:, 1:2]
+            dt_64 = self._remove_affine_trend(
+                torch.cat([denoised_64 - d_clean_eff, d_clean_eff, d_nuis_64], dim=1), vm, xy=xy_64,
+            )
+            err_64, d_clean_dt, dn64_dt = dt_64[:, 0:1], dt_64[:, 1:2], dt_64[:, 2:3]
             l_d64 = _charbonnier_rmse(
                 (err_64 ** 2).flatten(1).sum(1),
                 (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
@@ -1246,23 +1249,34 @@ class CompoundInversionLoss(nn.Module):
                 (dx_e ** 2).flatten(1).sum(1) + (dy_e ** 2).flatten(1).sum(1),
                 (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
             )
-            l_denoise = 0.65 * l_d64 + 0.35 * l_g64
+            dn64_plane = (d_nuis_64 - dn64_dt) * vm
+            l_plane64 = _charbonnier_rmse(
+                (dn64_plane ** 2).flatten(1).sum(1),
+                vm.flatten(1).sum(1).clamp_min(1.0),
+            )
+            l_denoise = 0.65 * l_d64 + 0.35 * l_g64 + 0.30 * l_plane64
 
             if "d_nuis_mid" in aux and "gn_mid_eff" in aux:
                 vm_m = aux["valid_mid"].float()
                 d_mid_n = F.avg_pool2d(d_clean_n, 2)
                 d_mid_eff = ((1.0 - w_bp) * d_mid_n + w_bp * self._border_project_2d(d_mid_n)) * vm_m
-                denoised_mid = aux["gn_mid_eff"].float() - aux["d_nuis_mid"].float()
+                d_nuis_mid = aux["d_nuis_mid"].float()
+                denoised_mid = aux["gn_mid_eff"].float() - d_nuis_mid
                 xy_m = self._get_xy_flat(d_mid_eff.shape[-2], d_mid_eff.shape[-1], m_pred.device, d_mid_eff.dtype)
                 dt_m = self._remove_affine_trend(
-                    torch.cat([denoised_mid - d_mid_eff, d_mid_eff], dim=1), vm_m, xy=xy_m,
+                    torch.cat([denoised_mid - d_mid_eff, d_mid_eff, d_nuis_mid], dim=1), vm_m, xy=xy_m,
                 )
-                err_mid, d_mid_dt = dt_m[:, 0:1], dt_m[:, 1:2]
+                err_mid, d_mid_dt, dnm_dt = dt_m[:, 0:1], dt_m[:, 1:2], dt_m[:, 2:3]
                 l_dm = _charbonnier_rmse(
                     (err_mid ** 2).flatten(1).sum(1),
                     (d_mid_dt ** 2).flatten(1).sum(1) + 1e-6,
                 )
-                l_denoise = 0.75 * l_denoise + 0.25 * l_dm
+                dnm_plane = (d_nuis_mid - dnm_dt) * vm_m
+                l_planem = _charbonnier_rmse(
+                    (dnm_plane ** 2).flatten(1).sum(1),
+                    vm_m.flatten(1).sum(1).clamp_min(1.0),
+                )
+                l_denoise = 0.75 * l_denoise + 0.25 * (l_dm + 0.30 * l_planem)
 
         w_sup = l_sup
         w_cls = self.lambda_cls * l_cls

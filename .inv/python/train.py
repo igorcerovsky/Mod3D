@@ -487,9 +487,11 @@ def parse_args():
     p.add_argument("--lambda-coherence", type=float, default=None,
                    help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1/v9.2, 0.0 otherwise)")
     p.add_argument("--lambda-keel", type=float, default=None,
-                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.06 for v9.2, 0.0 otherwise)")
+                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.12 for v9.2, 0.0 otherwise)")
     p.add_argument("--lambda-denoise", type=float, default=None,
                    help="affine-detrend-invariant dual 2D denoiser loss weight (default: 0.18 for v9.2, 0.0 otherwise)")
+    p.add_argument("--grad-clip", type=float, default=None,
+                   help="global L2 gradient clip norm (default: 2.5 for v9.2, 1.0 otherwise)")
     p.add_argument("--depth-boost", type=float, default=0.5, help="depth sensitivity ramp in loss [0.0 = uniform]")
     p.add_argument("--ema-decay", type=float, default=None,
                    help="EMA decay for eval/best weights (default: 0.997 for v6/v7, 0.995 for v1-v5; 0 disables)")
@@ -506,7 +508,8 @@ def parse_args():
                    help="v5/v6/v7 capacity tier: slim, base, heavy")
     p.add_argument("--curriculum-epochs", type=int, default=25,
                    help="number of initial epochs to ramp difficulty & max clearance (0 disables)")
-    p.add_argument("--dropout", type=float, default=0.05, help="Dropout3d/MLP rate for v5/v6/v7")
+    p.add_argument("--dropout", type=float, default=None,
+                   help="Dropout3d/MLP rate for v5+ (default: 0.05; overrides checkpoint dropout when explicitly passed on --resume)")
     p.add_argument("--fault-prob", type=float, default=0.40, help="v5/v6/v7 dipping fault cut probability")
     p.add_argument("--dropout-prob", type=float, default=0.35, help="v5/v6/v7 missing-station infill prob")
     p.add_argument("--large-prob", type=float, default=LARGE_BODY_PROB_V6,
@@ -539,39 +542,40 @@ def main():
     grid = (NX, NY, NZ, CELL, CELL, CELL)
     depth_total = NZ * CELL
 
+    eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
     if args.variant == "v9.2":
         if V9_2_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9.2 requires V9_2_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_2_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v9.1":
         if V9_1_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9.1 requires V9_1_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_1_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v9":
         if V9_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9 requires V9_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v8":
         if V8_SIZE_PRESETS is None:
             raise RuntimeError("--variant v8 requires V8_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V8_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v7":
         if V7_SIZE_PRESETS is None:
             raise RuntimeError("--variant v7 requires V7_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V7_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v6":
         if V6_SIZE_PRESETS is None:
             raise RuntimeError("--variant v6 requires V6_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V6_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v5":
         arch = dict(V5_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     else:
         arch = dict(ARCH_BY_VARIANT[args.variant])
     start_epoch, best, ck_resumed, migrating = 1, float("inf"), None, False
@@ -587,6 +591,8 @@ def main():
             )
         else:
             arch = dict(ck_arch)
+            if args.dropout is not None and "dropout" in arch:
+                arch["dropout"] = float(args.dropout)
             if "epoch" in ck_resumed:
                 start_epoch = ck_resumed["epoch"] + 1
             if "val_loss" in ck_resumed:
@@ -601,6 +607,7 @@ def main():
     is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2")
     is_v5 = variant == "v5"
     is_v5_or_v6 = variant in ("v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    grad_clip = (2.5 if is_v9_2 else 1.0) if args.grad_clip is None else float(args.grad_clip)
     use_v6_data = is_v6 and (not args.v3_data)
     num_workers = (4 if use_v6_data else 0) if args.num_workers is None else int(args.num_workers)
     ema_decay = (0.997 if is_v6 else 0.995) if args.ema_decay is None else float(args.ema_decay)
@@ -940,7 +947,7 @@ def main():
             loss, m = _call_crit(crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid)
             (loss / float(grad_accum)).backward()
             if (step_idx % grad_accum == 0) or (step_idx == total_batches):
-                torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
+                torch.nn.utils.clip_grad_norm_(opt_params, grad_clip)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 ema.update(model)

@@ -333,6 +333,12 @@ def test_v9_2_presets_denoiser_losses_and_warmstart_from_v9_1():
     assert st_ex["loss_denoise"] < 1e-3, f"Expected ~0 affine-invariant denoise loss, got {st_ex['loss_denoise']}"
     assert st_ex["loss_data"] < 1e-6, f"Expected ~0 locally normalized data loss at exact match, got {st_ex['loss_data']}"
 
+    # Affine-nullspace anchor on d_nuis: injecting a bogus constant DC offset in d_nuis_64 must be penalized
+    aux_dc = dict(aux_exact)
+    aux_dc["d_nuis_64"] = torch.full_like(d_n, -0.15)
+    _, st_dc = crit(m_true.clone(), m_true, d_clean=d_clean, z_obs=z_obs, aux=aux_dc, unit_id=unit_id)
+    assert st_dc["loss_denoise"] > 0.03, f"Expected d_nuis affine-nullspace penalty > 0.03, got {st_dc['loss_denoise']}"
+
     # Wide-dynamic-range field loss: scale-invariant across 100x amplitude & sensitive to small secondary bodies
     m_pair = torch.zeros(1, 1, D, H, W)
     m_pair[0, 0, 6:16, 10:26, 10:26] = 1.60   # large strong body

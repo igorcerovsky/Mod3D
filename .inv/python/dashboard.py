@@ -128,10 +128,10 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     charts_html = (
         "" if demo_mode else
         """<div class="charts-grid">
-  <div class="chart-card">
+  <div id="cardLoss" class="chart-card" data-chart-id="Loss">
     <h4>
-      <span>Train &amp; Validation Loss</span>
-      <span style="display:flex;align-items:center;gap:6px;">
+      <span class="chart-title-dbl" data-expand-chart="Loss" title="Double-click to toggle full-size view">Train &amp; Validation Loss</span>
+      <span class="chart-compact-actions">
         <span style="display:inline-flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 2px;gap:2px;font-size:0.68rem;">
           <label id="lblLossLog" style="cursor:pointer;padding:1px 5px;border-radius:3px;background:var(--btn-active-bg);color:var(--btn-active-fg);" title="Logarithmic Y axis">
             <input type="radio" name="lossScale" value="log" id="radLossLog" checked style="display:none;">Log
@@ -140,34 +140,71 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
             <input type="radio" name="lossScale" value="lin" id="radLossLin" style="display:none;">Lin
           </label>
         </span>
-        <span style="font-size:0.72rem;color:var(--text-secondary);">Click to seek</span>
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="Loss" aria-expanded="false" aria-label="Expand Train &amp; Validation Loss chart" title="Expand full size (or double-click chart)">&#x2922;</button>
       </span>
+      <span id="tbLoss" class="chart-exp-toolbar"></span>
     </h4>
     <div id="legLoss" class="chart-legend"></div>
     <svg id="svgLoss" class="chart-svg"></svg>
   </div>
-  <div class="chart-card">
-    <h4><span>Data Misfit &amp; Relative Errors [0..max]</span> <span style="font-size:0.72rem;color:var(--text-secondary);">Click to seek</span></h4>
+  <div id="cardMisfit" class="chart-card" data-chart-id="Misfit">
+    <h4>
+      <span class="chart-title-dbl" data-expand-chart="Misfit" title="Double-click to toggle full-size view">Data Misfit &amp; Relative Errors [0..max]</span>
+      <span class="chart-compact-actions">
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="Misfit" aria-expanded="false" aria-label="Expand Data Misfit chart" title="Expand full size (or double-click chart)">&#x2922;</button>
+      </span>
+      <span id="tbMisfit" class="chart-exp-toolbar"></span>
+    </h4>
     <div id="legMisfit" class="chart-legend"></div>
     <svg id="svgMisfit" class="chart-svg"></svg>
   </div>
-  <div class="chart-card">
-    <h4><span>3D IoU &amp; Amplitude Recovery [0..1]</span> <span style="font-size:0.72rem;color:var(--text-secondary);">Click to seek</span></h4>
+  <div id="cardIoU" class="chart-card" data-chart-id="IoU">
+    <h4>
+      <span class="chart-title-dbl" data-expand-chart="IoU" title="Double-click to toggle full-size view">3D IoU &amp; Amplitude Recovery [0..1]</span>
+      <span class="chart-compact-actions">
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="IoU" aria-expanded="false" aria-label="Expand 3D IoU chart" title="Expand full size (or double-click chart)">&#x2922;</button>
+      </span>
+      <span id="tbIoU" class="chart-exp-toolbar"></span>
+    </h4>
     <div id="legIoU" class="chart-legend"></div>
     <svg id="svgIoU" class="chart-svg"></svg>
   </div>
-  <div class="chart-card">
-    <h4><span>Lithology Recall &amp; Uncertainty Calibration [0..1]</span> <span style="font-size:0.72rem;color:var(--text-secondary);">Click to seek</span></h4>
+  <div id="cardLithoUnc" class="chart-card" data-chart-id="LithoUnc">
+    <h4>
+      <span class="chart-title-dbl" data-expand-chart="LithoUnc" title="Double-click to toggle full-size view">Lithology Recall &amp; Uncertainty Calibration [0..1]</span>
+      <span class="chart-compact-actions">
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="LithoUnc" aria-expanded="false" aria-label="Expand Lithology Recall chart" title="Expand full size (or double-click chart)">&#x2922;</button>
+      </span>
+      <span id="tbLithoUnc" class="chart-exp-toolbar"></span>
+    </h4>
     <div id="legLithoUnc" class="chart-legend"></div>
     <svg id="svgLithoUnc" class="chart-svg"></svg>
   </div>
-  <div class="chart-card">
-    <h4><span>Centroid Depth Error |dz| [m]</span> <span style="font-size:0.72rem;color:var(--text-secondary);">Click to seek</span></h4>
+  <div id="cardDz" class="chart-card" data-chart-id="Dz">
+    <h4>
+      <span class="chart-title-dbl" data-expand-chart="Dz" title="Double-click to toggle full-size view">Centroid Depth Error |dz| [m]</span>
+      <span class="chart-compact-actions">
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="Dz" aria-expanded="false" aria-label="Expand Centroid Depth Error chart" title="Expand full size (or double-click chart)">&#x2922;</button>
+      </span>
+      <span id="tbDz" class="chart-exp-toolbar"></span>
+    </h4>
     <div id="legDz" class="chart-legend"></div>
     <svg id="svgDz" class="chart-svg"></svg>
   </div>
-  <div class="chart-card">
-    <h4><span>Boundary Uncertainty Ratio &amp; AURC [log]</span> <span style="font-size:0.72rem;color:var(--text-secondary);">Click to seek</span></h4>
+  <div id="cardRatio" class="chart-card" data-chart-id="Ratio">
+    <h4>
+      <span class="chart-title-dbl" data-expand-chart="Ratio" title="Double-click to toggle full-size view">Boundary Uncertainty Ratio &amp; AURC [log]</span>
+      <span class="chart-compact-actions">
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="Ratio" aria-expanded="false" aria-label="Expand Boundary Uncertainty Ratio chart" title="Expand full size (or double-click chart)">&#x2922;</button>
+      </span>
+      <span id="tbRatio" class="chart-exp-toolbar"></span>
+    </h4>
     <div id="legRatio" class="chart-legend"></div>
     <svg id="svgRatio" class="chart-svg"></svg>
   </div>
@@ -221,7 +258,7 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
 </div>"""
         if demo_mode else
         """<div class="shortcut-footer">
-  Keyboard shortcuts: <kbd>&larr;</kbd> / <kbd>&rarr;</kbd> step epochs &bull; <kbd>Space</kbd> play/pause &bull; <kbd>Home</kbd> / <kbd>End</kbd> first/latest &bull; 2D: hover voxels &bull; 3D: drag to orbit, scroll to zoom, double-click to reset
+  Keyboard shortcuts: <kbd>&larr;</kbd> / <kbd>&rarr;</kbd> step epochs &bull; <kbd>Space</kbd> play/pause &bull; <kbd>Home</kbd> / <kbd>End</kbd> first/latest &bull; Dbl-click graph to expand (<kbd>Esc</kbd> to collapse) &bull; 2D: hover voxels &bull; 3D: drag to orbit, scroll to zoom, double-click to reset
 </div>"""
     )
     meta_name = f"vol3d_{version_tag}_meta.js" if (demo_mode and version_tag) else "vol3d_meta.js"
@@ -862,6 +899,11 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
   .chart-card-wide {
     grid-column: 1 / -1;
   }
+  .chart-card-expanded {
+    grid-column: 1 / -1;
+    border-color: #0284c7;
+    box-shadow: 0 2px 10px rgba(2, 132, 199, 0.14);
+  }
   .chart-card h4 {
     font-size: 0.72rem;
     color: var(--text-secondary);
@@ -869,6 +911,46 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     margin-bottom: 3px;
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .chart-title-dbl {
+    cursor: pointer;
+    user-select: none;
+  }
+  .chart-title-dbl:hover {
+    color: var(--text-primary);
+  }
+  .chart-compact-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .chart-hint {
+    font-size: 0.68rem;
+    color: var(--text-secondary);
+    font-weight: 400;
+  }
+  .chart-expand-btn {
+    padding: 1px 5px;
+    font-size: 0.68rem;
+    line-height: 1.1;
+  }
+  .chart-exp-toolbar {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chart-card-expanded .chart-exp-toolbar {
+    display: flex;
+  }
+  .chart-card-expanded .chart-compact-actions {
+    display: none;
+  }
+  .chart-card-expanded svg.chart-svg {
+    height: 220px;
   }
   .chart-legend {
     display: flex;
@@ -908,6 +990,7 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     height: 92px;
     display: block;
     cursor: pointer;
+    user-select: none;
   }
   svg.chart-svg-tall {
     height: 220px;
@@ -1897,12 +1980,16 @@ __DATA_SCRIPTS_HTML__
     const lblLossLin = document.getElementById('lblLossLin');
     function setLossScale(useLog) {
       lossLogScale = useLog;
+      if (chartStates.Loss) chartStates.Loss.logScale = useLog;
+      if (radLossLog) radLossLog.checked = useLog;
+      if (radLossLin) radLossLin.checked = !useLog;
       if (lblLossLog) { lblLossLog.style.background = useLog ? '#0284c7' : 'transparent'; lblLossLog.style.color = useLog ? '#fff' : 'inherit'; }
       if (lblLossLin) { lblLossLin.style.background = useLog ? 'transparent' : '#0284c7'; lblLossLin.style.color = useLog ? 'inherit' : '#fff'; }
-      renderAllCharts();
+      renderChartById('Loss');
     }
     if (radLossLog) radLossLog.addEventListener('change', () => setLossScale(true));
     if (radLossLin) radLossLin.addEventListener('change', () => setLossScale(false));
+    setupExpandableCharts(setLossScale);
 
     const radCompVal = document.getElementById('radCompVal');
     const radCompTrain = document.getElementById('radCompTrain');
@@ -2036,6 +2123,10 @@ __DATA_SCRIPTS_HTML__
         } else if (e.key === 'End') {
           e.preventDefault(); showSample(maxStart);
         }
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (collapseAllExpandedCharts()) e.preventDefault();
         return;
       }
       if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
@@ -4461,65 +4552,334 @@ void main() {
     }).join('');
   }
 
-  function renderAllCharts() {
+  const CHART_DEFS = [
+    {
+      id: 'Loss', cardId: 'cardLoss', svgId: 'svgLoss', legId: 'legLoss', tbId: 'tbLoss',
+      defaultLog: true, compactMin: null, compactMax: null, fmt: 'num',
+      getSeries: (pal) => [
+        { key: 'train_loss', color: pal.lossColor, label: 'Train Loss' },
+        { key: 'val_loss', color: pal.valColor, label: 'Val Loss' },
+        { key: 'val_gc_loss', color: '#059669', label: 'GC Loss', dash: true },
+        { key: 'val_hl_loss', color: '#8b5cf6', label: 'HL Loss', dash: true },
+        { key: 'val_air_loss', color: '#06b6d4', label: 'Air Loss', dash: true },
+        { key: 'val_ma_loss', color: '#f59e0b', label: 'MA Loss', dash: true }
+      ]
+    },
+    {
+      id: 'Misfit', cardId: 'cardMisfit', svgId: 'svgMisfit', legId: 'legMisfit', tbId: 'tbMisfit',
+      defaultLog: false, compactMin: 0.0, compactMax: null, fmt: 'num',
+      getSeries: (pal) => [
+        { key: 'data_rel_misfit', color: pal.misfitColor, label: 'Data Misfit' },
+        { key: 'body_l1_rel', color: '#f59e0b', label: 'Body Rel L1' },
+        { key: 'l1_rel', color: pal.lossColor, label: 'Full Rel L1' },
+        { key: 'halo_opp', color: pal.dzColor, label: 'Opp Halo', dash: true },
+        { key: 'gap_leak', color: '#a855f7', label: 'Gap Fusion', dash: true },
+        { key: 'far_fp_frac', color: '#06b6d4', label: 'Far FP >7', dash: true },
+        { key: 'val_coherence', color: '#ec4899', label: 'Val Coherence' },
+        { key: 'train_coherence', color: '#ec4899', label: 'Train Coherence', dash: true }
+      ]
+    },
+    {
+      id: 'IoU', cardId: 'cardIoU', svgId: 'svgIoU', legId: 'legIoU', tbId: 'tbIoU',
+      defaultLog: false, compactMin: 0.0, compactMax: 1.0, fmt: 'num3',
+      getSeries: (pal) => [
+        { key: 'iou', color: pal.valColor, label: '3D IoU' },
+        { key: 'amp_ratio', color: pal.lossColor, label: 'Amp Ratio' },
+        { key: 'keel_mass_ratio', color: '#ec4899', label: 'Keel Ratio' },
+        { key: 'val_gc_iou', color: '#059669', label: 'GC IoU', dash: true },
+        { key: 'val_hl_iou', color: '#8b5cf6', label: 'HL IoU', dash: true },
+        { key: 'val_air_iou', color: '#06b6d4', label: 'Air IoU', dash: true },
+        { key: 'val_ma_iou', color: '#f59e0b', label: 'MA IoU', dash: true }
+      ]
+    },
+    {
+      id: 'LithoUnc', cardId: 'cardLithoUnc', svgId: 'svgLithoUnc', legId: 'legLithoUnc', tbId: 'tbLithoUnc',
+      defaultLog: false, compactMin: 0.0, compactMax: 1.0, fmt: 'num3',
+      getSeries: (pal) => [
+        { key: 'sediment_recall', color: '#38bdf8', label: 'Sed Recall' },
+        { key: 'mafic_recall', color: '#fb923c', label: 'Mafic Recall' },
+        { key: 'fg_1sig_cov', color: pal.valColor, label: 'FG 1\u03c3 Cov' },
+        { key: 'unc_spearman', color: pal.misfitColor, label: 'Unc Spearman' }
+      ]
+    },
+    {
+      id: 'Dz', cardId: 'cardDz', svgId: 'svgDz', legId: 'legDz', tbId: 'tbDz',
+      defaultLog: false, compactMin: null, compactMax: null, fmt: 'm',
+      getSeries: (pal) => [
+        { key: 'centroid_dz', color: pal.dzColor, label: '|dz| All [m]' },
+        { key: 'hard_dz', color: '#f59e0b', label: '|dz| Hard [m]', dash: true },
+        { key: 'signed_centroid_dz', color: '#38bdf8', label: 'Signed dz [m]', dash: true, signed: true },
+        { key: 'pos_centroid_dz', color: '#fb7185', label: 'Signed +dz [m]', dash: true, signed: true },
+        { key: 'neg_centroid_dz', color: '#60a5fa', label: 'Signed -dz [m]', dash: true, signed: true }
+      ]
+    },
+    {
+      id: 'Ratio', cardId: 'cardRatio', svgId: 'svgRatio', legId: 'legRatio', tbId: 'tbRatio',
+      defaultLog: true, compactMin: null, compactMax: null, fmt: 'num',
+      getSeries: (pal) => [
+        { key: 'bd_sig_err_ratio', color: pal.lossColor, label: 'Bd \u03c3/|err|' },
+        { key: 'aurc', color: pal.misfitColor, label: 'AURC', dash: true }
+      ]
+    }
+  ];
+
+  const CHART_DEF_MAP = Object.fromEntries(CHART_DEFS.map(d => [d.id, d]));
+  const chartStates = Object.fromEntries(CHART_DEFS.map(d => [d.id, {
+    expanded: false,
+    logScale: d.defaultLog,
+    lastN: 0,
+    hiddenKeys: new Set()
+  }]));
+  let syncCompactLossScaleFn = null;
+
+  function getWindowStartIdx(totalN, lastN) {
+    if (!lastN || lastN <= 0 || lastN >= totalN) return 0;
+    return Math.max(0, totalN - lastN);
+  }
+
+  function formatChartLegendVal(v, fmt, signed) {
+    if (v == null || !isFinite(v)) return '';
+    if (fmt === 'm') {
+      const sgn = signed && v >= 0 ? '+' : '';
+      return `${sgn}${v.toFixed(1)}m`;
+    }
+    if (fmt === 'num3') return v.toFixed(3);
+    const av = Math.abs(v);
+    if (av >= 10) return v.toFixed(1);
+    return av >= 0.1 ? v.toFixed(3) : v.toFixed(4);
+  }
+
+  function setupExpandableCharts(setLossScaleFn) {
+    syncCompactLossScaleFn = setLossScaleFn || null;
+    CHART_DEFS.forEach(def => {
+      const tb = document.getElementById(def.tbId);
+      if (tb) {
+        const sid = def.id;
+        tb.innerHTML = `
+          <span style="display:inline-flex;align-items:center;gap:4px;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 6px;font-size:0.68rem;" title="Slide to zoom into the last N epochs (rightmost = All)">
+            <span style="color:var(--text-secondary);">Window:</span>
+            <input type="range" id="chartWinSlider_${sid}" min="5" max="100" value="100" style="width:92px;height:14px;margin:0;cursor:pointer;">
+            <span id="chartWinVal_${sid}" style="min-width:48px;text-align:right;font-family:ui-monospace,monospace;font-weight:600;">All</span>
+          </span>
+          <span style="display:inline-flex;align-items:center;gap:2px;">
+            <button type="button" class="playback-btn chart-win-btn" data-chart-win-id="${sid}" data-win-last="0" style="padding:1px 5px;font-size:0.66rem;" title="Show all epochs">All</button>
+            <button type="button" class="playback-btn chart-win-btn" data-chart-win-id="${sid}" data-win-last="100" style="padding:1px 5px;font-size:0.66rem;" title="Show last 100 epochs">100</button>
+            <button type="button" class="playback-btn chart-win-btn" data-chart-win-id="${sid}" data-win-last="50" style="padding:1px 5px;font-size:0.66rem;" title="Show last 50 epochs">50</button>
+            <button type="button" class="playback-btn chart-win-btn" data-chart-win-id="${sid}" data-win-last="25" style="padding:1px 5px;font-size:0.66rem;" title="Show last 25 epochs">25</button>
+          </span>
+          <span style="display:inline-flex;align-items:center;gap:2px;">
+            <button type="button" id="btnChartAll_${sid}" class="playback-btn" style="padding:1px 5px;font-size:0.66rem;" title="Show all curves">Show All</button>
+            <button type="button" id="btnChartNone_${sid}" class="playback-btn" style="padding:1px 5px;font-size:0.66rem;" title="Hide all curves">None</button>
+          </span>
+          <span style="display:inline-flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 2px;gap:2px;font-size:0.68rem;">
+            <label id="lblChartLog_${sid}" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Logarithmic Y axis">
+              <input type="radio" name="chartScale_${sid}" value="log" id="radChartLog_${sid}" style="display:none;">Log
+            </label>
+            <label id="lblChartLin_${sid}" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Linear Y axis">
+              <input type="radio" name="chartScale_${sid}" value="lin" id="radChartLin_${sid}" style="display:none;">Lin
+            </label>
+          </span>
+          <span style="font-size:0.68rem;color:var(--text-secondary);font-weight:400;">Click legend to toggle &bull; Shift/Dbl-click to solo</span>
+          <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="${sid}" aria-expanded="true" title="Collapse back to grid (or double-click chart / press Esc)">&#x2921; Collapse</button>
+        `;
+
+        const sl = document.getElementById(`chartWinSlider_${sid}`);
+        const setChartLastN = (nVal) => {
+          const totalN = getEpochs().length;
+          const n = parseInt(nVal, 10) || 0;
+          chartStates[sid].lastN = (n <= 0 || (totalN > 0 && n >= totalN)) ? 0 : Math.max(2, n);
+          renderChartById(sid);
+        };
+        if (sl) {
+          sl.addEventListener('input', () => {
+            const maxV = parseInt(sl.max, 10) || 100;
+            const v = parseInt(sl.value, 10) || maxV;
+            setChartLastN(v >= maxV ? 0 : v);
+          });
+        }
+        tb.querySelectorAll('.chart-win-btn').forEach(btn => {
+          btn.addEventListener('click', () => setChartLastN(parseInt(btn.getAttribute('data-win-last') || '0', 10)));
+        });
+        const btnAll = document.getElementById(`btnChartAll_${sid}`);
+        if (btnAll) btnAll.addEventListener('click', () => { chartStates[sid].hiddenKeys.clear(); renderChartById(sid); });
+        const btnNone = document.getElementById(`btnChartNone_${sid}`);
+        if (btnNone) btnNone.addEventListener('click', () => {
+          def.getSeries(getThemePalette()).forEach(s => chartStates[sid].hiddenKeys.add(s.key));
+          renderChartById(sid);
+        });
+        const radLog = document.getElementById(`radChartLog_${sid}`);
+        const radLin = document.getElementById(`radChartLin_${sid}`);
+        const applyScale = (useLog) => {
+          chartStates[sid].logScale = useLog;
+          if (sid === 'Loss' && syncCompactLossScaleFn) {
+            syncCompactLossScaleFn(useLog);
+          } else {
+            renderChartById(sid);
+          }
+        };
+        if (radLog) radLog.addEventListener('change', () => applyScale(true));
+        if (radLin) radLin.addEventListener('change', () => applyScale(false));
+      }
+
+      const card = document.getElementById(def.cardId);
+      if (card) {
+        card.querySelectorAll(`[data-expand-chart="${def.id}"]`).forEach(el => {
+          if (el.tagName === 'BUTTON') {
+            el.addEventListener('click', (e) => {
+              e.stopPropagation();
+              toggleChartExpand(def.id);
+            });
+          } else {
+            el.addEventListener('dblclick', (e) => {
+              e.preventDefault();
+              toggleChartExpand(def.id);
+            });
+          }
+        });
+      }
+      const svg = document.getElementById(def.svgId);
+      if (svg) {
+        svg.addEventListener('dblclick', (e) => {
+          e.preventDefault();
+          toggleChartExpand(def.id);
+        });
+      }
+    });
+  }
+
+  function syncExpandedChartToolbar(def, totalN) {
+    const sid = def.id;
+    const st = chartStates[sid];
+    const sl = document.getElementById(`chartWinSlider_${sid}`);
+    const lbl = document.getElementById(`chartWinVal_${sid}`);
+    const maxN = Math.max(5, totalN);
+    const effN = (st.lastN > 0 && st.lastN < totalN) ? st.lastN : maxN;
+    if (sl) {
+      sl.min = Math.min(5, maxN);
+      sl.max = maxN;
+      sl.value = effN;
+      sl.disabled = totalN <= 5;
+    }
+    if (lbl) {
+      lbl.textContent = (st.lastN > 0 && st.lastN < totalN) ? `Last ${st.lastN}` : `All (${totalN})`;
+    }
+    const tb = document.getElementById(def.tbId);
+    if (tb) {
+      tb.querySelectorAll('.chart-win-btn').forEach(btn => {
+        const target = parseInt(btn.getAttribute('data-win-last') || '0', 10);
+        const isAct = (target === 0 && (st.lastN <= 0 || st.lastN >= totalN)) || (target > 0 && st.lastN === target && target < totalN);
+        btn.style.background = isAct ? '#0284c7' : '';
+        btn.style.color = isAct ? '#fff' : '';
+        btn.style.borderColor = isAct ? '#0369a1' : '';
+      });
+    }
+    const radLog = document.getElementById(`radChartLog_${sid}`);
+    const radLin = document.getElementById(`radChartLin_${sid}`);
+    const lblLog = document.getElementById(`lblChartLog_${sid}`);
+    const lblLin = document.getElementById(`lblChartLin_${sid}`);
+    if (radLog) radLog.checked = st.logScale;
+    if (radLin) radLin.checked = !st.logScale;
+    if (lblLog) { lblLog.style.background = st.logScale ? '#0284c7' : 'transparent'; lblLog.style.color = st.logScale ? '#fff' : 'inherit'; }
+    if (lblLin) { lblLin.style.background = st.logScale ? 'transparent' : '#0284c7'; lblLin.style.color = st.logScale ? 'inherit' : '#fff'; }
+  }
+
+  function renderInteractiveChartLegend(def, activeSeries, epIdx) {
+    const el = document.getElementById(def.legId);
+    if (!el) return;
+    const st = chartStates[def.id];
+    const epochs = getEpochs();
+    const rec = (epIdx >= 0 && epIdx < epochs.length) ? epochs[epIdx] : (epochs.length ? epochs[epochs.length - 1] : null);
+    el.innerHTML = activeSeries.map(s => {
+      const hidden = st.hiddenKeys.has(s.key);
+      const dash = s.dash ? 'background:repeating-linear-gradient(90deg,' + s.color + ' 0 3px,transparent 3px 5px);' : 'background:' + s.color + ';';
+      let valTxt = '';
+      if (rec && rec[s.key] != null && isFinite(rec[s.key])) {
+        valTxt = ` <span style="opacity:0.85;">${formatChartLegendVal(rec[s.key], def.fmt, !!s.signed)}</span>`;
+      }
+      const cls = 'chart-legend-item interactive' + (hidden ? ' muted' : '');
+      const chk = hidden ? '\u2610' : '\u2611';
+      return `<span class="${cls}" data-series-key="${s.key}" title="Click to toggle ${s.label} \u2022 Shift-click or double-click to solo"><span style="font-size:0.72rem;line-height:1;">${chk}</span><span class="chart-legend-swatch" style="${dash}"></span>${s.label}${valTxt}</span>`;
+    }).join('');
+    el.querySelectorAll('[data-series-key]').forEach(node => {
+      const soloSeries = (skey) => {
+        const visibleKeys = activeSeries.filter(s => !st.hiddenKeys.has(s.key)).map(s => s.key);
+        if (visibleKeys.length === 1 && visibleKeys[0] === skey) {
+          st.hiddenKeys.clear();
+        } else {
+          activeSeries.forEach(s => {
+            if (s.key === skey) st.hiddenKeys.delete(s.key);
+            else st.hiddenKeys.add(s.key);
+          });
+        }
+        renderChartById(def.id);
+      };
+      node.onclick = (e) => {
+        e.stopPropagation();
+        const skey = node.getAttribute('data-series-key');
+        if (e.shiftKey) { soloSeries(skey); return; }
+        if (st.hiddenKeys.has(skey)) st.hiddenKeys.delete(skey);
+        else st.hiddenKeys.add(skey);
+        renderChartById(def.id);
+      };
+      node.ondblclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        soloSeries(node.getAttribute('data-series-key'));
+      };
+    });
+  }
+
+  function toggleChartExpand(chartId, forceState = null) {
+    const def = CHART_DEF_MAP[chartId];
+    const st = chartStates[chartId];
+    if (!def || !st) return;
+    st.expanded = (forceState != null) ? !!forceState : !st.expanded;
+    const card = document.getElementById(def.cardId);
+    if (card) {
+      card.classList.toggle('chart-card-expanded', st.expanded);
+      const compactBtn = card.querySelector('.chart-compact-actions .chart-expand-btn');
+      if (compactBtn) compactBtn.setAttribute('aria-expanded', st.expanded ? 'true' : 'false');
+    }
+    renderChartById(chartId);
+    if (st.expanded && card && typeof card.scrollIntoView === 'function') {
+      const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      card.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', block: 'nearest' });
+    }
+  }
+
+  function collapseAllExpandedCharts() {
+    let changed = false;
+    CHART_DEFS.forEach(def => {
+      if (chartStates[def.id].expanded) {
+        toggleChartExpand(def.id, false);
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  function renderChartById(chartId) {
+    const def = CHART_DEF_MAP[chartId];
+    const st = chartStates[chartId];
+    if (!def || !st) return;
     const pal = getThemePalette();
-    // 1. Train & Validation Loss together (same scale)
-    renderSvgChart('svgLoss', 'legLoss', [
-      { key: 'train_loss', color: pal.lossColor, label: 'Train Loss' },
-      { key: 'val_loss', color: pal.valColor, label: 'Val Loss' },
-      { key: 'val_gc_loss', color: '#059669', label: 'GC Loss', dash: true },
-      { key: 'val_hl_loss', color: '#8b5cf6', label: 'HL Loss', dash: true },
-      { key: 'val_air_loss', color: '#06b6d4', label: 'Air Loss', dash: true },
-      { key: 'val_ma_loss', color: '#f59e0b', label: 'MA Loss', dash: true }
-    ], null, null, lossLogScale);
+    const epochs = getEpochs();
+    const allSeries = def.getSeries(pal);
+    const activeSeries = allSeries.filter(s => epochs.some(r => r[s.key] != null && isFinite(r[s.key])));
+    if (st.expanded) {
+      syncExpandedChartToolbar(def, epochs.length);
+      renderInteractiveChartLegend(def, activeSeries, currentIndex);
+      const visibleSeries = activeSeries.filter(s => !st.hiddenKeys.has(s.key));
+      const startIdx = getWindowStartIdx(epochs.length, st.lastN);
+      renderSvgChart(def.svgId, null, visibleSeries, null, null, st.logScale, 860, 220, true, startIdx);
+    } else {
+      renderSvgChart(def.svgId, def.legId, allSeries, def.compactMin, def.compactMax, st.logScale, 420, 125, false, 0);
+    }
+  }
 
-    // 2. Data misfit & relative errors (~0.0 .. 0.6)
-    renderSvgChart('svgMisfit', 'legMisfit', [
-      { key: 'data_rel_misfit', color: pal.misfitColor, label: 'Data Misfit' },
-      { key: 'body_l1_rel', color: '#f59e0b', label: 'Body Rel L1' },
-      { key: 'l1_rel', color: pal.lossColor, label: 'Full Rel L1' },
-      { key: 'halo_opp', color: pal.dzColor, label: 'Opp Halo', dash: true },
-      { key: 'gap_leak', color: '#a855f7', label: 'Gap Fusion', dash: true },
-      { key: 'far_fp_frac', color: '#06b6d4', label: 'Far FP >7', dash: true },
-      { key: 'val_coherence', color: '#ec4899', label: 'Val Coherence' },
-      { key: 'train_coherence', color: '#ec4899', label: 'Train Coherence', dash: true }
-    ], 0.0, null, false);
-
-    // 3. 3D IoU & Amplitude Recovery [0..1]
-    renderSvgChart('svgIoU', 'legIoU', [
-      { key: 'iou', color: pal.valColor, label: '3D IoU' },
-      { key: 'amp_ratio', color: pal.lossColor, label: 'Amp Ratio' },
-      { key: 'keel_mass_ratio', color: '#ec4899', label: 'Keel Ratio' },
-      { key: 'val_gc_iou', color: '#059669', label: 'GC IoU', dash: true },
-      { key: 'val_hl_iou', color: '#8b5cf6', label: 'HL IoU', dash: true },
-      { key: 'val_air_iou', color: '#06b6d4', label: 'Air IoU', dash: true },
-      { key: 'val_ma_iou', color: '#f59e0b', label: 'MA IoU', dash: true }
-    ], 0.0, 1.0, false);
-
-    // 4. Lithology Recall & Uncertainty Calibration [0..1]
-    renderSvgChart('svgLithoUnc', 'legLithoUnc', [
-      { key: 'sediment_recall', color: '#38bdf8', label: 'Sed Recall' },
-      { key: 'mafic_recall', color: '#fb923c', label: 'Mafic Recall' },
-      { key: 'fg_1sig_cov', color: pal.valColor, label: 'FG 1σ Cov' },
-      { key: 'unc_spearman', color: pal.misfitColor, label: 'Unc Spearman' }
-    ], 0.0, 1.0, false);
-
-    // 5. Centroid Depth Error |dz| [m] (auto-zoomed to data range +/- margin)
-    renderSvgChart('svgDz', 'legDz', [
-      { key: 'centroid_dz', color: pal.dzColor, label: '|dz| All [m]' },
-      { key: 'hard_dz', color: '#f59e0b', label: '|dz| Hard [m]', dash: true },
-      { key: 'signed_centroid_dz', color: '#38bdf8', label: 'Signed dz [m]', dash: true },
-      { key: 'pos_centroid_dz', color: '#fb7185', label: 'Signed +dz [m]', dash: true },
-      { key: 'neg_centroid_dz', color: '#60a5fa', label: 'Signed -dz [m]', dash: true }
-    ], null, null, false);
-
-    // 6. Small/Ratio uncertainty metrics (log scale)
-    renderSvgChart('svgRatio', 'legRatio', [
-      { key: 'bd_sig_err_ratio', color: pal.lossColor, label: 'Bd σ/|err|' },
-      { key: 'aurc', color: pal.misfitColor, label: 'AURC', dash: true }
-    ], null, null, true);
-
-    // 7. Full-width Final Loss Components (exact weighted terms summing to Total Loss)
+  function renderAllCharts() {
+    CHART_DEFS.forEach(def => renderChartById(def.id));
+    // Full-width Final Loss Components (exact weighted terms summing to Total Loss)
     renderLossCompChart();
   }
 
@@ -4775,18 +5135,26 @@ void main() {
       <text x="${padL - 4}" y="${padT + ph}" fill="${pal.axisText}" font-size="9" text-anchor="end" font-family="monospace">${formatChartTick(yMin, useLog)}</text>
     `;
 
-    // Polylines
+    // Polylines (split segments across missing or non-positive values in log scale)
     activeSeries.forEach(s => {
-      const pts = [];
+      const dashAttr = s.dash ? ' stroke-dasharray="4,3"' : '';
+      const sw = s.dash ? '1.3' : '1.8';
+      let seg = [];
+      const flushSeg = () => {
+        if (seg.length) {
+          content += `<polyline fill="none" stroke="${s.color}" stroke-width="${sw}"${dashAttr} points="${seg.join(' ')}"/>`;
+          seg = [];
+        }
+      };
       epochs.forEach((r, idx) => {
         const v = r[s.key];
-        if (v != null && isFinite(v)) pts.push(`${xCoord(idx).toFixed(1)},${yCoord(v).toFixed(1)}`);
+        if (v != null && isFinite(v) && (!useLog || v > 0)) {
+          seg.push(`${xCoord(idx).toFixed(1)},${yCoord(v).toFixed(1)}`);
+        } else {
+          flushSeg();
+        }
       });
-      if (pts.length) {
-        const dashAttr = s.dash ? ' stroke-dasharray="4,3"' : '';
-        const sw = s.dash ? '1.3' : '1.8';
-        content += `<polyline fill="none" stroke="${s.color}" stroke-width="${sw}"${dashAttr} points="${pts.join(' ')}"/>`;
-      }
+      flushSeg();
     });
 
     // Vertical Scrubber Line
@@ -4812,13 +5180,38 @@ void main() {
     const epochs = getEpochs();
     if (!epochs.length) return;
     const N = epochs.length;
-    const w = 420, padL = 42, padR = 14;
-    const pw = w - padL - padR;
-    const x = padL + (N > 1 ? (idx / (N - 1)) * pw : pw * 0.5);
+    const padL = 42, padR = 14;
+    const pal = getThemePalette();
 
-    ['svgLoss_scrubber', 'svgMisfit_scrubber', 'svgIoU_scrubber', 'svgLithoUnc_scrubber', 'svgDz_scrubber', 'svgRatio_scrubber'].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) { el.setAttribute('x1', x); el.setAttribute('x2', x); }
+    CHART_DEFS.forEach(def => {
+      const st = chartStates[def.id];
+      const scrub = document.getElementById(`${def.svgId}_scrubber`);
+      if (scrub) {
+        if (st.expanded) {
+          const sIdx = getWindowStartIdx(N, st.lastN);
+          const winN = Math.max(1, N - sIdx);
+          const localIdx = idx - sIdx;
+          if (localIdx < 0 || localIdx >= winN) {
+            scrub.setAttribute('visibility', 'hidden');
+          } else {
+            const pwWide = 860 - padL - padR;
+            const xWide = padL + (winN > 1 ? (localIdx / (winN - 1)) * pwWide : pwWide * 0.5);
+            scrub.setAttribute('x1', xWide);
+            scrub.setAttribute('x2', xWide);
+            scrub.setAttribute('visibility', 'visible');
+          }
+        } else {
+          const pw = 420 - padL - padR;
+          const x = padL + (N > 1 ? (idx / (N - 1)) * pw : pw * 0.5);
+          scrub.setAttribute('x1', x);
+          scrub.setAttribute('x2', x);
+          scrub.setAttribute('visibility', 'visible');
+        }
+      }
+      if (st.expanded) {
+        const activeSeries = def.getSeries(pal).filter(s => epochs.some(r => r[s.key] != null && isFinite(r[s.key])));
+        renderInteractiveChartLegend(def, activeSeries, idx);
+      }
     });
     const compScrub = document.getElementById('svgLossComp_scrubber');
     if (compScrub) {
