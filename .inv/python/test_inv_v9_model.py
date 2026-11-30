@@ -357,6 +357,27 @@ def test_v9_2_presets_denoiser_losses_and_warmstart_from_v9_1():
         f"Expected v9.2 local-RMS l_data ({st_d_v92['loss_data']:.4f}) > v9.1 global l_data ({st_d_v91['loss_data']:.4f}) on weak secondary body"
     )
 
+    # Per-unit volume-normalized voxel misfit: 10% missed on small body (100 vox) must outweigh 1% missed on large body (4000 vox)
+    m_vol = torch.zeros(1, 1, D, H, W)
+    uid_vol = torch.zeros(1, 1, D, H, W, dtype=torch.int32)
+    m_vol[0, 0, 4:14, 6:26, 6:26] = 1.00       # Body A: 10x20x20 = 4000 vox
+    uid_vol[0, 0, 4:14, 6:26, 6:26] = 1
+    m_vol[0, 0, 6:10, 48:53, 48:53] = 1.00     # Body B: 4x5x5 = 100 vox
+    uid_vol[0, 0, 6:10, 48:53, 48:53] = 2
+    m_miss_big = m_vol.clone()
+    m_miss_big[0, 0, 4, 6:8, 6:26] = 0.0       # 40 vox missed on Body A (1.0%)
+    m_miss_sml = m_vol.clone()
+    m_miss_sml[0, 0, 6, 48:50, 48:53] = 0.0    # 10 vox missed on Body B (10.0%)
+    crit_vox = CompoundInversionLoss(lambda_data=0.0, lambda_ms=0.0, lambda_cls=0.0, lambda_nll=0.0, use_v6_losses=False)
+    aux_v92_m = {"is_v9": True, "is_v9_1": True, "is_v9_2": True, "mask": torch.ones_like(m_vol)}
+    _, st_ex_vol = crit_vox(m_vol.clone(), m_vol, aux=aux_v92_m, unit_id=uid_vol)
+    assert st_ex_vol["loss_sup"] < 1e-6, f"Expected ~0 per-unit voxel loss at exact match, got {st_ex_vol['loss_sup']}"
+    _, st_big = crit_vox(m_miss_big, m_vol, aux=aux_v92_m, unit_id=uid_vol)
+    _, st_sml = crit_vox(m_miss_sml, m_vol, aux=aux_v92_m, unit_id=uid_vol)
+    assert st_sml["loss_sup"] > st_big["loss_sup"] * 2.0, (
+        f"Expected 10% small-body miss ({st_sml['loss_sup']:.4f}) > 2x 1% large-body miss ({st_big['loss_sup']:.4f})"
+    )
+
     # Shallow-shifted prediction penalized harder than equal deep-shifted prediction
     m_shallow = torch.zeros_like(m_true)
     m_shallow[:, :, :-2] = m_true[:, :, 2:]

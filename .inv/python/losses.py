@@ -841,6 +841,11 @@ class CompoundInversionLoss(nn.Module):
             u_id_masks = None
             u_id_d2 = None
             u_id_d3 = None
+            u_fg_w = None
+            u_fg_den = None
+            u_zone_m = None
+            u_present = None
+            u_present_sum = None
             if (is_v6 or use_unit_id_v9_2) and unit_id is not None:
                 uid_3d = unit_id[:, 0].long()
                 max_u = min(16, int(uid_3d.amax().item()))
@@ -852,6 +857,12 @@ class CompoundInversionLoss(nn.Module):
                     )
                     u_id_d2 = _dilate3d(u_id_masks, 2)
                     u_id_d3 = _dilate3d(u_id_d2, 1)
+                    if use_unit_id_v9_2 and u_id_masks.shape[1] >= 2:
+                        u_present = (u_id_masks.flatten(2).sum(2) > 0).to(pn.dtype)
+                        u_present_sum = u_present.sum(dim=1).clamp_min(1.0)
+                        u_fg_w = (u_id_masks * fg_w).flatten(2)
+                        u_fg_den = u_fg_w.sum(dim=2).clamp_min(24.0)
+                        u_zone_m = (u_id_d3 * (1.0 - (fg_mask - u_id_masks)).clamp_min(0.0) * sub_mask).flatten(2)
 
             gap_mask = _gap_saddle_mask(fg_mask, max_gap=3)
             if use_unit_id_v9_2 and u_id_d2 is not None and u_id_d2.shape[1] >= 2:
@@ -876,6 +887,20 @@ class CompoundInversionLoss(nn.Module):
         w_tot = w_dist + self.halo_boost * (opp_mag > 0).float()
         diff_l1 = ((pn - tn).abs() * w_tot).flatten(1).sum(1)
         l_rel_l1 = (diff_l1 / sum_l1).mean()
+        if u_fg_w is not None:
+            b_sz = pn.shape[0]
+            u_fg_num = torch.bmm(u_fg_w, err.reshape(b_sz, -1, 1)).squeeze(-1)
+            l_fg_unit = (((u_fg_num / u_fg_den) * u_present).sum(dim=1) / u_present_sum).mean()
+            l_fg = 0.50 * l_fg + 0.50 * l_fg_unit
+
+            rel_3 = torch.cat([
+                ((pn - tn).abs() * w_tot).reshape(b_sz, -1, 1),
+                pn.abs().reshape(b_sz, -1, 1),
+                tn.abs().reshape(b_sz, -1, 1),
+            ], dim=2)
+            u_rel3 = torch.bmm(u_zone_m, rel_3)
+            u_rel_l1 = (u_rel3[:, :, 0] / (u_rel3[:, :, 1] + u_rel3[:, :, 2] + 1e-6)) * u_present
+            l_rel_l1 = 0.50 * l_rel_l1 + 0.50 * (u_rel_l1.sum(dim=1) / u_present_sum).mean()
 
         # Signed L1-IoU (Tanimoto) loss + per-instance / per-unit 50%-contrast IoU
         p_aligned = F.relu(pn * torch.sign(tn))
@@ -941,6 +966,25 @@ class CompoundInversionLoss(nn.Module):
             int_cnt = sum((((t == 0) & fg_p).float() * wz).flatten(1).sum(1)
                           for t, fg_p, wz in zip(dt, fg_pairs, wz_faces)).clamp_min(1.0)
         l_grad = 0.40 * (g_diff / g_true).mean() + 0.35 * c_term.mean() + 0.25 * (int_err / int_cnt).mean()
+        if u_fg_w is not None:
+            b_sz = pn.shape[0]
+            ez, ex, ey = ((p - t).abs() * wz for p, t, wz in zip(dp, dt, wz_faces))
+            tz, tx, ty = (t.abs() * wz for t, wz in zip(dt, wz_faces))
+            g_err_vox = (
+                0.5 * (F.pad(ez, (0, 0, 0, 0, 1, 0)) + F.pad(ez, (0, 0, 0, 0, 0, 1)))
+                + 0.5 * (F.pad(ex, (0, 0, 1, 0, 0, 0)) + F.pad(ex, (0, 0, 0, 1, 0, 0)))
+                + 0.5 * (F.pad(ey, (1, 0, 0, 0, 0, 0)) + F.pad(ey, (0, 1, 0, 0, 0, 0)))
+            )
+            with torch.no_grad():
+                g_true_vox = (
+                    0.5 * (F.pad(tz, (0, 0, 0, 0, 1, 0)) + F.pad(tz, (0, 0, 0, 0, 0, 1)))
+                    + 0.5 * (F.pad(tx, (0, 0, 1, 0, 0, 0)) + F.pad(tx, (0, 0, 0, 1, 0, 0)))
+                    + 0.5 * (F.pad(ty, (1, 0, 0, 0, 0, 0)) + F.pad(ty, (0, 1, 0, 0, 0, 0)))
+                )
+                u_gt = torch.bmm(u_id_masks.flatten(2), g_true_vox.reshape(b_sz, -1, 1)).squeeze(-1).clamp_min(1.0)
+            u_ge = torch.bmm(u_id_masks.flatten(2), g_err_vox.reshape(b_sz, -1, 1)).squeeze(-1)
+            l_grad_unit = (((u_ge / u_gt) * u_present).sum(dim=1) / u_present_sum).mean()
+            l_grad = 0.50 * l_grad + 0.50 * l_grad_unit
 
         # Multi-band mass conservation (exact core mass + 1-cell zone prevents skirt amplitude bleed)
         band_errs = []
@@ -976,6 +1020,16 @@ class CompoundInversionLoss(nn.Module):
                 + (p_core - t_core).abs() / t_core.clamp_min(1e-6)
             )
             l_amp_cons = torch.where(has_fg, amp_err, torch.zeros_like(amp_err)).mean()
+            if u_fg_w is not None:
+                b_sz = pn.shape[0]
+                amp_2 = torch.cat([
+                    (F.relu(pn * t_sgn) * fg_m).reshape(b_sz, -1, 1),
+                    (tn.abs() * fg_m).reshape(b_sz, -1, 1),
+                ], dim=2)
+                u_amp2 = torch.bmm(u_id_masks.flatten(2), amp_2)
+                u_amp_err = ((u_amp2[:, :, 0] - u_amp2[:, :, 1]).abs() / u_amp2[:, :, 1].clamp_min(1e-6)) * u_present
+                l_amp_unit = (u_amp_err.sum(dim=1) / u_present_sum).mean()
+                l_amp_cons = 0.50 * l_amp_cons + 0.50 * l_amp_unit
 
         # Zhdanov Minimum Gradient Support consistency (wired via lambda_ms)
         l_mgs = torch.zeros((), device=m_pred.device)
