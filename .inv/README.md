@@ -95,7 +95,8 @@ State-of-the-art weather forecasting models have revolutionized high-dimensional
   $$B(\Delta x, \Delta y, \Delta z) = B_{xy}(\Delta x, \Delta y) + B_z(\Delta z)$$
 * **GraphCast** (*Lam et al., Science 2023*): Employs a multi-scale encoder-processor-decoder mapping irregular 2D observation networks to multiscale volumetric latent representations.
 * **ClimaX** (*Nguyen et al., ICML 2023*): Implements variable-agnostic tokenization. In `.inv`, this allows the model to seamlessly invert any combination of geophysical channels: $\Delta g$ (gravity), $g_{zz}$ (vertical gradient), full tensor gravity gradiometry (FTG), and total magnetic intensity ($\Delta T$).
-* **Diffusion Transformers (DiT)**: Enforces generative sampling from the posterior distribution $p(m | d)$, providing geoscientists with multiple physically plausible, sharp geological realizations rather than a single smoothed average.
+* **Aurora, Poseidon (`scOT`), ArchesWeather & NeuralGCM (2024–2025, integrated in `v11`)**: Combines Swin-V2 Res-Post-Norm + Scaled Cosine Attention + `AdaLN` survey conditioning, Perceiver-style 2D→3D cross-attention lifting with analytical 3D Green's distance bias, ArchesWeather column-wise Vertical Cross-Level Attention (CLA) at `16×32×32`, static real 2D-DCT harmonic depth continuation, and multi-step differentiable primal-dual gravity feedback.
+* **Functional Generative Networks (FGN / WeatherNext-2, DeepMind 2025) & AIFS-CRPS (ECMWF 2024–2025)**: Replaces slow iterative diffusion/flow samplers with single-pass global latent conditioning (`z_noise` injected via zero-init `AdaLN` in `v11`) trained with **Fair CRPS** + per-member gravity physics losses, yielding sharp, halo-free 3D posterior realizations in one forward pass per draw.
 
 ### B. Reweighted Focusing Inversion (*Portniaguine & Zhdanov, 1999; Zhdanov, 2002*)
 Rather than accepting blurred Tikhonov solutions, Zhdanov introduced **focusing stabilizers**:
@@ -150,18 +151,20 @@ Building on Igor Cerovský's original `Inv3D` research (voxelization, kernel pre
     ├── requirements.txt        # PyTorch, ONNX, and scientific dependencies
     ├── dataset.py              # Stratified/deformed bodies, cavities, bimodal landfills, faults, C++ detrend parity & clearance
     ├── forward.py              # Multi-channel draped Nagy-prism (level_stride, fused bmm, h_min elevated drape) & SubvoxelCapOperator
-    ├── model_swin3d.py         # v5–v9.1 Swin3D architectures; v9/v9.1 unified (32,64,64) depth-accurate decoder, 6-ch survey + detrend conditioning, OddPyramidGravity & log_var
-    ├── losses.py               # CompoundInversionLoss with smooth support Tversky/unit IoU, Huber NLL, v9.1 composite-safe lithology coherence & wloss_* breakdown
-    ├── train.py                # Dedicated on-the-fly training loop (v1–v9.1, --v3-data/--v3-loss, warm-restart/resume persistence, pure FP32, ModelEMA)
-    ├── dashboard.py            # Decoupled GUI/matplotlib TrainingMonitor & HTML5/WebGL2 dashboard (coherence + weighted loss-component breakdown)
+    ├── model_swin3d.py         # v1–v9.2 Swin3D architectures + create_model factory (v9–v9.2 unified (32,64,64) decoder, 6-ch survey/detrend, DualResidualDenoiser2D & log_var)
+    ├── model_v11.py            # v11 Weather/Physics Transformer: Swin-V2 Res-Post-Norm/Cosine Attn, 2D-DCT continuation, Perceiver 2D->3D Green's lifter, Stage-1 CLA + 2-step PD, ConvNeXt Stage-2 & FGN/CRPS hook
+    ├── losses.py               # CompoundInversionLoss: per-unit volume-normalized misfit, wide-dynamic-range l_data, coherence, keel, affine-safe denoiser & v11 Fair CRPS ensemble loss
+    ├── train.py                # Dedicated on-the-fly training loop (v1–v11, Phase-1 deterministic & Phase-2 --fgn-k CRPS, --grad-accum, pure FP32, ModelEMA)
+    ├── dashboard.py            # Decoupled GUI/matplotlib TrainingMonitor & HTML5/WebGL2 dashboard (expandable charts, coherence + CRPS + weighted loss breakdown)
     ├── export_demo.py          # Exports versioned best-epoch 2D/3D static viewer bundle (8 samples/category) to .inv/demo/
-    ├── evaluate.py             # Multi-body vertical-cylinder centroid dz, smooth support IoU, selection_score, 4-bucket eval & calibration metrics
+    ├── evaluate.py             # Multi-body vertical-cylinder centroid dz, smooth support IoU, selection_score, 4-bucket eval, v11 --fgn-k ensemble CRPS & calibration metrics
     ├── infer_prior.py          # Input-scaled neural prior & uncertainty (density + sigma) writer into Mod3D JSON
-    ├── export_onnx.py          # PyTorch to ONNX (opset 17) static export with dual density + log_var heads & CoreML verification
+    ├── export_onnx.py          # PyTorch to ONNX (opset 17) static export (1-input C++ drop-in & v11 --fgn-input 2-input FGN) with CoreML MLProgram & MPS FP16 verification
     ├── vol3d_io.py             # Compact base64 RLE 3D volume, uint16 terrain & int16 2D field codecs for HTML/demo serialization
     ├── test_inv_python.py      # Automated 39-test Python, v5.1/v6 physics, realistic geology & CoreML parity suite
     ├── test_inv_v6_model.py    # Automated 8-test v6/v6.1 OddPyramidGravity, smooth IoU, calibration & checkpoint compat suite
-    └── test_inv_v9_model.py    # Automated v9/v9.1 unified decoder, ONNX/CoreML parity, coherence loss & dashboard component tests
+    ├── test_inv_v9_model.py    # Automated 9-test v9/v9.1/v9.2 unified decoder, denoiser, per-unit loss, ONNX/CoreML parity & CLI tests
+    └── test_inv_v11_model.py   # Automated 7-test v11 Swin-V2/DCT/Perceiver/CLA, gradient balance, Fair CRPS wakeup, 1/2-input CoreML MLProgram & two-phase CLI suite
 ```
 
 ---
@@ -212,18 +215,23 @@ pip install -r requirements.txt
 python test_inv_python.py
 python test_inv_v6_model.py
 python test_inv_v9_model.py
+python test_inv_v11_model.py
 
-# Train 3D Swin Transformer (e.g. v9.1 with lithology coherence, pure FP32) with live macOS GUI window
-python train.py --variant v9.1 --epochs 120 --steps 250 --batch-size 8 --gui --save-dir ./checkpoints_v9_1
+# Train v11 Weather/Physics Transformer (Phase 1 deterministic, pure FP32)
+python train.py --variant v11 --model-size heavy --epochs 250 --steps 200 --batch-size 8 --lr 3.5e-4 --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 --save-dir ./checkpoints_v11_heavy
+
+# Phase 2 FGN Fair-CRPS ensemble fine-tuning (warm-started from Phase-1 best)
+python train.py --variant v11 --model-size heavy --resume ./checkpoints_v11_heavy/best_swin3d.pt --warm-restart --reset-best --fgn-k 4 --fgn-val-k 4 --lambda-crps 1.0 --epochs 50 --steps 200 --batch-size 2 --grad-accum 4 --lr 1.0e-4 --save-dir ./checkpoints_v11_heavy_fgn
 
 # Smoke test (quick 1-minute verification)
-python train.py --epochs 2 --steps 20 --n-val 8
+python train.py --variant v11 --model-size slim --v3-data --epochs 2 --steps 20 --n-val 8
 
-# Evaluate checkpoint on fixed validation set
-python evaluate.py --checkpoint ./checkpoints/best_swin3d.pt --samples 64
+# Evaluate checkpoint (deterministic or v11 K=8 FGN ensemble)
+python evaluate.py --checkpoint ./checkpoints_v11_heavy/best_swin3d.pt --samples 128
+python evaluate.py --checkpoint ./checkpoints_v11_heavy_fgn/best_swin3d.pt --samples 128 --fgn-k 8
 
-# Export trained model to ONNX for Mod3D C++ runtime
-python export_onnx.py --checkpoint ./checkpoints/best_swin3d.pt --output ./models/inv_swin3d.onnx
+# Export trained model to ONNX for Mod3D C++ runtime (add --fgn-input for 2-input z_noise ensemble mode)
+python export_onnx.py --checkpoint ./checkpoints_v11_heavy/best_swin3d.pt --output ./models/inv_v11_heavy.onnx
 ```
 
 #### `v3` Training Monitor
@@ -243,7 +251,13 @@ python export_onnx.py --checkpoint ./checkpoints/best_swin3d.pt --output ./model
 3. **Bi, K. et al. (2023)**: *Accurate medium-range global weather forecasting with 3D neural networks (Pangu-Weather)*. Nature, 619, 533–538.
 4. **Lam, R. et al. (2023)**: *Learning skillful medium-range global weather forecasting (GraphCast)*. Science, 382, 1416–1421.
 5. **Nguyen, T. et al. (2023)**: *ClimaX: A foundation model for weather and climate*. ICML 2023.
-6. **Yu, P., Zhou, L., Zhou, S., Jiao, J., Huang, G., & Lu, P. (2025)**: *Physics-Constrained Three-Dimensional Swin Transformer for Gravity Data Inversion*. Remote Sensing, 17(2), 245.
-7. **Nagy, D. (1966)**: *The gravitational attraction of a right rectangular prism*. Geophysics, 31(2), 362–371.
-8. **Li, Y. & Oldenburg, D. W. (1996)**: *3-D inversion of magnetic data*. Geophysics, 61(2), 394–408.
-9. **Cerovský, I.**: *Inv3D: 3D Potential Field Inversion Research Repository*. https://github.com/igorcerovsky/Inv3D.
+6. **Herde, M., Raonić, B. et al. (2024)**: *Poseidon: Efficient Foundation Models for PDEs* (`scOT`). NeurIPS 2024.
+7. **Couairon, G. et al. (2024)**: *ArchesWeather: An efficient AI weather forecasting model at 1.5° resolution*. arXiv:2405.14527.
+8. **Kochkov, D. et al. (2024)**: *Neural general circulation models for weather and climate (NeuralGCM)*. Nature, 632, 1060–1066.
+9. **Bodnar, C. et al. (2025)**: *A Foundation Model for the Earth System (Aurora)*. Nature / arXiv:2405.13063.
+10. **Alet, F. et al. (2025)**: *Skillful joint probabilistic weather forecasting from marginals (Functional Generative Networks / WeatherNext-2)*. arXiv:2506.10772.
+11. **Lang, S. et al. (2024–2025)**: *AIFS-CRPS: Ensemble forecasting using a model trained with CRPS*. ECMWF / arXiv:2412.15832.
+12. **Yu, P., Zhou, L., Zhou, S., Jiao, J., Huang, G., & Lu, P. (2025)**: *Physics-Constrained Three-Dimensional Swin Transformer for Gravity Data Inversion*. Remote Sensing, 17(2), 245.
+13. **Nagy, D. (1966)**: *The gravitational attraction of a right rectangular prism*. Geophysics, 31(2), 362–371.
+14. **Li, Y. & Oldenburg, D. W. (1996)**: *3-D inversion of magnetic data*. Geophysics, 61(2), 394–408.
+15. **Cerovský, I.**: *Inv3D: 3D Potential Field Inversion Research Repository*. https://github.com/igorcerovsky/Inv3D.

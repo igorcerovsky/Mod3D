@@ -4906,6 +4906,7 @@ void main() {
       { key: pfx + 'ftg', id: 'ftg', color: '#22c55e', label: 'FTG (MTP)' },
       { key: pfx + 'normal', id: 'normal', color: '#eab308', label: 'Normal (MTP)' },
       { key: pfx + 'denoise', id: 'denoise', color: '#6366f1', label: 'Denoise' },
+      { key: pfx + 'crps', id: 'crps', color: '#2dd4bf', label: 'CRPS (FGN)' },
       { key: pfx + 'flow', id: 'flow', color: '#f43f5e', label: 'Flow (CFM)' }
     ];
   }

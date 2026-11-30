@@ -28,6 +28,7 @@ from model_swin3d import (
     PotentialFieldTransformer3DV6,
     PotentialFieldTransformer3DV7,
     PotentialFieldTransformer3DV9,
+    PotentialFieldTransformer3DV11,
     create_model,
 )
 
@@ -41,8 +42,20 @@ class _V5UncertaintyExportWrapper(nn.Module):
         return self.core.forward_uncertainty(x)
 
 
+class _V11FgnUncertaintyExportWrapper(nn.Module):
+    """Exports v11 with explicit ``(observation_field, z_noise)`` inputs for CoreML FGN ensembles."""
+
+    def __init__(self, core):
+        super().__init__()
+        self.core = core
+
+    def forward(self, x: torch.Tensor, z_noise: torch.Tensor):
+        return self.core.forward_uncertainty(x, z_noise=z_noise)
+
+
 def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, verify: bool = True,
-                              variant: str | None = None, verify_mps: bool = True):
+                              variant: str | None = None, verify_mps: bool = True,
+                              fgn_input: bool = False):
     os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
     ck = torch.load(checkpoint, map_location="cpu")
     g = ck.get("grid", {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL})
@@ -54,12 +67,13 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
     model.eval()
 
     resolved_variant = arch.get("variant")
-    is_v7 = isinstance(model, (PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9)) or resolved_variant in ("v7", "v8", "v9", "v9.1", "v9.2")
+    is_v11 = isinstance(model, PotentialFieldTransformer3DV11) or resolved_variant == "v11"
+    is_v7 = isinstance(model, (PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11)) or resolved_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11")
     is_v5_or_v6 = (
-        isinstance(model, (PotentialFieldTransformer3DV5, PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9))
-        or resolved_variant in ("v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2")
+        isinstance(model, (PotentialFieldTransformer3DV5, PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11))
+        or resolved_variant in ("v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
     )
-    is_v6 = isinstance(model, (PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9)) or resolved_variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2")
+    is_v6 = isinstance(model, (PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11)) or resolved_variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
     in_ch = 6 if is_v7 else (5 if is_v5_or_v6 else 2)
     x = torch.zeros(1, in_ch, g["nx"], g["ny"])
     xx, yy = np.meshgrid(np.arange(g["nx"]) - 0.5 * g["nx"], np.arange(g["ny"]) - 0.5 * g["ny"], indexing="ij")
@@ -72,27 +86,40 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
     if is_v7:
         x[0, 5] = 1.0
 
-    export_mod = _V5UncertaintyExportWrapper(model).eval() if is_v5_or_v6 else model
+    use_fgn_io = bool(fgn_input and is_v11)
+    if use_fgn_io:
+        fgn_dim = int(getattr(model, "fgn_dim", 32))
+        z_noise = torch.randn(1, fgn_dim, generator=torch.Generator().manual_seed(42))
+        export_mod = _V11FgnUncertaintyExportWrapper(model).eval()
+        export_inputs = (x, z_noise)
+        input_names = ["observation_field", "z_noise"]
+        feed_dict = {"observation_field": x.numpy(), "z_noise": z_noise.numpy()}
+    else:
+        z_noise = None
+        export_mod = _V5UncertaintyExportWrapper(model).eval() if is_v5_or_v6 else model
+        export_inputs = (x,)
+        input_names = ["observation_field"]
+        feed_dict = {"observation_field": x.numpy()}
     output_names = ["density_volume", "log_var_volume"] if is_v5_or_v6 else ["density_volume"]
 
     for stale in (output, output + ".data"):
         if os.path.exists(stale):
             os.remove(stale)
     torch.onnx.export(
-        export_mod, (x,), output, export_params=True, opset_version=opset,
-        do_constant_folding=True, input_names=["observation_field"],
+        export_mod, export_inputs, output, export_params=True, opset_version=opset,
+        do_constant_folding=True, input_names=input_names,
         output_names=output_names, dynamo=False,
     )
-    print(f"Exported {output} ({os.path.getsize(output) / 2**20:.1f} MB, in_ch={in_ch}, outputs={output_names})")
+    print(f"Exported {output} ({os.path.getsize(output) / 2**20:.1f} MB, in_ch={in_ch}, inputs={input_names}, outputs={output_names})")
 
     if not verify:
         return
     try:
         import onnxruntime as ort
         sess = ort.InferenceSession(output, providers=["CPUExecutionProvider"])
-        y_onnx = sess.run(None, {"observation_field": x.numpy()})
+        y_onnx = sess.run(None, feed_dict)
         with torch.no_grad():
-            y_t = export_mod(x)
+            y_t = export_mod(*export_inputs)
             if not isinstance(y_t, tuple):
                 y_t = (y_t,)
             y_t = [t.numpy() for t in y_t]
@@ -113,7 +140,7 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
                     output,
                     providers=[("CoreMLExecutionProvider", coreml_opts), "CPUExecutionProvider"],
                 )
-                y_cm = cm_sess.run(None, {"observation_field": x.numpy()})
+                y_cm = cm_sess.run(None, feed_dict)
                 for name, yo, yt in zip(output_names, y_cm, y_t):
                     assert np.isfinite(yo).all(), f"CoreML output {name} contains NaN/Inf"
                     err_cm = float(np.abs(yo - yt).max() / (np.abs(yt).max() + 1e-12))
@@ -123,15 +150,19 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
         if is_v6 and verify_mps and torch.backends.mps.is_available():
             m16 = create_model(g["nx"], g["ny"], g["nz"], **arch).to("mps").half().eval()
             m16.load_state_dict(ck["model_state_dict"])
+            z16 = None if z_noise is None else z_noise.to("mps").half()
             with torch.no_grad():
                 for clr_v in (0.007, 4.0, 8.0):
                     x16 = x.clone().to("mps").half()
                     x16[:, 4] = clr_v
-                    d16, lv16 = m16.forward_uncertainty(x16)
-                    assert torch.isfinite(d16).all() and torch.isfinite(lv16).all(), (
-                        f"V6/V7 FP16 produced NaN/Inf at clearance={clr_v}"
+                    d16, lv16 = (
+                        m16.forward_uncertainty(x16, z_noise=z16) if use_fgn_io
+                        else m16.forward_uncertainty(x16)
                     )
-            print("V6/V7 FP16 NaN=0 check passed on MPS across clr=[0.007, 4.0, 8.0]")
+                    assert torch.isfinite(d16).all() and torch.isfinite(lv16).all(), (
+                        f"V6/V7/V11 FP16 produced NaN/Inf at clearance={clr_v}"
+                    )
+            print("V6/V7/V11 FP16 NaN=0 check passed on MPS across clr=[0.007, 4.0, 8.0]")
     except ImportError:
         print("onnxruntime not installed; skipped verification")
 
@@ -141,13 +172,15 @@ def main():
     ap.add_argument("--checkpoint", default="./checkpoints/best_swin3d.pt")
     ap.add_argument("--output", default="./models/inv_swin3d.onnx")
     ap.add_argument("--opset", type=int, default=17)
-    ap.add_argument("--variant", default=None, choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2"])
+    ap.add_argument("--variant", default=None, choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11"])
+    ap.add_argument("--fgn-input", action="store_true",
+                    help="v11 only: expose z_noise (1, fgn_dim) as a 2nd ONNX input for CoreML FGN ensembles")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--no-mps", action="store_true")
     args = ap.parse_args()
     export_checkpoint_to_onnx(
         args.checkpoint, args.output, opset=args.opset, verify=not args.no_verify,
-        variant=args.variant, verify_mps=not args.no_mps,
+        variant=args.variant, verify_mps=not args.no_mps, fgn_input=args.fgn_input,
     )
 
 

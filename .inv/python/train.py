@@ -84,6 +84,10 @@ try:
 except ImportError:
     V9_2_SIZE_PRESETS = None
 try:
+    from model_swin3d import V11_SIZE_PRESETS
+except ImportError:
+    V11_SIZE_PRESETS = None
+try:
     from model_swin3d import PotentialFieldTransformer3DV7
 except ImportError:
     PotentialFieldTransformer3DV7 = None
@@ -91,6 +95,10 @@ try:
     from model_swin3d import PotentialFieldTransformer3DV9
 except ImportError:
     PotentialFieldTransformer3DV9 = None
+try:
+    from model_swin3d import PotentialFieldTransformer3DV11
+except ImportError:
+    PotentialFieldTransformer3DV11 = None
 from dashboard import TrainingMonitor
 
 ARCH_BY_VARIANT = {
@@ -114,6 +122,8 @@ if V9_1_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9.1"] = dict(V9_1_SIZE_PRESETS["base"])
 if V9_2_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9.2"] = dict(V9_2_SIZE_PRESETS["base"])
+if V11_SIZE_PRESETS is not None:
+    ARCH_BY_VARIANT["v11"] = dict(V11_SIZE_PRESETS["base"])
 ARCH = ARCH_BY_VARIANT["v5"]
 
 V6_BUCKET_WEIGHTS = {
@@ -317,7 +327,7 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
 
 
 _LOSS_COMP_NAMES = (
-    "sup", "data", "cls", "coherence", "keel", "denoise", "edt", "coarse",
+    "sup", "data", "cls", "coherence", "keel", "denoise", "crps", "edt", "coarse",
     "tier", "rho_init", "nll", "peak_amp", "focus", "iter_data",
 )
 
@@ -349,15 +359,18 @@ def _merge_bucket_metrics(bucket_metrics: dict, weights: dict):
 @torch.no_grad()
 def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit,
                         batch_op, canonical_op, showcase_tuple=None, weights=None,
-                        force_v3_loss: bool = False):
+                        force_v3_loss: bool = False, fgn_val_k: int = 1,
+                        lambda_crps: float = 0.0, crps_sup_scale: float = 0.50):
     """Evaluate all 4 stratified v6 buckets cleanly and return composite loss/metrics & monitor tensors."""
     eval_model.eval()
     w_map = dict(V6_BUCKET_WEIGHTS if weights is None else weights)
     orig_canon = batch_op.canonical_op
     orig_idx = batch_op.aspect_indices
+    use_fgn_val = (int(fgn_val_k) >= 2) and hasattr(eval_model, "forward_ensemble")
     bucket_losses, bucket_metrics = {}, {}
     bucket_preds = {}
     try:
+        chunk_counter = 0
         for bname, chunks in buckets.items():
             tot_n = 0
             loss_sum = 0.0
@@ -366,18 +379,51 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
             seen_keys = set()
             b_preds = []
             for ch in chunks:
+                chunk_counter += 1
                 batch_op.aspect_indices = None
                 batch_op.canonical_op = ch["op"]
-                p_c, a_c = forward_with_aux(eval_model, ch["x"])
-                if a_c is None and force_v3_loss:
-                    a_c = {}
-                if force_v3_loss and a_c is not None:
-                    a_c["use_v3_loss"] = True
-                b_preds.append(p_c)
-                closs, cstats = _call_crit(
-                    crit, p_c, ch["truth"], ch["clean"], ch["z_obs"], aux=a_c, unit_id=ch["unit_id"],
-                )
                 n_c = ch["truth"].shape[0]
+                if use_fgn_val:
+                    gen = torch.Generator(device="cpu").manual_seed(9024 + chunk_counter)
+                    fgn_dim = int(getattr(eval_model, "fgn_dim", 32))
+                    z_val = torch.randn((n_c * int(fgn_val_k), fgn_dim), generator=gen).to(
+                        device=ch["x"].device, dtype=ch["x"].dtype,
+                    )
+                    preds_k, a_k = eval_model.forward_ensemble(
+                        ch["x"], k=int(fgn_val_k), return_aux=True, z_noise=z_val,
+                    )
+                    if force_v3_loss and a_k is not None:
+                        a_k["use_v3_loss"] = True
+                    p_c = preds_k.mean(dim=0)
+                    b_preds.append(p_c)
+                    closs, cstats = crit.forward_fgn_ensemble(
+                        preds_k, ch["truth"], d_clean=ch["clean"], z_obs=ch["z_obs"],
+                        aux_k=a_k, unit_id=ch["unit_id"],
+                        lambda_crps=float(lambda_crps), pointwise_scale=float(crps_sup_scale),
+                    )
+                    log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
+                    # Monitor per-member opposite-sign halo to guarantee sharp, halo-free draws
+                    mem_halos = []
+                    for kk in range(int(fgn_val_k)):
+                        m_kk = compute_metrics(
+                            preds_k[kk], ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                            unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                        )
+                        if not np.isnan(m_kk.get("halo_opp", float("nan"))):
+                            mem_halos.append(float(m_kk["halo_opp"]))
+                else:
+                    p_c, a_c = forward_with_aux(eval_model, ch["x"])
+                    if a_c is None and force_v3_loss:
+                        a_c = {}
+                    if force_v3_loss and a_c is not None:
+                        a_c["use_v3_loss"] = True
+                    b_preds.append(p_c)
+                    closs, cstats = _call_crit(
+                        crit, p_c, ch["truth"], ch["clean"], ch["z_obs"], aux=a_c, unit_id=ch["unit_id"],
+                    )
+                    log_var_eval = None if a_c is None else a_c.get("log_var")
+                    mem_halos = None
+
                 loss_sum += float(closs) * n_c
                 met = compute_metrics(
                     p_c, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
@@ -385,9 +431,15 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
                 )
                 if cstats.get("loss_coherence", 0.0) > 0.0:
                     met["val_coherence"] = float(cstats["loss_coherence"])
+                if "loss_crps" in cstats:
+                    met["val_crps"] = float(cstats["loss_crps"])
+                if "ens_spread" in cstats:
+                    met["ens_spread"] = float(cstats["ens_spread"])
+                if mem_halos:
+                    met["member_halo_opp"] = float(sum(mem_halos) / len(mem_halos))
                 _record_loss_components(met, cstats, "val_")
                 cal = compute_calibration_metrics(
-                    p_c, ch["truth"], None if a_c is None else a_c.get("log_var"),
+                    p_c, ch["truth"], log_var_eval,
                     terrain=ch["terrain"], dz=ch["dz"],
                 )
                 met.update(cal)
@@ -407,7 +459,15 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
         show_part = None
         if showcase_tuple is not None:
             sx, st, sc, sz, _ = showcase_tuple
-            sp, _ = forward_with_aux(eval_model, sx)
+            if use_fgn_val:
+                gen_s = torch.Generator(device="cpu").manual_seed(9999)
+                fgn_dim = int(getattr(eval_model, "fgn_dim", 32))
+                z_s = torch.randn((sx.shape[0] * int(fgn_val_k), fgn_dim), generator=gen_s).to(
+                    device=sx.device, dtype=sx.dtype,
+                )
+                sp = eval_model.forward_ensemble(sx, k=int(fgn_val_k), return_aux=False, z_noise=z_s).mean(dim=0)
+            else:
+                sp, _ = forward_with_aux(eval_model, sx)
             show_part = (sx[:, :2], st, sp, sc, sz)
     finally:
         batch_op.canonical_op = orig_canon
@@ -487,11 +547,19 @@ def parse_args():
     p.add_argument("--lambda-coherence", type=float, default=None,
                    help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1/v9.2, 0.0 otherwise)")
     p.add_argument("--lambda-keel", type=float, default=None,
-                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.12 for v9.2, 0.0 otherwise)")
+                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.07 for v11, 0.12 for v9.2, 0.0 otherwise)")
     p.add_argument("--lambda-denoise", type=float, default=None,
-                   help="affine-detrend-invariant dual 2D denoiser loss weight (default: 0.18 for v9.2, 0.0 otherwise)")
+                   help="affine-detrend-invariant dual 2D denoiser loss weight (default: 0.18 for v9.2/v11, 0.0 otherwise)")
+    p.add_argument("--fgn-k", type=int, default=1,
+                   help="v11 Phase-2 FGN ensemble draws per scene (1 = Phase-1 deterministic; e.g. 4 for Phase-2 Fair CRPS)")
+    p.add_argument("--fgn-val-k", type=int, default=None,
+                   help="v11 validation ensemble draws when --fgn-k >= 2 (default: same as --fgn-k; 1 validates deterministic z=0)")
+    p.add_argument("--lambda-crps", type=float, default=None,
+                   help="v11 Phase-2 Fair CRPS loss weight (default: 1.0 when --fgn-k >= 2, else 0.0)")
+    p.add_argument("--crps-sup-scale", type=float, default=0.50,
+                   help="pointwise L1/L2 scale during Phase-2 CRPS fine-tuning so CRPS drives spread (default: 0.50)")
     p.add_argument("--grad-clip", type=float, default=None,
-                   help="global L2 gradient clip norm (default: 2.5 for v9.2, 1.0 otherwise)")
+                   help="global L2 gradient clip norm (default: 1.5 for v11, 2.5 for v9.2, 1.0 otherwise)")
     p.add_argument("--depth-boost", type=float, default=0.5, help="depth sensitivity ramp in loss [0.0 = uniform]")
     p.add_argument("--ema-decay", type=float, default=None,
                    help="EMA decay for eval/best weights (default: 0.997 for v6/v7, 0.995 for v1-v5; 0 disables)")
@@ -502,10 +570,15 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+    p.add_argument("--variant", type=str, default="v5", choices=["v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
                    help="model architecture variant (default: v5)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
-                   help="v5/v6/v7 capacity tier: slim, base, heavy")
+                   help="v5/v6/v7/v9/v11 capacity tier: slim, base, heavy")
+    p.add_argument("--no-pre-denoiser", action="store_true", help="v11 ablation: disable front-end pre-denoiser before enc0")
+    p.add_argument("--no-dct-stem", action="store_true", help="v11 ablation: disable static 2D-DCT harmonic continuation branch")
+    p.add_argument("--no-perceiver-lift", action="store_true", help="v11 ablation: disable Perceiver 2D->3D cross-attention lifter")
+    p.add_argument("--no-stage1-cla", action="store_true", help="v11 ablation: disable ArchesWeather Stage-1 vertical CLA")
+    p.add_argument("--no-stage1-pd2", action="store_true", help="v11 ablation: disable Stage-1 2nd coarse primal-dual update")
     p.add_argument("--curriculum-epochs", type=int, default=25,
                    help="number of initial epochs to ramp difficulty & max clearance (0 disables)")
     p.add_argument("--dropout", type=float, default=None,
@@ -543,7 +616,22 @@ def main():
     depth_total = NZ * CELL
 
     eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
-    if args.variant == "v9.2":
+    if args.variant == "v11":
+        if V11_SIZE_PRESETS is None:
+            raise RuntimeError("--variant v11 requires V11_SIZE_PRESETS in model_swin3d.py / model_v11.py")
+        arch = dict(V11_SIZE_PRESETS[args.model_size])
+        arch["dropout"] = eff_dropout
+        if args.no_pre_denoiser:
+            arch["use_pre_denoiser"] = False
+        if args.no_dct_stem:
+            arch["use_dct_stem"] = False
+        if args.no_perceiver_lift:
+            arch["use_perceiver_lift"] = False
+        if args.no_stage1_cla:
+            arch["use_stage1_cla"] = False
+        if args.no_stage1_pd2:
+            arch["use_stage1_pd2"] = False
+    elif args.variant == "v9.2":
         if V9_2_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9.2 requires V9_2_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_2_SIZE_PRESETS[args.model_size])
@@ -583,7 +671,7 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2") and ck_variant != args.variant:
+        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11") and ck_variant != args.variant:
             migrating = True
             print(
                 f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
@@ -600,14 +688,18 @@ def main():
             print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
-    is_v9_2 = variant == "v9.2"
-    is_v9 = variant in ("v9", "v9.1", "v9.2")
+    is_v11 = variant == "v11"
+    is_v9_2 = variant in ("v9.2", "v11")
+    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
-    grad_clip = (2.5 if is_v9_2 else 1.0) if args.grad_clip is None else float(args.grad_clip)
+    is_v5_or_v6 = variant in ("v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    fgn_k = max(1, int(args.fgn_k)) if is_v11 else 1
+    fgn_val_k = (fgn_k if args.fgn_val_k is None else max(1, int(args.fgn_val_k))) if is_v11 else 1
+    eff_lambda_crps = (1.0 if fgn_k >= 2 else 0.0) if args.lambda_crps is None else float(args.lambda_crps)
+    grad_clip = (1.5 if is_v11 else (2.5 if is_v9_2 else 1.0)) if args.grad_clip is None else float(args.grad_clip)
     use_v6_data = is_v6 and (not args.v3_data)
     num_workers = (4 if use_v6_data else 0) if args.num_workers is None else int(args.num_workers)
     ema_decay = (0.997 if is_v6 else 0.995) if args.ema_decay is None else float(args.ema_decay)
@@ -710,20 +802,25 @@ def main():
     if ck_resumed is not None and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=not migrating)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
     curr_tag = f" | Curriculum epochs: {args.curriculum_epochs}" if (use_v6_data or is_v5) and args.curriculum_epochs > 0 else ""
+    fgn_tag = (
+        f" | FGN Phase-2 (K={fgn_k}, valK={fgn_val_k}, crps={eff_lambda_crps:.2f}, supS={args.crps_sup_scale:.2f})"
+        if is_v11 and fgn_k >= 2 else (" | FGN Phase-1 (deterministic z=0)" if is_v11 else "")
+    )
     print(f"Architecture: {variant}{size_tag} | "
-          f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M{curr_tag}")
+          f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M{curr_tag}{fgn_tag}")
     lambda_data = ((0.50 if is_v9 else (0.80 if is_v8 else 0.50)) if is_v6 else 0.25) if args.lambda_data is None else float(args.lambda_data)
     crit = CompoundInversionLoss(lambda_data=lambda_data, lambda_ms=args.lambda_ms,
                                  lambda_cls=args.lambda_cls, depth_boost=args.depth_boost,
                                  forward_op=batch_op, use_v6_losses=(is_v6 and (not is_v9) and (not args.v3_loss)),
                                  lambda_coherence=args.lambda_coherence,
                                  lambda_keel=args.lambda_keel,
-                                 lambda_denoise=args.lambda_denoise)
+                                 lambda_denoise=args.lambda_denoise,
+                                 lambda_crps=eff_lambda_crps)
 
     end_epoch = start_epoch + args.epochs - 1
     grad_accum = max(1, int(args.grad_accum))
@@ -798,6 +895,7 @@ def main():
             return validate_v6_buckets(
                 eval_model, model, forward_with_aux, v6_buckets, crit,
                 batch_op, op, showcase_tuple=show_tuple, force_v3_loss=args.v3_loss,
+                fgn_val_k=fgn_val_k, lambda_crps=eff_lambda_crps, crps_sup_scale=float(args.crps_sup_scale),
             )
         eval_model.eval()
         std_loss, std_m, std_pred = _eval_split(vx, vtrue, vclean, vz)
@@ -939,12 +1037,21 @@ def main():
                 else:
                     x = torch.cat([obs, terrain_channel(t, depth_total)], dim=1)
 
-            pred, aux = forward_with_aux(model, x)
-            if args.v3_loss:
-                if aux is None:
-                    aux = {}
-                aux["use_v3_loss"] = True
-            loss, m = _call_crit(crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid)
+            if is_v11 and fgn_k >= 2:
+                preds_k, aux_k = model.forward_ensemble(x, k=fgn_k, return_aux=True)
+                if args.v3_loss and aux_k is not None:
+                    aux_k["use_v3_loss"] = True
+                loss, m = crit.forward_fgn_ensemble(
+                    preds_k, rho, d_clean=clean, z_obs=z_obs, aux_k=aux_k, unit_id=uid,
+                    lambda_crps=eff_lambda_crps, pointwise_scale=float(args.crps_sup_scale),
+                )
+            else:
+                pred, aux = forward_with_aux(model, x)
+                if args.v3_loss:
+                    if aux is None:
+                        aux = {}
+                    aux["use_v3_loss"] = True
+                loss, m = _call_crit(crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid)
             (loss / float(grad_accum)).backward()
             if (step_idx % grad_accum == 0) or (step_idx == total_batches):
                 torch.nn.utils.clip_grad_norm_(opt_params, grad_clip)
@@ -979,6 +1086,12 @@ def main():
                     f" gap {vm.get('gap_leak', float('nan')):.2f}"
                     f" fp7 {vm.get('far_fp_frac', float('nan')):.3f}"
                     if is_v9_2 else ""
+                )
+                + (
+                    f" | crps {vm.get('val_crps', float('nan')):.3f}"
+                    f" sprd {vm.get('ens_spread', float('nan')):.3f}"
+                    f" mHalo {vm.get('member_halo_opp', float('nan')):.4f}"
+                    if (is_v11 and fgn_val_k >= 2) else ""
                 )
             )
             print(msg, flush=True)

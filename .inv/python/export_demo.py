@@ -199,7 +199,7 @@ def _evaluate_checkpoint_to_bundle(
     model.load_state_dict(ck["model_state_dict"])
     model.to(device).eval()
 
-    is_v6_variant = variant in ("v6", "v7", "v8", "v9", "v9.1") and (not v3_data)
+    is_v6_variant = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11") and (not v3_data)
     h_min = -220.0 if is_v6_variant else -85.0
     op = TerrainGravityOperator(*grid, h_min=h_min).to(device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_variant else 4.0

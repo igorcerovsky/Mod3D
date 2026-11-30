@@ -1422,6 +1422,22 @@ V9_2_SIZE_PRESETS = {
 }
 
 
+V11_SIZE_PRESETS = {
+    sz: {
+        **cfg,
+        "variant": "v11",
+        "in_channels": 6,
+        "fgn_dim": 32,
+        "use_pre_denoiser": True,
+        "use_dct_stem": True,
+        "use_perceiver_lift": True,
+        "use_stage1_cla": True,
+        "use_stage1_pd2": True,
+    }
+    for sz, cfg in V5_SIZE_PRESETS.items()
+}
+
+
 def _rep_pad1(t: torch.Tensor) -> torch.Tensor:
     """CoreML-safe 1-pixel replicate padding for 4D ``(B, C, H, W)`` via Slice+Concat (no edge Pad)."""
     t_h = torch.cat([t[:, :, :1, :], t, t[:, :, -1:, :]], dim=2)
@@ -4009,21 +4025,32 @@ class PotentialFieldTransformer3DV9(nn.Module):
         return pred, aux
 
 
+def __getattr__(name: str):
+    if name == "PotentialFieldTransformer3DV11":
+        from model_v11 import PotentialFieldTransformer3DV11
+        return PotentialFieldTransformer3DV11
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def create_model(nx=64, ny=64, nz=32, **arch):
-    """Instantiate v9.2, v9.1, v9, v8, v7, v6, v5, v4, v3, v2, or legacy v1 from checkpoint ``arch``."""
+    """Instantiate v11, v9.2, v9.1, v9, v8, v7, v6, v5, v4, v3, v2, or legacy v1 from checkpoint ``arch``."""
     cfg = dict(arch)
     variant = cfg.pop("variant", "v1")
-    presets_and_cls = {
-        "v9.2": (V9_2_SIZE_PRESETS, PotentialFieldTransformer3DV9),
-        "v9.1": (V9_1_SIZE_PRESETS, PotentialFieldTransformer3DV9),
-        "v9": (V9_SIZE_PRESETS, PotentialFieldTransformer3DV9),
-        "v8": (V8_SIZE_PRESETS, PotentialFieldTransformer3DV8),
-        "v7": (V7_SIZE_PRESETS, PotentialFieldTransformer3DV7),
-        "v6": (V6_SIZE_PRESETS, PotentialFieldTransformer3DV6),
-        "v5": (V5_SIZE_PRESETS, PotentialFieldTransformer3DV5),
-    }
-    if variant in presets_and_cls:
-        presets, cls = presets_and_cls[variant]
+    if variant == "v11":
+        from model_v11 import PotentialFieldTransformer3DV11
+        presets, cls = V11_SIZE_PRESETS, PotentialFieldTransformer3DV11
+    else:
+        presets_and_cls = {
+            "v9.2": (V9_2_SIZE_PRESETS, PotentialFieldTransformer3DV9),
+            "v9.1": (V9_1_SIZE_PRESETS, PotentialFieldTransformer3DV9),
+            "v9": (V9_SIZE_PRESETS, PotentialFieldTransformer3DV9),
+            "v8": (V8_SIZE_PRESETS, PotentialFieldTransformer3DV8),
+            "v7": (V7_SIZE_PRESETS, PotentialFieldTransformer3DV7),
+            "v6": (V6_SIZE_PRESETS, PotentialFieldTransformer3DV6),
+            "v5": (V5_SIZE_PRESETS, PotentialFieldTransformer3DV5),
+        }
+        presets, cls = presets_and_cls.get(variant, (None, None))
+    if presets is not None and cls is not None:
         model_size = cfg.pop("model_size", None)
         if model_size in presets:
             merged = dict(presets[model_size])
@@ -4031,7 +4058,7 @@ def create_model(nx=64, ny=64, nz=32, **arch):
             merged.pop("model_size", None)
             merged.update(cfg)
             cfg = merged
-        if variant in ("v9", "v9.1", "v9.2"):
+        if variant in ("v9", "v9.1", "v9.2", "v11"):
             cfg["variant"] = variant
         return cls(nx, ny, nz, **cfg)
     if variant == "v4":

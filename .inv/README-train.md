@@ -104,6 +104,29 @@ Building directly on **`v9.1`**'s sharp unified 3D architecture (`PotentialField
   * **Affine-Detrend-Invariant Denoiser Loss (`--lambda-denoise`, default `0.18`)**: Supervises `dual_64` and `dual_mid` strictly against noise-free `d_clean` after pure on-device FP32 centered affine trend projection, plus a `0.30×` affine-nullspace anchor on `d_nuis` to prevent DC/planar drift from leaking into adjoint feedback.
   * Tracks `signed_centroid_dz`, `pos_centroid_dz`, `neg_centroid_dz`, `keel_mass_ratio`, `gap_leak`, `far_fp_frac`, and `wloss_keel` / `wloss_denoise` in training logs and `dashboard.html`.
 
+### 1.4 `v11` Weather/Physics Transformer & Unified FGN-CRPS Summary
+
+Building on `v9.2`'s proven unified `(32, 64, 64)` decoder, per-unit volume-normalized losses, and `v10_physics` curriculum, **`v11`** (`PotentialFieldTransformer3DV11` in [`model_v11.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/model_v11.py); `1.86 M` `slim`, `3.79 M` `base`, `9.65 M` `heavy`) integrates modern AI weather-forecasting and PDE neural-operator breakthroughs to directly address `v9.2_heavy`'s measured bottlenecks while unifying deterministic and probabilistic inversion in one model class:
+
+* **Swin-V2 / Poseidon (`scOT`) / FuXi Depth Stability**:
+  * Adds `GroupNorm` to `enc0..enc2` (eliminating `v9.2`'s `30.9%` `enc0` gradient monopoly down to `~9%`).
+  * Replaces vanilla Pre-LN dot-product attention with **Scaled Cosine Attention** + **Swin-V2 Res-Post-Norm** + **LayerScale** + **Poseidon/FGN `AdaLN`** conditioning across all 3D bottleneck blocks (`CoreMLSwinV2Block3D`, `CoreMLAxialV2Block3D`), prototype cross-attention, and vertical CLA (raising deep-block gradient flow on `depth=8` from `blocks.7/blocks.0 ≈ 0.08` to `0.73`).
+* **Front-End Centered Pre-Denoiser & Static 2D-DCT Depth Continuation (Local-NO / DRIFT-Net)**:
+  * `CenteredResidualDenoiser2D` strips colored noise *before* `enc0` (with built-in valid-station DC centering and `d_nuis_in` supervision inside `l_denoise`) so all multiscale stem gradients see cleaned gravity.
+  * `StaticDCT2DContinuation` exploits $\nabla^2 g_z = 0$ above terrain via 4 pure real Type-II DCT `matmul` ops (zero FFT/complex ops, 100% CoreML ANE native) with D4-symmetric radial matched upward-continuation depth-band filters fused into `f0` and `f2`.
+* **Aurora / UPT Physics-Guided 2D→3D Perceiver Cross-Attention Lifter**:
+  * `PhysicsPerceiverLifter2DTo3D` augments local column lifting with 3D-voxel-query $\leftarrow$ 2D-surface cross-attention modulated by an analytical 3D Green's $-\alpha_h \log(r^2 + \epsilon)$ distance bias incorporating terrain relief, multi-aspect scaling, airborne clearance, and `valid_mask` station gating.
+* **ArchesWeather Stage-1 Vertical CLA + 2-Step Primal-Dual Feedback + Multi-Scale Stage-2**:
+  * Adds column-wise **Vertical Cross-Level Attention** (`VerticalCLABlock3D`, $Z=16$) at `16×32×32` alongside a **2-step coarse primal-dual update** (`g_mid` + `dual_mid`, `0.30/0.70` coarse supervision) and persistent residual hand-off into Stage 2.
+  * Widens Stage-2 `dec_vox2` with a Poseidon ConvNeXt-style multi-scale `5×5` XY + `(5,1)` Z depthwise branch (`CondSepConv25DBlock(multiscale=True)`), allowing Stage-2 physics feedback to move 3D body geometry as well as amplitude.
+* **Unified Two-Phase Deterministic + DeepMind FGN / Fair-CRPS Posterior Mode**:
+  * A zero-initialized 32-D latent MLP (`fgn_mlp`) injects `z_noise` into every layer's `AdaLN` conditioning vector:
+    * **Phase 1 (`--fgn-k 1`, default):** `z_noise = None` — bit-identical deterministic training on the exact same `v9.2` validation loss ruler (with balanced default `--lambda-keel 0.07` and `--grad-clip 1.5`).
+    * **Phase 2 (`--fgn-k 4`, warm-started from Phase 1):** Shared single-pass `encode_2d(x)` + `K`-draw `decode_3d(enc, z_noise)` trained with **Fair CRPS** (`--lambda-crps 1.0`, `--crps-sup-scale 0.50`) + full per-member physics/IoU/halo losses, producing sharp, halo-free, gravity-consistent 3D posterior realizations in a single forward pass per draw.
+* **CoreML MLProgram & Modular Ablations**:
+  * Keeps every tensor strictly rank $\le 5$D (`4D` prototype `logsumexp`, no `torch.roll`, static `scale_factor=2.0` resize). Verified `v11 base` ONNX opset-17 + CoreML MLProgram parity: `1.91e-4` (`2288/2347` nodes, `21.9 MB`, 1-input drop-in C++ contract) and `1.42e-4` (`2303/2362` nodes, `22.0 MB`, 2-input `--fgn-input` ensemble contract), with `NaN = 0` on MPS FP16 across `clr = [0.007, 4.0, 8.0]`.
+  * Supports one-flag ablations: `--no-pre-denoiser`, `--no-dct-stem`, `--no-perceiver-lift`, `--no-stage1-cla`, `--no-stage1-pd2`.
+
 ---
 
 ## 2. Prerequisites & Environment Setup
@@ -312,6 +335,34 @@ python train.py --epochs 2 --steps 20 --n-val 8
 # Extended multi-hour training run (v9.1 with lithology coherence, pure FP32)
 python train.py --variant v9.1 --epochs 120 --steps 250 --batch-size 8 --lr 5e-4 --n-val 64 --gui --save-dir ./checkpoints_v9_1
 
+# v11 Phase 1 (base quick benchmark vs v9.2_base, ~60 epochs)
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v11 --model-size base \
+  --epochs 60 --steps 200 --batch-size 8 --lr 4.5e-4 \
+  --warmup-epochs 8 --curriculum-epochs 20 --dropout 0.05 \
+  --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v11_base
+
+# v11 heavy Phase 1 (full deterministic training, z_noise=0, pure FP32 on MPS)
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v11 --model-size heavy \
+  --epochs 250 --steps 200 --batch-size 8 --lr 3.5e-4 \
+  --warmup-epochs 10 --curriculum-epochs 25 --dropout 0.05 \
+  --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v11_heavy
+
+# v11 heavy Phase 2 (FGN Fair-CRPS probabilistic ensemble fine-tune from Phase-1 best)
+# Note: batch-size 2 x fgn-k 4 = 8 3D draws/micro-batch (same MPS RAM as Phase-1 B=8),
+#       grad-accum 4 -> effective 8 scenes x 4 draws = 32 realizations/optimizer step.
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v11 --model-size heavy \
+  --resume ./checkpoints_v11_heavy/best_swin3d.pt --warm-restart --reset-best \
+  --fgn-k 4 --fgn-val-k 4 --lambda-crps 1.0 --crps-sup-scale 0.50 \
+  --epochs 50 --steps 200 --batch-size 2 --grad-accum 4 --lr 1.0e-4 \
+  --warmup-epochs 4 --curriculum-epochs 0 --dropout 0.04 \
+  --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v11_heavy_fgn
+
 # Warm-start v9.1 from a finished v9 checkpoint on clean V3 ground data
 python train.py --variant v9.1 --v3-data --resume checkpoints_v9_v3data/best_swin3d.pt --warm-restart --reset-best --epochs 40 --lr 1.5e-4 --n-val 128 --gui --save-dir ./checkpoints_v9_1_v3data
 
@@ -324,29 +375,38 @@ python train.py --resume checkpoints_v9_1/best_swin3d.pt --epochs 40 --lr 1.5e-4
 | Argument | Default | Description |
 | :--- | :--- | :--- |
 | `--epochs` | `20` | Number of training epochs. |
-| `--steps` | `200` | Optimizer steps per epoch (batches generated on the fly). |
-| `--batch-size` | `8` | Mini-batch size (8 fits comfortably in Apple Silicon unified memory). |
-| `--lr` | `5e-4` | Learning rate (`OneCycleLR` with `div_factor=10, final_div_factor=50` from scratch; `CosineAnnealingLR` on `--resume` or warmup+cosine for `v6`–`v9.1`). |
-| `--lambda-data` | `0.50` (`v6`–`v9.1`) / `0.25` (`v1`–`v5`) | Weight on draped Charbonnier RMSE + gradient data misfit $\mathcal{L}_{\text{data}}$. |
+| `--steps` | `200` | Micro-batches per epoch (batches generated on the fly; optimizer steps = `ceil(steps / grad_accum)`). |
+| `--batch-size` | `8` | Mini-batch size (`8` fits comfortably in Apple Silicon unified memory; use `2` with `--fgn-k 4 --grad-accum 4` for `v11` Phase 2). |
+| `--grad-accum` | `1` | Gradient accumulation micro-steps per optimizer update. |
+| `--lr` | `5e-4` | Learning rate (`OneCycleLR` from scratch for `v1`–`v5`; linear warmup + cosine decay for `v6`–`v11`). |
+| `--lambda-data` | `0.50` (`v6`–`v11`) / `0.25` (`v1`–`v5`) | Weight on draped Charbonnier RMSE + gradient data misfit $\mathcal{L}_{\text{data}}$ (locally normalized wide-dynamic-range in `v9.2`/`v11`). |
 | `--lambda-ms` | `0.05` | Weight on Zhdanov Minimum Gradient Support structural match. |
 | `--lambda-cls` | `0.25` | Weight on 7-class lithology prototype cross-entropy + soft Dice ($\mathcal{L}_{\text{cls}}$). |
-| `--lambda-coherence` | `0.12` (`v9.1`) / `0.0` (others) | Weight on composite-safe body-lithology coherence loss ($\mathcal{L}_{\text{coherence}}$). |
+| `--lambda-coherence` | `0.12` (`v9.1`–`v11`) / `0.0` (others) | Weight on composite-safe body-lithology coherence loss ($\mathcal{L}_{\text{coherence}}$). |
+| `--lambda-keel` | `0.07` (`v11`) / `0.12` (`v9.2`) / `0.0` (others) | Weight on sign-separated & per-unit gentle-asymmetric centroid + deep-keel loss. |
+| `--lambda-denoise` | `0.18` (`v9.2`, `v11`) / `0.0` (others) | Weight on affine-detrend-invariant 2D denoiser supervision (+ affine-nullspace anchor). |
+| `--fgn-k` | `1` | `v11` FGN ensemble draws per scene (`1` = Phase-1 deterministic `z=0`; `>= 2`, e.g. `4`, activates Phase-2 Fair-CRPS fine-tuning). |
+| `--fgn-val-k` | `same as --fgn-k` | `v11` validation ensemble draws when `--fgn-k >= 2` (fixed seeded noise for reproducible `best_swin3d.pt` selection). |
+| `--lambda-crps` | `1.0` (`--fgn-k >= 2`) / `0.0` | `v11` Phase-2 Fair CRPS loss weight (logged as `loss_crps` / `wloss_crps` in dashboard). |
+| `--crps-sup-scale` | `0.50` | Scale on pointwise `l_fg + l_rel_l1` during Phase-2 CRPS fine-tuning so Fair CRPS drives voxel spread while physics/shape losses stay at `1.0`. |
+| `--grad-clip` | `1.5` (`v11`) / `2.5` (`v9.2`) / `1.0` (others) | Global L2 gradient clip norm. |
 | `--depth-boost`| `0.5` | Linear vertical sensitivity ramp $w_z(z) = 1.0 + \text{depth\_boost} \cdot z/z_{\max}$. |
-| `--ema-decay` | `0.997` (`v6`–`v9.1`) / `0.995` (`v1`–`v5`) | Exponential moving average (`ModelEMA`) decay for validation and `best_swin3d.pt` weights (`0` disables). |
-| `--n-val` | `64` | Fixed seeded standard validation samples (`hard_prob=0.0`, `seed=2024`, plus `n_val//2` hard-only samples `seed=3024` when `--hard-prob > 0`). |
+| `--ema-decay` | `0.997` (`v6`–`v11`) / `0.995` (`v1`–`v5`) | Exponential moving average (`ModelEMA`) decay for validation and `best_swin3d.pt` weights (`0` disables). |
+| `--n-val` | `64` | Fixed seeded validation samples (`128` across 4 stratified buckets for `v6`–`v11` when left at default). |
 | `--hard-prob` | `0.50` | Fraction of training batches using harder composite, nested, abutting, stacked, and tight-cluster scenes `[0.0-1.0]`. |
-| `--num-workers` | `4` (`v6`–`v9.1`) / `0` (`v1`–`v5`) | PyTorch DataLoader workers. |
+| `--num-workers` | `4` (`v6`–`v11`) / `0` (`v1`–`v5`) | PyTorch DataLoader workers. |
 | `--gui` | `False` | Opens a live native GUI window with 6 real-time training graphs. |
 | `--save-dir` | `./checkpoints` | Checkpoint directory (`best_swin3d.pt`, `last_swin3d.pt`). |
-| `--variant` | `v5` | Architecture variant (`v9.1`, `v9`, `v8`, `v7`, `v6`, `v5`, `v4`, `v3`, `v2`, `v1`). |
-| `--model-size` | `base` | Capacity tier (`slim`, `base`, `heavy`) for `v5`–`v9.1`. |
-| `--v3-data` | `False` | Train and validate `v6`–`v9.1` on the clean V3 ground dataset (`v6_mode=False`). |
+| `--variant` | `v5` | Architecture variant (`v11`, `v9.2`, `v9.1`, `v9`, `v8`, `v7`, `v6`, `v5`, `v4`, `v3`, `v2`, `v1`). |
+| `--model-size` | `base` | Capacity tier (`slim`, `base`, `heavy`) for `v5`–`v11`. |
+| `--no-pre-denoiser` / `--no-dct-stem` / `--no-perceiver-lift` / `--no-stage1-cla` / `--no-stage1-pd2` | `False` | Modular `v11` ablation toggles to isolate individual weather/physics components. |
+| `--v3-data` | `False` | Train and validate `v6`–`v11` on the clean V3 ground dataset (`v6_mode=False`). |
 | `--v3-loss` | `False` | Use V3 symmetric Jaccard/supervision/NLL/data loss instead of V6 Tversky losses. |
-| `--dropout` | `0.05` | Dropout3d rate for `v5`–`v9.1` Monte Carlo epistemic uncertainty. |
+| `--dropout` | `0.05` | Dropout3d/MLP rate for `v5`–`v11` (explicitly passing `--dropout` overrides checkpoint dropout on same-variant `--resume`). |
 | `--fault-prob` | `0.40` | Probability of planar dipping fault cuts on 3D rock bodies. |
 | `--dropout-prob` | `0.35` | Probability of survey missing-station dropout with harmonic infill. |
 | `--no-amp` | `False` | Deprecated no-op; all training is executed in pure float32 (FP32). |
-| `--resume` | `""` | Checkpoint path to resume or warm-start from (cross-variant migration supported into `v7`–`v9.1`). |
+| `--resume` | `""` | Checkpoint path to resume or warm-start from (cross-variant migration supported into `v7`–`v11`). |
 | `--warm-restart` | `False` | Start a fresh cosine warmup+decay LR schedule over `--epochs` when resuming. |
 | `--reset-best` | `False` | Re-baseline best validation loss on `--resume`. |
 | `--total-epochs` | `0` | Optional cumulative end epoch for continuous cosine decay across resumes. |
@@ -394,9 +454,10 @@ python train.py --resume checkpoints_v9_1/best_swin3d.pt --epochs 40 --lr 1.5e-4
 | `halo_opp` | Mass fraction sitting in opposite-sign compensating halos | `0.000` | `0.000` |
 
 #### Standalone Evaluation CLI
-To evaluate any trained checkpoint on independent standard or hard-only test sets:
+To evaluate any trained checkpoint on independent standard, hard-only, 4-bucket, or `v11` FGN ensemble test sets:
 ```bash
-python evaluate.py --checkpoint checkpoints_v5.1/best_swin3d.pt --samples 64
+python evaluate.py --checkpoint checkpoints_v11_heavy/best_swin3d.pt --samples 128
+python evaluate.py --checkpoint checkpoints_v11_heavy_fgn/best_swin3d.pt --samples 128 --fgn-k 8
 python evaluate.py --checkpoint checkpoints_v5.1/best_swin3d.pt --samples 64 --hard-prob 1.0
 python evaluate.py --checkpoint checkpoints_v5.1/best_swin3d.pt --export-examples ../img/training_examples.png
 ```
@@ -408,17 +469,25 @@ python evaluate.py --checkpoint checkpoints_v5.1/best_swin3d.pt --export-example
 Once training is complete, convert the PyTorch model checkpoint into a portable ONNX runtime model:
 
 ```bash
+# Drop-in 1-input C++ export (observation_field -> density_volume, log_var_volume)
 python export_onnx.py \
-  --checkpoint ./checkpoints_v5.1/best_swin3d.pt \
-  --output ./models/inv_swin3d.onnx
+  --checkpoint ./checkpoints_v11_heavy/best_swin3d.pt \
+  --output ./models/inv_v11_heavy.onnx
+
+# Optional v11 2-input FGN ensemble export (observation_field, z_noise -> density_volume, log_var_volume)
+python export_onnx.py \
+  --checkpoint ./checkpoints_v11_heavy_fgn/best_swin3d.pt \
+  --output ./models/inv_v11_heavy_fgn.onnx \
+  --fgn-input
 ```
 
 * **Model Input**:
-  * **v6–v9.1 (6 channels)**: `(1, 6, 64, 64)` [surface gravity gz scaled by `50 m / L_eff`, normalized terrain depth, valid mask, log(aspect ratio $dz/dx$), normalized sensor clearance `clearance / dxy`, detrend mode].
-  * **v5 / v5.1 (5 channels)**: `(1, 5, 64, 64)` [surface gravity gz scaled by `50 m / L_eff`, normalized terrain depth, valid mask, log(aspect ratio $dz/dx$), normalized sensor clearance `clearance / dxy`].
+  * **v7–v11 (6 channels)**: `(1, 6, 64, 64)` [surface gravity gz scaled by `50 m / L_eff`, normalized terrain depth, valid mask, log(aspect ratio $dz/dx$), normalized sensor clearance `clearance / dxy`, detrend mode].
+  * **v11 with `--fgn-input`**: adds a 2nd static input `z_noise` of shape `(1, 32)` (`0` for deterministic mode; `N(0, I)` draws for single-pass posterior realizations).
+  * **v5–v6 (5 channels)**: `(1, 5, 64, 64)` [surface gravity gz scaled by `50 m / L_eff`, normalized terrain depth, valid mask, log(aspect ratio $dz/dx$), normalized sensor clearance `clearance / dxy`].
   * **v2–v4 (2 channels)**: `(1, 2, 64, 64)` [surface gravity gz, normalized terrain depth].
 * **Model Output**:
-  * **v5–v9.1**: Dual outputs:
+  * **v5–v11**: Dual outputs:
     1. `density_volume`: `(1, 1, 32, 64, 64)` density contrast ($\text{g/cm}^3$, calibrated in `[-2.67, +1.85]`).
     2. `log_var_volume`: `(1, 1, 32, 64, 64)` aleatoric log-variance $\log(\sigma^2) \in [-8.0, 4.0]$.
   * **v1–v4**: Single output `density_volume` `(1, 1, 32, 64, 64)`.
@@ -494,11 +563,18 @@ When applying the model to real field data in Mod3D:
 6. **Liu, Z., Lin, Y., Cao, Y., Hu, H., Wei, Y., Zhang, Z., Lin, S., & Guo, B. (2021)**: *Swin Transformer: Hierarchical Vision Transformer using Shifted Windows*. In *Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)*, pp. 10012–10022.
 7. **Yu, P., Zhou, L., Zhou, S., Jiao, J., Huang, G., & Lu, P. (2025)**: *Physics-Constrained Three-Dimensional Swin Transformer for Gravity Data Inversion*. *Remote Sensing*, 17(2), 245. [doi:10.3390/rs17020245](https://doi.org/10.3390/rs17020245).
 
-### AI Weather Modeling & Multi-Scale Earth Representation
-8. **Bi, K., Xie, L., Zhang, H., Chen, X., Gu, X., & Tian, Q. (2023)**: *Accurate medium-range global weather forecasting with 3D neural networks (Pangu-Weather)*. *Nature*, 619, 533–538. [doi:10.1038/s41586-023-06185-3](https://doi.org/10.1038/s41586-023-06185-3).
-9. **Lam, R., Sanchez-Gonzalez, A., Willson, M., Wirnsberger, P., Fortunato, M., Alet, F., et al. (2023)**: *Learning skillful medium-range global weather forecasting (GraphCast)*. *Science*, 382(6677), 1416–1421. [doi:10.1126/science.adi2336](https://doi.org/10.1126/science.adi2336).
-10. **Nguyen, T., Brandstetter, J., Kapoor, A., Gupta, J. K., & Grover, A. (2023)**: *ClimaX: A foundation model for weather and climate*. In *International Conference on Machine Learning (ICML)*, PMLR 202:25909–25938.
+### AI Weather Modeling, PDE Operators & Probabilistic Ensembles
+8. **Liu, Z., Hu, H., Lin, Y., Yao, Z., Xie, Z., Wei, Y., et al. (2022)**: *Swin Transformer V2: Scaling Up Capacity and Resolution* (Res-Post-Norm & Scaled Cosine Attention). In *CVPR 2022*, pp. 12009–12019.
+9. **Bi, K., Xie, L., Zhang, H., Chen, X., Gu, X., & Tian, Q. (2023)**: *Accurate medium-range global weather forecasting with 3D neural networks (Pangu-Weather)*. *Nature*, 619, 533–538. [doi:10.1038/s41586-023-06185-3](https://doi.org/10.1038/s41586-023-06185-3).
+10. **Lam, R., Sanchez-Gonzalez, A., Willson, M., Wirnsberger, P., Fortunato, M., Alet, F., et al. (2023)**: *Learning skillful medium-range global weather forecasting (GraphCast)*. *Science*, 382(6677), 1416–1421. [doi:10.1126/science.adi2336](https://doi.org/10.1126/science.adi2336).
+11. **Nguyen, T., Brandstetter, J., Kapoor, A., Gupta, J. K., & Grover, A. (2023)**: *ClimaX: A foundation model for weather and climate*. In *International Conference on Machine Learning (ICML)*, PMLR 202:25909–25938.
+12. **Herde, M., Raonić, B., Rohner, T., Käppeli, R., Molinaro, R., de Bézenac, E., & Mishra, S. (2024)**: *Poseidon: Efficient Foundation Models for PDEs* (`scOT` SwinV2 + ConvNeXt + AdaLN conditioning). *NeurIPS 2024*, [arXiv:2405.19101](https://arxiv.org/abs/2405.19101).
+13. **Couairon, G., Singh, R., Charantonis, A., Lessig, C., & Monteleoni, C. (2024)**: *ArchesWeather: An efficient AI weather forecasting model at 1.5° resolution* (Cross-Level Vertical Attention). [arXiv:2405.14527](https://arxiv.org/abs/2405.14527).
+14. **Kochkov, D., Yuval, J., Langmore, I., Norgaard, P., Smith, J., Mooers, G., et al. (2024)**: *Neural general circulation models for weather and climate (NeuralGCM)*. *Nature*, 632, 1060–1066.
+15. **Bodnar, C., Bruinsma, W. P., Lucic, A., Stanley, M., Allen, A., Brandstetter, J., et al. (2025)**: *A Foundation Model for the Earth System (Aurora)* (3D Perceiver + 3D SwinV2). *Nature* / [arXiv:2405.13063](https://arxiv.org/abs/2405.13063).
+16. **Lang, S., Alexe, M., Clare, M. C. A., Roberts, C., Adewoyin, R., Bouallègue, Z. B., et al. (2024–2025)**: *AIFS-CRPS: Ensemble forecasting using a model trained with a loss function based on the Continuous Ranked Probability Score*. ECMWF / [arXiv:2412.15832](https://arxiv.org/abs/2412.15832).
+17. **Alet, F., Price, I., El-Kadi, A., Masters, D., Markou, S., Nunn, T. R., et al. (2025)**: *Skillful joint probabilistic weather forecasting from marginals* (Functional Generative Networks / WeatherNext-2). [arXiv:2506.10772](https://arxiv.org/abs/2506.10772).
 
 ### Analytical Potential Field Kernels & Reference Implementations
-11. **Nagy, D. (1966)**: *The gravitational attraction of a right rectangular prism*. *Geophysics*, 31(2), 362–371. [doi:10.1190/1.1439779](https://doi.org/10.1190/1.1439779).
-12. **Cerovský, I.**: *Inv3D: 3D Potential Field Inversion Research Repository*. [https://github.com/igorcerovsky/Inv3D](https://github.com/igorcerovsky/Inv3D).
+18. **Nagy, D. (1966)**: *The gravitational attraction of a right rectangular prism*. *Geophysics*, 31(2), 362–371. [doi:10.1190/1.1439779](https://doi.org/10.1190/1.1439779).
+19. **Cerovský, I.**: *Inv3D: 3D Potential Field Inversion Research Repository*. [https://github.com/igorcerovsky/Inv3D](https://github.com/igorcerovsky/Inv3D).

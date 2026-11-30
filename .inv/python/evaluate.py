@@ -699,10 +699,11 @@ def _infer_eval_model_cfg(model, clearance_clamp=None):
     model_variant = str(getattr(model, "variant", "") or "").lower()
     model_in_ch = getattr(model, "in_channels", None)
     is_v7 = (
-        model_variant in ("v7", "v8", "v9", "v9.1", "v9.2")
+        model_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11")
         or "V7" in type(model).__name__
         or "V8" in type(model).__name__
         or "V9" in type(model).__name__
+        or "V11" in type(model).__name__
         or (model_in_ch is not None and int(model_in_ch) >= 6)
     )
     is_v6 = (
@@ -915,6 +916,8 @@ def main():
     ap.add_argument("--samples-per-category", type=int, default=1, help="samples per category in showcase (default 1, e.g. 8 for full web demo)")
     ap.add_argument("--random-val", action="store_true", help="use random validation data for demo examples")
     ap.add_argument("--showcase-only", action="store_true", help="omit standard/base set and export only category showcase")
+    ap.add_argument("--fgn-k", type=int, default=1,
+                    help="v11 FGN ensemble draws per scene (1 = deterministic z=0; >=2 = ensemble mean + Fair CRPS + spread)")
     default_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--device", default=default_dev)
     args = ap.parse_args()
@@ -927,8 +930,8 @@ def main():
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
     model.load_state_dict(ck["model_state_dict"])
     model.to(args.device).eval()
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2")
-    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11")
+    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
     h_min = -220.0 if is_v6_family else -85.0
     op = TerrainGravityOperator(*grid, h_min=h_min).to(args.device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_family else 4.0
@@ -960,20 +963,62 @@ def main():
             n_pb, args.seed, op, op_bank, args.device, grid,
             subvox_cap_bank=cap_bank, in_channels=in_ch,
         )
+        use_fgn_eval = int(args.fgn_k) >= 2 and hasattr(model, "forward_ensemble")
+        fgn_crit = None
+        if use_fgn_eval:
+            from losses import CompoundInversionLoss
+            fgn_crit = CompoundInversionLoss()
         with torch.no_grad():
+            chunk_idx = 0
             for bname, chunks in buckets.items():
                 agg = {}
                 tot_n = 0
                 for ch in chunks:
-                    out = model(ch["x"], return_aux=True)
-                    pred, aux = (out[0], out[1]) if isinstance(out, tuple) else (out, {})
-                    met = compute_metrics(
-                        pred, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
-                        unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
-                    )
-                    cal = compute_calibration_metrics(pred, ch["truth"], aux.get("log_var"), terrain=ch["terrain"], dz=ch["dz"])
-                    met.update(cal)
+                    chunk_idx += 1
                     n_c = ch["truth"].shape[0]
+                    if use_fgn_eval:
+                        gen = torch.Generator(device="cpu").manual_seed(9024 + args.seed + chunk_idx)
+                        fgn_dim = int(getattr(model, "fgn_dim", 32))
+                        z_eval = torch.randn((n_c * int(args.fgn_k), fgn_dim), generator=gen).to(
+                            device=ch["x"].device, dtype=ch["x"].dtype,
+                        )
+                        preds_k, aux_k = model.forward_ensemble(
+                            ch["x"], k=int(args.fgn_k), return_aux=True, z_noise=z_eval,
+                        )
+                        pred = preds_k.mean(dim=0)
+                        log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
+                        met = compute_metrics(
+                            pred, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                            unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                        )
+                        sub_m = aux_k["mask"][::int(args.fgn_k)] if (aux_k is not None and "mask" in aux_k) else None
+                        l_crps, sprd = fgn_crit.compute_fair_crps_loss(
+                            preds_k, ch["truth"], sub_mask=sub_m, unit_id=ch["unit_id"],
+                        )
+                        met["fair_crps"] = float(l_crps.item())
+                        met["ens_spread"] = float(sprd.item())
+                        mem_halos = []
+                        for kk in range(int(args.fgn_k)):
+                            m_kk = compute_metrics(
+                                preds_k[kk], ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                                unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                            )
+                            if not np.isnan(m_kk.get("halo_opp", float("nan"))):
+                                mem_halos.append(float(m_kk["halo_opp"]))
+                        if mem_halos:
+                            met["member_halo_opp"] = float(sum(mem_halos) / len(mem_halos))
+                        cal = compute_calibration_metrics(
+                            pred, ch["truth"], log_var_eval, terrain=ch["terrain"], dz=ch["dz"],
+                        )
+                    else:
+                        out = model(ch["x"], return_aux=True)
+                        pred, aux = (out[0], out[1]) if isinstance(out, tuple) else (out, {})
+                        met = compute_metrics(
+                            pred, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                            unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                        )
+                        cal = compute_calibration_metrics(pred, ch["truth"], aux.get("log_var"), terrain=ch["terrain"], dz=ch["dz"])
+                    met.update(cal)
                     for k, v in met.items():
                         if not np.isnan(v):
                             agg[k] = agg.get(k, 0.0) + v * n_c
