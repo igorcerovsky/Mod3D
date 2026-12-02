@@ -992,8 +992,12 @@ def main():
                             unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
                         )
                         sub_m = aux_k["mask"][::int(args.fgn_k)] if (aux_k is not None and "mask" in aux_k) else None
+                        occ_k = (
+                            aux_k["occ"].reshape(n_c, int(args.fgn_k), *aux_k["occ"].shape[1:]).permute(1, 0, 2, 3, 4, 5).contiguous()
+                            if (aux_k is not None and aux_k.get("occ") is not None) else None
+                        )
                         l_crps, sprd = fgn_crit.compute_fair_crps_loss(
-                            preds_k, ch["truth"], sub_mask=sub_m, unit_id=ch["unit_id"],
+                            preds_k, ch["truth"], sub_mask=sub_m, unit_id=ch["unit_id"], occ_k=occ_k,
                         )
                         met["fair_crps"] = float(l_crps.item())
                         met["ens_spread"] = float(sprd.item())

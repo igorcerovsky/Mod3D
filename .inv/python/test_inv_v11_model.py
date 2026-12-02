@@ -84,12 +84,14 @@ def test_v11_presets_zero_init_and_ablations():
     assert float((p0 - pz).abs().max()) < 1e-6
     assert float((p0.unsqueeze(0) - pk).abs().max()) < 1e-5
 
-    # Structural zero-mean centering of denoisers over valid_mask
-    for d_key, vm_key in (("d_nuis_in", "valid_mask"), ("d_nuis_64", "valid_mask"), ("d_nuis_mid", "valid_mid")):
-        dn = aux0[d_key]
-        vm = aux0[vm_key]
-        mean_abs = float(((dn * vm).sum(dim=(2, 3)) / vm.sum(dim=(2, 3)).clamp_min(1.0)).abs().max())
-        assert mean_abs < 1e-5, f"{d_key} mean over valid_mask not centered: {mean_abs}"
+    # Structural zero-mean centering on pre_denoiser (center_mean=True),
+    # while dual_mid/dual_64 (center_mean=False) allow cancelling border-detrended quadratic DC offsets
+    dn_in = aux0["d_nuis_in"]
+    vm = aux0["valid_mask"]
+    mean_in = float(((dn_in * vm).sum(dim=(2, 3)) / vm.sum(dim=(2, 3)).clamp_min(1.0)).abs().max())
+    assert mean_in < 1e-5, f"d_nuis_in mean over valid_mask not centered: {mean_in}"
+    assert m.pre_denoiser.center_mean is True
+    assert m.dual_mid.center_mean is False and m.dual_64.center_mean is False
 
     # Every modular ablation toggle works cleanly
     for flag in ("use_pre_denoiser", "use_dct_stem", "use_perceiver_lift", "use_stage1_cla", "use_stage1_pd2"):
@@ -114,6 +116,20 @@ def test_v11_dct_symmetry_and_physics_lifter():
     filt = torch.matmul(dct.rad_weights, dct.rad_basis).detach().reshape(dct.n_bands, NX, NY)
     sym_err = float((filt - filt.transpose(-2, -1)).abs().max())
     assert sym_err < 1e-6, f"DCT radial filter bank broke D4 transpose symmetry: {sym_err}"
+
+    # Verify DCT does NOT punch hard step-zeros into harmonically infilled missing-station holes:
+    # on a smooth odd sine field, masking a symmetric center hole keeps valid_mean == 0 and must yield identical DCT output.
+    yy, xx = torch.meshgrid(torch.linspace(-1.0, 1.0, NX), torch.linspace(-1.0, 1.0, NY), indexing="ij")
+    smooth_g = torch.sin(3.14159265 * xx).unsqueeze(0).unsqueeze(0)
+    vm_full = torch.ones_like(smooth_g)
+    vm_hole = vm_full.clone()
+    vm_hole[:, :, 16:48, 16:48] = 0.0  # symmetric center hole (same valid mean == 0)
+    with torch.no_grad():
+        df0_full, _ = dct(smooth_g, vm_full)
+        df0_hole, _ = dct(smooth_g, vm_hole)
+    assert float((df0_full - df0_hole).abs().max()) < 1e-5, (
+        "StaticDCT2DContinuation punched step-zeros into harmonically infilled missing stations!"
+    )
 
     # PhysicsPerceiverLifter2DTo3D responds to missing stations and airborne clearance without NaN
     x_clean = _make_sample_input(b=1, seed=11)
@@ -145,7 +161,7 @@ def test_v11_heavy_gradient_balance():
         + 0.2 * aux["coarse_pred"].pow(2).mean()
         + 0.2 * aux["coarse_pred_init"].pow(2).mean()
         + 0.2 * aux["rho_init"].pow(2).mean()
-        + 0.2 * aux["d_nuis_in"].pow(2).mean()
+        + 0.2 * (aux["d_nuis_in"] - 0.1 * x[:, 0:1]).pow(2).mean()  # non-constant noise target (head is zero-init & DC-centered)
     )
     loss.backward()
 
@@ -169,6 +185,26 @@ def test_v11_heavy_gradient_balance():
     )
     for mod_key in ("lifter", "dct_branch", "stage1_cla", "pre_denoiser", "proto_emb", "dec_vox2", "dec_mid_pd2"):
         assert buckets.get(mod_key, 0.0) > 0.0, f"Zero gradient on module: {mod_key}"
+
+    # Verify stop-gradient isolates pre_denoiser from backbone inversion losses (only l_denoise trains it)
+    m_slim = create_model(NX, NY, NZ, variant="v11", model_size="slim", dropout=0.05).train()
+    m_slim.zero_grad(set_to_none=True)
+    p_only = m_slim(x)
+    p_only.pow(2).mean().backward()
+    pre_grad = sum(float(p.grad.abs().sum()) for p in m_slim.pre_denoiser.parameters() if p.grad is not None)
+    assert pre_grad == 0.0, f"Backbone leaked gradient into pre_denoiser (grad={pre_grad})"
+
+    # Verify MPS SDPA dropout guard works under torch.no_grad() + train()/MC-dropout mode
+    if torch.backends.mps.is_available():
+        m_mps = m_slim.to("mps").train()
+        with torch.no_grad():
+            out_mc = m_mps(x.to("mps"))
+        assert torch.isfinite(out_mc).all(), "MPS no_grad + dropout forward failed"
+        m_mps.eval()
+        m_mps.enable_mc_dropout(True)
+        with torch.no_grad():
+            out_mc2 = m_mps(x.to("mps"))
+        assert torch.isfinite(out_mc2).all(), "MPS enable_mc_dropout forward failed"
     print(f"PASS: test_v11_heavy_gradient_balance (enc0={enc0_pct:.2f}%, b7/b0={b7_norm/b0_norm:.2f})")
 
 
@@ -208,6 +244,8 @@ def test_v11_fair_crps_and_fgn_wakeup():
         )
         assert torch.isfinite(loss)
         assert "loss_crps" in stats and "wloss_crps" in stats and "ens_spread" in stats
+        w_sum = sum(v for k_s, v in stats.items() if k_s.startswith("wloss_"))
+        assert abs(w_sum - stats["loss_total"]) < 1e-4, f"FGN wloss sum {w_sum:.5f} != loss_total {stats['loss_total']:.5f}"
         loss.backward()
         if step == 0:
             g_fgn = float(m.fgn_mlp[-1].weight.grad.abs().sum())

@@ -758,7 +758,7 @@ class CompoundInversionLoss(nn.Module):
         return 0.45 * l_inst_tversky + 0.55 * l_unit_iou
 
     def forward(self, m_pred, m_true, d_clean=None, z_obs=None, aux=None, unit_id=None,
-                pointwise_scale: float = 1.0):
+                pointwise_scale: float = 1.0, member_target_scale: float = 1.0):
         force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
         is_v11 = bool(aux is not None and aux.get("is_v11", False))
         is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
@@ -1043,8 +1043,10 @@ class CompoundInversionLoss(nn.Module):
 
         eff_lambda_amp = max(float(self.lambda_amp), 0.20) if is_v6 and self.lambda_amp > 0 else float(self.lambda_amp)
         pw_s = float(pointwise_scale)
-        l_sup = (0.23 * (pw_s * (l_fg + l_rel_l1) + l_iou_comb + l_grad) + 0.12 * l_band
-                 + l_halo + l_mgs + eff_lambda_amp * l_amp_cons)
+        mt_s = float(member_target_scale)
+        l_sup = (mt_s * (0.23 * (pw_s * (l_fg + l_rel_l1) + l_iou_comb + l_grad) + 0.12 * l_band
+                         + eff_lambda_amp * l_amp_cons)
+                 + l_halo + l_mgs)
 
         l_cls = torch.zeros((), device=m_pred.device)
         if aux is not None and "logits" in aux and self.lambda_cls > 0:
@@ -1352,25 +1354,31 @@ class CompoundInversionLoss(nn.Module):
                     (err_in ** 2).flatten(1).sum(1),
                     (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
                 )
+                dx_in = err_in[:, :, 1:, :] - err_in[:, :, :-1, :]
+                dy_in = err_in[:, :, :, 1:] - err_in[:, :, :, :-1]
+                l_gin = _charbonnier_rmse(
+                    (dx_in ** 2).flatten(1).sum(1) + (dy_in ** 2).flatten(1).sum(1),
+                    (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
+                )
                 dnin_plane = (d_nuis_in - dnin_dt) * vm
                 l_planein = _charbonnier_rmse(
                     (dnin_plane ** 2).flatten(1).sum(1),
                     vm.flatten(1).sum(1).clamp_min(1.0),
                 )
-                l_denoise = 0.80 * l_denoise + 0.20 * (l_din + 0.30 * l_planein)
+                l_denoise = 0.70 * l_denoise + 0.30 * (0.65 * l_din + 0.35 * l_gin + 0.30 * l_planein)
 
         w_sup = l_sup
-        w_cls = self.lambda_cls * l_cls
+        w_cls = mt_s * self.lambda_cls * l_cls
         w_coherence = eff_lambda_coh * l_coherence
-        w_keel = eff_lambda_keel * l_keel
+        w_keel = mt_s * eff_lambda_keel * l_keel
         w_denoise = eff_lambda_denoise * l_denoise
-        w_edt = l_edt
-        w_coarse = self.lambda_coarse * l_coarse
-        w_tier = self.lambda_tier * l_tier
-        w_rho_init = self.lambda_rho_init * l_rho_init
+        w_edt = mt_s * l_edt
+        w_coarse = mt_s * self.lambda_coarse * l_coarse
+        w_tier = mt_s * self.lambda_tier * l_tier
+        w_rho_init = mt_s * self.lambda_rho_init * l_rho_init
         w_nll = eff_lambda_nll * l_nll
         w_data = self.lambda_data * l_data
-        w_peak_amp = eff_lambda_peak * l_peak_amp
+        w_peak_amp = mt_s * eff_lambda_peak * l_peak_amp
         w_focus = eff_lambda_focus * l_focus
         w_iter_data = l_iter_data
 
@@ -1419,10 +1427,12 @@ class CompoundInversionLoss(nn.Module):
             stats["wloss_denoise"] = w_denoise.item()
         return total, stats
 
-    def compute_fair_crps_loss(self, preds_k, m_true, sub_mask=None, unit_id=None):
+    def compute_fair_crps_loss(self, preds_k, m_true, sub_mask=None, unit_id=None, occ_k=None):
         """Scale-normalized, depth- and unit-balanced Fair CRPS over ``K >= 2`` FGN ensemble draws.
 
         ``preds_k`` has shape ``(K, B, 1, D, H, W)``; ``m_true`` has shape ``(B, 1, D, H, W)``.
+        When ``occ_k`` (shape ``(K, B, 1, D, H, W)``) is supplied, blends ``0.80`` density CRPS
+        with ``0.20`` occupancy CRPS so geometric boundary/depth uncertainty is directly calibrated.
         Returns ``(l_crps, ens_spread_fg)`` where ``ens_spread_fg`` is the mean voxelwise std
         (in g/cm^3) over active foreground/boundary regions.
         """
@@ -1442,6 +1452,11 @@ class CompoundInversionLoss(nn.Module):
         crps_vox = term_err - pair_l1
 
         fg_mask = (y_f != 0).float()
+        if occ_k is not None:
+            ok = occ_k.float().clamp(0.0, 1.0)
+            occ_err = (ok - fg_mask.unsqueeze(0)).abs().mean(dim=0)
+            occ_pair = (ok.unsqueeze(0) - ok.unsqueeze(1)).abs().sum(dim=(0, 1)) / float(2 * k * (k - 1))
+            crps_vox = 0.80 * crps_vox + 0.20 * (occ_err - occ_pair)
         if sub_mask is None:
             sub_mask = torch.ones_like(fg_mask)
         else:
@@ -1495,14 +1510,24 @@ class CompoundInversionLoss(nn.Module):
         unit_id=None,
         lambda_crps: float | None = None,
         pointwise_scale: float = 0.50,
+        member_target_scale: float = 0.25,
+        mean_anchor_weight: float = 0.55,
     ):
-        """Phase-2 FGN ensemble loss: per-member physics/shape losses + Fair CRPS over ``K`` draws.
+        """Phase-2 FGN posterior ensemble loss preventing single-truth posterior collapse.
 
-        Expects ``preds_k`` of shape ``(K, B, 1, D, H, W)`` and ``aux_k`` with batch order
-        matching ``repeat_interleave(K, dim=0)`` (as returned by ``model.forward_ensemble``).
+        - **Per-member physics & target-free priors (1.0x)**: ``l_data`` (every draw must fit
+          gravity), ``l_halo`` (zero opposite-sign halo cheating), ``l_coherence``, ``l_mgs``,
+          ``l_denoise``, and ``l_nll`` run on all ``K`` draws.
+        - **Per-member target-pinned losses (``member_target_scale = 0.25``)**: reduced so
+          individual draws can explore genuine depth/thickness non-uniqueness without being
+          clamped to one deterministic boundary.
+        - **Ensemble-mean geometry anchor (``mean_anchor_weight = 0.55``)**: evaluates shape,
+          IoU, gradient, and keel losses on ``preds_k.mean(dim=0)`` to anchor the posterior mean.
+        - **Dual Density + Occupancy Fair CRPS**: strictly proper scoring rule on ``(preds_k, occ_k)``.
         """
         k, b = int(preds_k.shape[0]), int(preds_k.shape[1])
         eff_crps = float(self.lambda_crps if lambda_crps is None else lambda_crps)
+        use_crps = (eff_crps > 0.0) and (k >= 2)
         # Flatten (K, B, ...) -> (B * K, ...) matching repeat_interleave(K, dim=0)
         pred_flat = preds_k.permute(1, 0, 2, 3, 4, 5).reshape(b * k, *preds_k.shape[2:])
         y_rep = m_true.repeat_interleave(k, dim=0)
@@ -1516,21 +1541,55 @@ class CompoundInversionLoss(nn.Module):
         try:
             base_loss, stats = self.forward(
                 pred_flat, y_rep, d_clean=d_rep, z_obs=z_rep, aux=aux_k, unit_id=u_rep,
-                pointwise_scale=(pointwise_scale if eff_crps > 0.0 and k >= 2 else 1.0),
+                pointwise_scale=(pointwise_scale if use_crps else 1.0),
+                member_target_scale=(member_target_scale if use_crps else 1.0),
             )
         finally:
             if orig_asp is not None and self.forward_op is not None:
                 self.forward_op.aspect_indices = orig_asp
-        if eff_crps > 0.0 and k >= 2:
-            sub_mask = None
-            if aux_k is not None and "mask" in aux_k:
+
+        if not use_crps:
+            return base_loss, stats
+
+        sub_mask = None
+        occ_k = None
+        if aux_k is not None:
+            if "mask" in aux_k:
                 sub_mask = aux_k["mask"][::k]
-            l_crps, ens_spread = self.compute_fair_crps_loss(preds_k, m_true, sub_mask=sub_mask, unit_id=unit_id)
-            w_crps = eff_crps * l_crps
-            total = base_loss + w_crps
-            stats["loss_crps"] = l_crps.item()
-            stats["wloss_crps"] = w_crps.item()
-            stats["ens_spread"] = ens_spread.item()
-            stats["loss_total"] = total.item()
-            return total, stats
-        return base_loss, stats
+            if "occ" in aux_k and aux_k["occ"] is not None:
+                occ_k = aux_k["occ"].reshape(b, k, *aux_k["occ"].shape[1:]).permute(1, 0, 2, 3, 4, 5).contiguous()
+
+        # Anchor the ensemble mean's 3D geometry & keel without clamping individual draws
+        w_mean_anchor = torch.zeros((), device=preds_k.device, dtype=preds_k.dtype)
+        if mean_anchor_weight > 0.0:
+            pred_mean = preds_k.mean(dim=0)
+            aux_mean = {
+                "is_v9": bool(aux_k.get("is_v9", False)) if aux_k is not None else False,
+                "is_v9_1": bool(aux_k.get("is_v9_1", False)) if aux_k is not None else False,
+                "is_v9_2": bool(aux_k.get("is_v9_2", False)) if aux_k is not None else False,
+                "is_v11": bool(aux_k.get("is_v11", False)) if aux_k is not None else False,
+            }
+            if aux_k is not None and aux_k.get("use_v3_loss", False):
+                aux_mean["use_v3_loss"] = True
+            if sub_mask is not None:
+                aux_mean["mask"] = sub_mask
+            mean_loss, mean_stats = self.forward(
+                pred_mean, m_true, d_clean=None, z_obs=None, aux=aux_mean, unit_id=unit_id,
+                pointwise_scale=1.0, member_target_scale=1.0,
+            )
+            w_mean_anchor = float(mean_anchor_weight) * mean_loss
+            # Merge ensemble-mean sup/keel into wloss_sup / wloss_keel so wloss_* still sums to loss_total
+            stats["wloss_sup"] = stats.get("wloss_sup", 0.0) + float(mean_anchor_weight) * mean_stats.get("wloss_sup", 0.0)
+            if "wloss_keel" in mean_stats:
+                stats["wloss_keel"] = stats.get("wloss_keel", 0.0) + float(mean_anchor_weight) * mean_stats.get("wloss_keel", 0.0)
+
+        l_crps, ens_spread = self.compute_fair_crps_loss(
+            preds_k, m_true, sub_mask=sub_mask, unit_id=unit_id, occ_k=occ_k,
+        )
+        w_crps = eff_crps * l_crps
+        total = base_loss + w_mean_anchor + w_crps
+        stats["loss_crps"] = l_crps.item()
+        stats["wloss_crps"] = w_crps.item()
+        stats["ens_spread"] = ens_spread.item()
+        stats["loss_total"] = total.item()
+        return total, stats

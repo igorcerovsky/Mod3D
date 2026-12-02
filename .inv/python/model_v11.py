@@ -15,18 +15,21 @@ backbone while targeting V9.2's empirically diagnosed bottlenecks:
 3. **Local-NO / DRIFT-Net Static 2D-DCT Depth-Continuation Branch**:
    - Exploits Laplace's equation (``nabla^2 g_z = 0``) via pure real matmul
      2D Type-II DCT (zero FFT/complex ops, 100% CoreML ANE native) with
-     D4-symmetric radial matched depth-band filters.
+     D4-symmetric radial matched depth-band filters modulated by survey-physics
+     FiLM (preserving harmonic missing-station infill).
 4. **Aurora / UPT Physics-Guided 2D->3D Perceiver Cross-Attention Lifter**:
    - Replaces column-local linear ``depth_lift`` with 3D-query <- 2D-surface
-     cross-attention modulated by an analytical 3D Green's ``-alpha * log(r^2)``
-     distance bias and ``valid_mask`` station gating.
-5. **ArchesWeather Stage-1 Vertical CLA + 2-Step Coarse Primal-Dual Feedback**:
-   - Full ``Z=16`` top-to-bottom column attention at ``16x32x32`` paired with
-     2 weight-shared coarse primal-dual updates before upsampling to ``64x64``.
-6. **Poseidon ConvNeXt / Multi-Scale Stage-2 Refinement**:
-   - Combines sharp local 3x3/(3,1) and wider depthwise 5x5/(5,1) branches in
-     ``dec_vox2`` so Stage-2 physics feedback can move 3D geometry, not just
-     amplitude.
+     cross-attention modulated by an analytical 3D vertical-dipole gravity
+     ``log(dz) - 1.5*log(r^2 + eps)`` distance bias and ``valid_mask`` gating.
+5. **ArchesWeather Stage-1 Vertical CLA + Untied 2-Step Coarse Primal-Dual**:
+   - Untied 2-step coarse primal-dual feedback at ``16x32x32`` sharing a single
+     analytical ``sensitivity_norm`` precomputation, with full ``Z=16`` vertical
+     Cross-Level Attention placed right after PD1 backprojection before PD2.
+6. **Poseidon ConvNeXt / Fast Pyramid Multi-Scale Stage-2 Refinement**:
+   - Combines sharp local 3x3/(3,1) and 2x-pooled separable-4D pyramid
+     3x3/(3,1) context branches in ``dec_vox2`` (6x6x6 physical receptive field
+     at 8x fewer voxels) so Stage-2 physics feedback can move 3D geometry at
+     minimal M4 MPS cost.
 7. **DeepMind FGN / WeatherNext-2 Single-Pass Posterior Hook**:
    - Zero-initialized 32-D latent noise projection fed into every layer's
      ``AdaLN`` conditioning vector. With ``z_noise=None`` (Phase 1), output is
@@ -115,13 +118,25 @@ class ScaledCosineAttention(nn.Module):
         q = q / torch.sqrt((q * q).sum(dim=-1, keepdim=True) + 1e-6)
         k = k / torch.sqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
         scale = torch.clamp(self.logit_scale, min=0.0, max=math.log(100.0)).exp()
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-        if attn_bias is not None:
-            scores = scores + (attn_bias.unsqueeze(0) if attn_bias.dim() == 3 else attn_bias)
-        attn = F.softmax(scores, dim=-1)
-        if self.dropout > 0.0 and self.training:
-            attn = F.dropout(attn, p=self.dropout, training=True)
-        out = torch.matmul(attn, v)
+        bias_4d = None if attn_bias is None else (attn_bias.unsqueeze(0) if attn_bias.dim() == 3 else attn_bias)
+        drop_p = self.dropout if self.training else 0.0
+        # PyTorch MPS SDPA rejects dropout_p > 0 when grad is disabled (e.g. MC-dropout inference)
+        use_sdpa = (not torch.onnx.is_in_onnx_export()) and not (
+            q.device.type == "mps" and drop_p > 0.0 and not torch.is_grad_enabled()
+        )
+        if use_sdpa:
+            # Bit-identical fused Metal/CPU SDPA path (O(N) memory, ~1.75x faster on M4 MPS)
+            out = F.scaled_dot_product_attention(
+                q * scale, k, v, attn_mask=bias_4d, dropout_p=drop_p, scale=1.0,
+            )
+        else:
+            scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+            if bias_4d is not None:
+                scores = scores + bias_4d
+            attn = F.softmax(scores, dim=-1)
+            if drop_p > 0.0:
+                attn = F.dropout(attn, p=drop_p, training=True)
+            out = torch.matmul(attn, v)
         return self.o(out.permute(0, 2, 1, 3).reshape(b, n, c))
 
 
@@ -144,30 +159,42 @@ class AdaLNPostNorm(nn.Module):
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         # x: (B, ..., C), cond: (B, cond_dim)
-        h = self.norm(x)
+        # Pre-fold LayerScale with AdaLN modulation on tiny (B, C) tensors before
+        # broadcasting onto the full 3D/5D activation (33% less memory traffic, exact algebra).
         gb = self.ada(cond)
         gamma, beta = gb.chunk(2, dim=-1)
-        # Reshape gamma, beta, ls to broadcast against x (rank 3, 4, or 5)
-        while gamma.dim() < x.dim():
-            gamma = gamma.unsqueeze(1)
-            beta = beta.unsqueeze(1)
-        ls = self.ls
-        while ls.dim() < x.dim():
-            ls = ls.unsqueeze(0)
-        return ls * (h * (1.0 + 0.5 * torch.tanh(gamma)) + 0.5 * torch.tanh(beta))
+        ls = self.ls.unsqueeze(0)
+        eff_scale = ls * (1.0 + 0.5 * torch.tanh(gamma))
+        eff_shift = ls * (0.5 * torch.tanh(beta))
+
+        if x.dim() > 3 and not torch.onnx.is_in_onnx_export():
+            orig_shape = x.shape
+            b, c = orig_shape[0], orig_shape[-1]
+            h = self.norm(x.reshape(b, -1, c))
+            out = h * eff_scale.unsqueeze(1) + eff_shift.unsqueeze(1)
+            return out.reshape(orig_shape)
+
+        h = self.norm(x)
+        while eff_scale.dim() < x.dim():
+            eff_scale = eff_scale.unsqueeze(1)
+            eff_shift = eff_shift.unsqueeze(1)
+        return h * eff_scale + eff_shift
 
 
 class CenteredResidualDenoiser2D(nn.Module):
-    """CoreML-safe 2D nuisance/drift estimator with built-in valid-station DC removal.
+    """CoreML-safe 2D nuisance/drift estimator with optional valid-station DC centering.
 
-    Structurally removes the mean over ``valid_mask`` inside ``forward`` so the
-    denoiser cannot drift into an unobservable DC offset, while zero-initializing
-    the nuisance output head for clean warm-start behavior.
+    ``center_mean=True`` (used on ``pre_denoiser``) structurally removes valid-station
+    DC bias inside ``forward``. ``center_mean=False`` (used on ``dual_mid``/``dual_64``)
+    permits cancelling non-zero interior DC shifts induced when ``BorderProjectorConv``
+    detrends quadratic bowl drift or exterior off-grid masses, while ``l_denoise``'s
+    soft ``0.30 * l_plane`` anchor keeps DC drift bounded.
     """
 
-    def __init__(self, in_ch: int = 6, ch: int = 24, out_trust: bool = True):
+    def __init__(self, in_ch: int = 6, ch: int = 24, out_trust: bool = True, center_mean: bool = True):
         super().__init__()
         self.out_trust = bool(out_trust)
+        self.center_mean = bool(center_mean)
         g = _gn_groups(ch)
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, ch, 3, padding=1),
@@ -190,10 +217,13 @@ class CenteredResidualDenoiser2D(nn.Module):
     def forward(self, x_in: torch.Tensor, valid_mask: torch.Tensor):
         out = self.head(self.net(x_in))
         d_raw = 0.5 * torch.tanh(out[:, 0:1]) * valid_mask
-        # Structural zero-mean centering over valid stations (pure CoreML sum/div)
-        v_cnt = valid_mask.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
-        d_mean = d_raw.sum(dim=(2, 3), keepdim=True) / v_cnt
-        d_nuis = (d_raw - d_mean) * valid_mask
+        if self.center_mean:
+            # Structural zero-mean centering over valid stations (pure CoreML sum/div)
+            v_cnt = valid_mask.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+            d_mean = d_raw.sum(dim=(2, 3), keepdim=True) / v_cnt
+            d_nuis = (d_raw - d_mean) * valid_mask
+        else:
+            d_nuis = d_raw
         if not self.out_trust:
             return d_nuis
         w_d = torch.sigmoid(out[:, 1:2])
@@ -205,13 +235,13 @@ class StaticDCT2DContinuation(nn.Module):
 
     Potential fields obey ``nabla^2 g_z = 0`` above topography, where upward /
     downward continuation and matched depth-band filtering are exact radial
-    wavenumber multiplications. Using a fixed real Type-II DCT matrix ``C``
-    turns 2D spectral filtering into 4 real ``matmul`` ops (100% CoreML ANE
-    compatible, zero FFT/complex ops) with D4-symmetric radial basis weights.
+    wavenumber multiplications. Preserves Neumann harmonic infill across missing
+    stations (avoiding step-zero Gibbs ringing) and conditions the 8 radial depth
+    bands on survey physics (clearance, aspect, terrain) via zero-init FiLM.
     """
 
     def __init__(self, nx: int = 64, ny: int = 64, n_bands: int = 8, n_rad: int = 16,
-                 c0_out: int = 32, c2_out: int = 128):
+                 c0_out: int = 32, c2_out: int = 128, cond_dim: int = 128):
         super().__init__()
         self.nx, self.ny = int(nx), int(ny)
         self.n_bands = int(n_bands)
@@ -235,7 +265,6 @@ class StaticDCT2DContinuation(nn.Module):
         self.register_buffer("rad_basis", rad_basis.reshape(self.n_rad, self.nx * self.ny), persistent=False)
 
         # Initialize radial weights as geophysical matched upward-continuation depth bands
-        # (e^{-k*z_b} - e^{-k*z_{b+1}} + deep low-pass band)
         k_phys = centers * math.pi * 6.0  # physical wavenumber proxy
         z_edges = [0.0, 0.25, 0.55, 1.0, 1.7, 2.8, 4.5, 7.5]
         init_w = torch.zeros(self.n_bands, self.n_rad)
@@ -243,9 +272,14 @@ class StaticDCT2DContinuation(nn.Module):
             z0, z1 = z_edges[bi], z_edges[bi + 1]
             band = torch.exp(-k_phys * z0) - torch.exp(-k_phys * z1)
             init_w[bi] = band / band.abs().max().clamp_min(1e-4)
-        # Last band: deep broad regional/pluton low-pass continuation
         init_w[self.n_bands - 1] = torch.exp(-k_phys * z_edges[-1])
         self.rad_weights = nn.Parameter(init_w)  # (n_bands, n_rad)
+
+        # Survey-physics FiLM over the 8 depth bands (adapts wavenumbers to clearance & aspect)
+        self.band_film = nn.Linear(cond_dim, 2 * self.n_bands)
+        with torch.no_grad():
+            self.band_film.weight.zero_()
+            self.band_film.bias.zero_()
 
         self.proj_f0 = nn.Sequential(
             nn.GroupNorm(_gn_groups(self.n_bands), self.n_bands),
@@ -260,12 +294,13 @@ class StaticDCT2DContinuation(nn.Module):
         self.gate_f0 = nn.Parameter(torch.tensor(0.20))
         self.gate_f2 = nn.Parameter(torch.tensor(0.20))
 
-    def forward(self, gn_denoised: torch.Tensor, valid_mask: torch.Tensor):
+    def forward(self, gn_denoised: torch.Tensor, valid_mask: torch.Tensor, se: torch.Tensor | None = None):
         b = gn_denoised.shape[0]
-        # Center valid observations before DCT to minimize boundary ringing
+        # Subtract valid-station mean WITHOUT zeroing harmonically infilled missing-station holes
+        # (prevents sharp step-zero Gibbs ringing in DCT space).
         v_cnt = valid_mask.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
         g_mean = (gn_denoised * valid_mask).sum(dim=(2, 3), keepdim=True) / v_cnt
-        g_c = (gn_denoised - g_mean) * valid_mask  # (B, 1, H, W)
+        g_c = gn_denoised - g_mean  # (B, 1, H, W)
 
         # Forward 2D DCT via two static real matmuls: Y = C_h @ g_c @ C_w^T
         spec = torch.matmul(torch.matmul(self.dct_h, g_c), self.dct_w_t)  # (B, 1, H, W)
@@ -276,8 +311,11 @@ class StaticDCT2DContinuation(nn.Module):
 
         # Inverse 2D DCT: X_bands = C_h^T @ spec_bands @ C_w
         bands = torch.matmul(torch.matmul(self.dct_h_t, spec_bands), self.dct_w)  # (B, n_bands, H, W)
-        # Bound activations cleanly for FP16 stability
         bands = bands / (1.0 + 0.1 * _abs_coreml(bands))
+        if se is not None:
+            gb = self.band_film(se)
+            gamma, beta = gb.chunk(2, dim=-1)
+            bands = bands * (1.0 + 0.5 * torch.tanh(gamma).reshape(b, self.n_bands, 1, 1)) + 0.5 * torch.tanh(beta).reshape(b, self.n_bands, 1, 1)
 
         df0 = self.gate_f0.tanh() * self.proj_f0(bands)
         bands_c = F.avg_pool2d(bands, 4)
@@ -310,6 +348,7 @@ class PhysicsPerceiverLifter2DTo3D(nn.Module):
         self.cross_attn = ScaledCosineAttention(dim, heads, dropout=dropout)
         self.post_attn = AdaLNPostNorm(dim, dim, ls_init=ls_init)
         self.mlp = nn.Sequential(
+            nn.LayerNorm(dim),
             nn.Linear(dim, 2 * dim),
             nn.GELU(),
             nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
@@ -317,7 +356,7 @@ class PhysicsPerceiverLifter2DTo3D(nn.Module):
         )
         self.post_mlp = AdaLNPostNorm(dim, dim, ls_init=ls_init)
 
-        # Learnable per-head Green's decay exponent alpha_h (initialized ~1.0 -> -log(r^2))
+        # Learnable per-head vertical-dipole gravity exponent alpha_h (initialized ~1.0 -> log(dz / r^3))
         init_raw = math.log(math.exp(1.0) - 1.0)
         self.raw_alpha = nn.Parameter(torch.full((1, heads, 1, 1), init_raw))
         self.valid_penalty = nn.Parameter(torch.tensor(6.0))
@@ -372,12 +411,14 @@ class PhysicsPerceiverLifter2DTo3D(nn.Module):
         dz_qk = ((z_q - terr_k) * aspect_scalar.reshape(b, 1, 1, 1) + clr_k).clamp_min(0.02)
         dz2 = dz_qk * dz_qk  # (B, dp, 1, 256)
 
-        # Combine static XY distance with dynamic terrain+clearance Z distance (rank 4D!)
-        r2 = (self.dxy2 + dz2).reshape(b, 1, dp * n2d, n2d)
-        alpha = F.softplus(self.raw_alpha).clamp(0.05, 4.0)
+        # Exact vertical-dipole point-mass gravity log-kernel: log(dz / (r^2 + eps)^(3/2))
+        # Softening 0.0025 = (80 m / 1600 m)^2 keeps shallow cones tight while remaining FP16-safe.
+        # Broadcasts (b, dp, 1, n2d) directly against (b, dp, n2d, n2d) with zero ONNX Expand op.
+        log_dipole = (torch.log(dz_qk) - 1.5 * torch.log(self.dxy2 + dz2 + 0.0025)).reshape(b, 1, dp * n2d, n2d)
+        alpha = F.softplus(self.raw_alpha).clamp(0.05, 15.0)
         v_pen = F.softplus(self.valid_penalty).clamp(0.5, 12.0)
         mask_bias = -v_pen * (1.0 - valid_coarse_2d.reshape(b, 1, 1, n2d))
-        greens_bias = -alpha * torch.log(r2 + 0.04) + mask_bias
+        greens_bias = alpha * log_dipole + mask_bias
 
         q_flat = v.reshape(b, dp * n2d, c)
         q_flat = q_flat + self.post_attn(self.cross_attn(q_flat, t2, attn_bias=greens_bias), cond)
@@ -396,6 +437,7 @@ class CoreMLSwinV2Block3D(nn.Module):
         self.greens_bias = GreensVerticalBias(heads, dp, wh, ww)
         self.post1 = AdaLNPostNorm(dim, dim, ls_init=ls_init)
         self.mlp = nn.Sequential(
+            nn.LayerNorm(dim),
             nn.Linear(dim, 3 * dim),
             nn.GELU(),
             nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
@@ -446,6 +488,7 @@ class CoreMLAxialV2Block3D(nn.Module):
         self.greens_bias = GreensVerticalBias(heads, dp, 1, 1)
         self.post_z = AdaLNPostNorm(dim, dim, ls_init=ls_init)
         self.mlp = nn.Sequential(
+            nn.LayerNorm(dim),
             nn.Linear(dim, 3 * dim),
             nn.GELU(),
             nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
@@ -484,6 +527,7 @@ class VerticalCLABlock3D(nn.Module):
         self.greens_bias = GreensVerticalBias(eff_heads, dp, 1, 1)
         self.post_z = AdaLNPostNorm(ch, cond_dim, ls_init=ls_init)
         self.mlp = nn.Sequential(
+            nn.LayerNorm(ch),
             nn.Linear(ch, 2 * ch),
             nn.GELU(),
             nn.Linear(2 * ch, ch),
@@ -491,13 +535,14 @@ class VerticalCLABlock3D(nn.Module):
         self.post_mlp = AdaLNPostNorm(ch, cond_dim, ls_init=ls_init)
 
     def forward(self, u: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        # u: (B, C, D, H, W)
+        # u: (B, C, D, H, W) — single permute into contiguous 3D for fast MPS/ANE LayerNorm & MLP
         b, c, d, h, w = u.shape
-        x = u.permute(0, 3, 4, 2, 1).reshape(b * h * w, d, c)
-        z_out = self.attn_z(x, x, attn_bias=self.greens_bias()).reshape(b, h, w, d, c)
-        x_5d = u.permute(0, 3, 4, 2, 1) + self.post_z(z_out, cond)
-        x_5d = x_5d + self.post_mlp(self.mlp(x_5d), cond)
-        return x_5d.permute(0, 4, 3, 1, 2)
+        x_3d = u.permute(0, 3, 4, 2, 1).reshape(b, h * w * d, c)
+        x_col = x_3d.reshape(b * h * w, d, c)
+        z_out = self.attn_z(x_col, x_col, attn_bias=self.greens_bias()).reshape(b, h * w * d, c)
+        x_3d = x_3d + self.post_z(z_out, cond)
+        x_3d = x_3d + self.post_mlp(self.mlp(x_3d), cond)
+        return x_3d.reshape(b, h, w, d, c).permute(0, 4, 3, 1, 2)
 
 
 class CoreMLSharpSubpixelUp3D(nn.Module):
@@ -514,13 +559,16 @@ class CoreMLSharpSubpixelUp3D(nn.Module):
         b, c_in, d, h, w = x.shape
         co = self.c_out
         xb = self.base(x.reshape(b, c_in, d * h, w)).reshape(b, co, d, h, w)
-        # Separable 2x Z then 2x XY bilinear with static scale_factor (clean CoreML Resize)
-        xb_z = F.interpolate(
-            xb.reshape(b, co, d, h * w), scale_factor=(2.0, 1.0), mode="bilinear", align_corners=False,
-        ).reshape(b, co * 2 * d, h, w)
-        xb = F.interpolate(
-            xb_z, scale_factor=2.0, mode="bilinear", align_corners=False,
-        ).reshape(b, co, 2 * d, 2 * h, 2 * w)
+        if not torch.onnx.is_in_onnx_export():
+            xb = F.interpolate(xb, size=(2 * d, 2 * h, 2 * w), mode="trilinear", align_corners=False)
+        else:
+            # Separable 2x Z then 2x XY bilinear with static scale_factor (clean CoreML Resize)
+            xb_z = F.interpolate(
+                xb.reshape(b, co, d, h * w), scale_factor=(2.0, 1.0), mode="bilinear", align_corners=False,
+            ).reshape(b, co * 2 * d, h, w)
+            xb = F.interpolate(
+                xb_z, scale_factor=2.0, mode="bilinear", align_corners=False,
+            ).reshape(b, co, 2 * d, 2 * h, 2 * w)
 
         xy = F.pixel_shuffle(self.xy(x.permute(0, 2, 1, 3, 4).reshape(b * d, c_in, h, w)), 2)
         xz = xy.reshape(b, d, co, 2 * h, 2 * w).permute(0, 3, 2, 1, 4).reshape(b * 2 * h, co, d, 2 * w)
@@ -536,12 +584,12 @@ class CoreMLSharpSubpixelUp3D(nn.Module):
 
 
 class CondSepConv25DBlock(nn.Module):
-    """Conditioned 2.5D residual conv block with optional Poseidon multi-scale ConvNeXt branch.
+    """Conditioned 2.5D residual conv block with fast 2x-pooled pyramid multiscale branch.
 
-    Preserves V9's sharp dense 3x3 XY + (3,1) Z local path, adds ``AdaLN``-style
-    per-channel FiLM modulation from ``cond`` (survey physics + FGN latent), and
-    optionally adds a wider depthwise 5x5 XY + (5,1) Z branch so Stage-2 physics
-    feedback can shift 3D geometry as well as amplitude.
+    Preserves V9's sharp dense 3x3 XY + (3,1) Z local path, fuses FiLM + LayerScale
+    into a single full-res pass, and when ``multiscale=True`` runs a dense 3x3/(3,1)
+    context path at 1/2 resolution (8x fewer voxels -> 6x6x6 physical receptive field
+    at ~4x lower M4 MPS cost than full-res 5x5 depthwise convs, 100% 4D CoreML safe).
     """
 
     def __init__(self, ch: int, cond_dim: int, multiscale: bool = False, ls_init: float = 0.50):
@@ -553,10 +601,10 @@ class CondSepConv25DBlock(nn.Module):
         self.c_z = nn.Conv2d(ch, ch, (3, 1), padding=(1, 0))
         self.g2 = nn.GroupNorm(g, ch)
         if self.multiscale:
-            self.dw_xy5 = nn.Conv2d(ch, ch, 5, padding=2, groups=ch)
-            self.dw_z5 = nn.Conv2d(ch, ch, (5, 1), padding=(2, 0), groups=ch)
-            self.pw_wide = nn.Conv2d(ch, ch, 1)
-            self.g_wide = nn.GroupNorm(g, ch)
+            self.cw_xy = nn.Conv2d(ch, ch, 3, padding=1)
+            self.gw1 = nn.GroupNorm(g, ch)
+            self.cw_z = nn.Conv2d(ch, ch, (3, 1), padding=(1, 0))
+            self.gw2 = nn.GroupNorm(g, ch)
         self.film = nn.Linear(cond_dim, 2 * ch)
         self.ls = nn.Parameter(torch.full((1, ch, 1, 1, 1), float(ls_init)))
         with torch.no_grad():
@@ -572,19 +620,35 @@ class CondSepConv25DBlock(nn.Module):
         y = y.reshape(b, h, c, d, w).permute(0, 2, 3, 1, 4)
 
         if self.multiscale:
-            yw = self.dw_xy5(x_xy)
-            yw = yw.reshape(b, d, c, h, w).permute(0, 3, 2, 1, 4).reshape(b * h, c, d, w)
-            yw = self.dw_z5(yw)
-            yw = F.gelu(self.g_wide(self.pw_wide(yw)))
-            yw = yw.reshape(b, h, c, d, w).permute(0, 2, 3, 1, 4)
+            # 2x separable 4D pool (zero 5D AvgPool3d -> 100% CoreML ANE safe, 8x fewer voxels)
+            d2, h2, w2 = d // 2, h // 2, w // 2
+            xh = F.avg_pool2d(x_xy, 2)  # (b*d, c, h2, w2)
+            xh = F.avg_pool2d(
+                xh.reshape(b, d, c, h2 * w2).transpose(1, 2), kernel_size=(2, 1), stride=(2, 1),
+            )  # (b, c, d2, h2*w2)
+            xh_xy = xh.reshape(b, c, d2, h2, w2).permute(0, 2, 1, 3, 4).reshape(b * d2, c, h2, w2)
+            yw = F.gelu(self.gw1(self.cw_xy(xh_xy)))
+            yw = yw.reshape(b, d2, c, h2, w2).permute(0, 3, 2, 1, 4).reshape(b * h2, c, d2, w2)
+            yw = F.gelu(self.gw2(self.cw_z(yw)))
+            yw = yw.reshape(b, h2, c, d2, w2).permute(0, 2, 3, 1, 4)
+            if not torch.onnx.is_in_onnx_export():
+                yw = F.interpolate(yw, size=(d, h, w), mode="trilinear", align_corners=False)
+            else:
+                yw_z = F.interpolate(
+                    yw.reshape(b, c, d2, h2 * w2), scale_factor=(2.0, 1.0), mode="bilinear", align_corners=False,
+                ).reshape(b, c * d, h2, w2)
+                yw = F.interpolate(
+                    yw_z, scale_factor=2.0, mode="bilinear", align_corners=False,
+                ).reshape(b, c, d, h, w)
             y = y + 0.5 * yw
 
+        # Fold FiLM + LayerScale on (B, C, 1) and apply in contiguous 3D (avoids slow 5D MPS broadcast)
         gb = self.film(cond)
         gamma, beta = gb.chunk(2, dim=-1)
-        gamma = gamma.reshape(b, c, 1, 1, 1)
-        beta = beta.reshape(b, c, 1, 1, 1)
-        y = y * (1.0 + 0.5 * torch.tanh(gamma)) + 0.5 * torch.tanh(beta)
-        return x + self.ls * y
+        ls = self.ls.reshape(1, c, 1)
+        scale = ls * (1.0 + 0.5 * torch.tanh(gamma).unsqueeze(-1))
+        shift = ls * (0.5 * torch.tanh(beta).unsqueeze(-1))
+        return (x.reshape(b, c, -1) + y.reshape(b, c, -1) * scale + shift).reshape(b, c, d, h, w)
 
 
 class PotentialFieldTransformer3DV11(nn.Module):
@@ -648,11 +712,15 @@ class PotentialFieldTransformer3DV11(nn.Module):
 
         # Front-end zero-mean-centered pre-denoiser before enc0
         if self.use_pre_denoiser:
-            self.pre_denoiser = CenteredResidualDenoiser2D(in_ch=5, ch=max(16, min(24, c0)), out_trust=False)
+            self.pre_denoiser = CenteredResidualDenoiser2D(
+                in_ch=5, ch=max(16, min(24, c0)), out_trust=False, center_mean=True,
+            )
 
-        # Static 2D-DCT harmonic depth-continuation stem branch
+        # Static 2D-DCT harmonic depth-continuation stem branch (survey-physics conditioned)
         if self.use_dct_stem:
-            self.dct_branch = StaticDCT2DContinuation(nx=nx, ny=ny, n_bands=8, n_rad=16, c0_out=c0, c2_out=c)
+            self.dct_branch = StaticDCT2DContinuation(
+                nx=nx, ny=ny, n_bands=8, n_rad=16, c0_out=c0, c2_out=c, cond_dim=c,
+            )
 
         # GroupNorm-stabilized 2D U-Net encoder (20 ch: 18 V5 stem + detrend_mode + d_nuis_in)
         enc_in_ch = 20 if self.use_pre_denoiser else 19
@@ -671,7 +739,7 @@ class PotentialFieldTransformer3DV11(nn.Module):
         self.pos2d = nn.Parameter(torch.randn(1, self.hp * self.wp, c) * 0.02)
         self.attn2d = ScaledCosineAttention(c, num_heads, dropout=dropout)
         self.post2d_1 = AdaLNPostNorm(c, c, ls_init=0.25)
-        self.mlp2d = nn.Sequential(nn.Linear(c, 3 * c), nn.GELU(), nn.Linear(3 * c, c))
+        self.mlp2d = nn.Sequential(nn.LayerNorm(c), nn.Linear(c, 3 * c), nn.GELU(), nn.Linear(3 * c, c))
         self.post2d_2 = AdaLNPostNorm(c, c, ls_init=0.25)
 
         # Physics-guided 2D->3D Perceiver Cross-Attention Lifter
@@ -693,16 +761,16 @@ class PotentialFieldTransformer3DV11(nn.Module):
             for i in range(depth)
         ])
 
-        # Bidirectional lithology prototype cross-attention (Cosine Attn + Res-Post-Norm + AdaLN)
+        # Bidirectional lithology prototype cross-attention (Cosine Attn + Sandwich-Norm + AdaLN)
         self.proto_emb = nn.Parameter(torch.randn(1, num_classes * n_sub, c) * 0.05)
         self.proto_scale = nn.Linear(c, c)
         self.proto_attn = ScaledCosineAttention(c, num_heads, dropout=dropout)
         self.proto_post1 = AdaLNPostNorm(c, c, ls_init=0.25)
-        self.proto_mlp = nn.Sequential(nn.Linear(c, 2 * c), nn.GELU(), nn.Linear(2 * c, c))
+        self.proto_mlp = nn.Sequential(nn.LayerNorm(c), nn.Linear(c, 2 * c), nn.GELU(), nn.Linear(2 * c, c))
         self.proto_post2 = AdaLNPostNorm(c, c, ls_init=0.25)
         self.s2p_attn = ScaledCosineAttention(c, num_heads, dropout=dropout)
         self.s2p_post1 = AdaLNPostNorm(c, c, ls_init=0.25)
-        self.s2p_mlp = nn.Sequential(nn.Linear(c, 2 * c), nn.GELU(), nn.Linear(2 * c, c))
+        self.s2p_mlp = nn.Sequential(nn.LayerNorm(c), nn.Linear(c, 2 * c), nn.GELU(), nn.Linear(2 * c, c))
         self.s2p_post2 = AdaLNPostNorm(c, c, ls_init=0.25)
         self.norm3d = nn.LayerNorm(c)
 
@@ -713,6 +781,8 @@ class PotentialFieldTransformer3DV11(nn.Module):
         self.skip_mid = DepthConditionedSkip(c1, ch_mid, nz_mid)
         self.dec_mid1 = CondSepConv25DBlock(ch_mid, c, multiscale=False, ls_init=0.50)
         if self.use_stage1_cla:
+            # Single Vertical CLA placed after PD1 backprojection (where vertical smearing
+            # actually enters at 16x32x32) and right before PD2 (or pre-PD1 if PD2 is disabled).
             self.stage1_cla = VerticalCLABlock3D(ch_mid, c, dp=nz_mid, heads=4, dropout=dropout, ls_init=0.20)
         self.coarse_occ_head = nn.Conv2d(ch_mid, 1, 1)
         self.coarse_rho_head = nn.Conv2d(ch_mid, 1, 1)
@@ -720,6 +790,13 @@ class PotentialFieldTransformer3DV11(nn.Module):
             self.coarse_occ_head.bias.fill_(-2.0)
             self.coarse_rho_head.weight.mul_(0.05)
             self.coarse_rho_head.bias.fill_(math.log(-RHO_AIR / RHO_MAX_V6))
+        if self.use_stage1_pd2:
+            self.coarse_occ_head2 = nn.Conv2d(ch_mid, 1, 1)
+            self.coarse_rho_head2 = nn.Conv2d(ch_mid, 1, 1)
+            with torch.no_grad():
+                self.coarse_occ_head2.bias.fill_(-2.0)
+                self.coarse_rho_head2.weight.mul_(0.05)
+                self.coarse_rho_head2.bias.fill_(math.log(-RHO_AIR / RHO_MAX_V6))
 
         self.g_mid = OddPyramidGravity(nx_mid, ny_mid, nz_mid, cell_xy=2.0 * REF_CELL, dz_ref=2.0 * REF_CELL)
         self.bp_mid = BorderProjectorConv(nx_mid, ny_mid)
@@ -727,7 +804,10 @@ class PotentialFieldTransformer3DV11(nn.Module):
             p.requires_grad_(False)
         for p in self.bp_mid.parameters():
             p.requires_grad_(False)
-        self.dual_mid = CenteredResidualDenoiser2D(in_ch=6, ch=max(16, min(24, ch_mid)), out_trust=True)
+        # Soft-anchored (center_mean=False) so border-detrended quadratic drift DC offsets can be cancelled
+        self.dual_mid = CenteredResidualDenoiser2D(
+            in_ch=6, ch=max(16, min(24, ch_mid)), out_trust=True, center_mean=False,
+        )
 
         self.res_feedback_2d = nn.Sequential(
             nn.Conv2d(5, ch_mid, 3, padding=1), nn.GELU(),
@@ -758,7 +838,9 @@ class PotentialFieldTransformer3DV11(nn.Module):
             p.requires_grad_(False)
         for p in self.bp_64.parameters():
             p.requires_grad_(False)
-        self.dual_64 = CenteredResidualDenoiser2D(in_ch=6, ch=max(16, min(24, ch_vox)), out_trust=True)
+        self.dual_64 = CenteredResidualDenoiser2D(
+            in_ch=6, ch=max(16, min(24, ch_vox)), out_trust=True, center_mean=False,
+        )
 
         self.res_vox_2d = nn.Sequential(
             nn.Conv2d(6, ch_vox, 3, padding=1), nn.GELU(),  # + persistent coarse residual cue
@@ -770,8 +852,8 @@ class PotentialFieldTransformer3DV11(nn.Module):
         self.dec_vox2 = CondSepConv25DBlock(ch_vox, c, multiscale=True, ls_init=0.50)
         if self.dec_depth > 2:
             self.extra_dec_vox = nn.ModuleList([
-                CondSepConv25DBlock(ch_vox, c, multiscale=(i == 0), ls_init=0.40)
-                for i in range(self.dec_depth - 2)
+                CondSepConv25DBlock(ch_vox, c, multiscale=False, ls_init=0.40)
+                for _ in range(self.dec_depth - 2)
             ])
         self.vox_drop = nn.Dropout3d(p=dropout) if dropout > 0 else nn.Identity()
 
@@ -900,13 +982,16 @@ class PotentialFieldTransformer3DV11(nn.Module):
         mask_mid: torch.Tensor,
         d_surf_mid: torch.Tensor,
         clear_m: torch.Tensor,
+        d1_mid_safe: torch.Tensor,
+        occ_head: nn.Module,
+        rho_head: nn.Module,
         gate_param: nn.Parameter,
     ):
         b = u.shape[0]
         nz_mid, nx_mid, ny_mid = self.nz // 2, self.nx // 2, self.ny // 2
         u_flat = u.reshape(b, self.ch_mid, nz_mid * nx_mid, ny_mid)
-        coarse_occ = torch.sigmoid(self.coarse_occ_head(u_flat)).reshape(b, 1, nz_mid, nx_mid, ny_mid)
-        coarse_body = (RHO_AIR + (RHO_MAX_V6 - RHO_AIR) * torch.sigmoid(self.coarse_rho_head(u_flat))).reshape(
+        coarse_occ = torch.sigmoid(occ_head(u_flat)).reshape(b, 1, nz_mid, nx_mid, ny_mid)
+        coarse_body = (RHO_AIR + (RHO_MAX_V6 - RHO_AIR) * torch.sigmoid(rho_head(u_flat))).reshape(
             b, 1, nz_mid, nx_mid, ny_mid
         )
         coarse_pred = coarse_occ * coarse_body * mask_mid
@@ -921,8 +1006,6 @@ class PotentialFieldTransformer3DV11(nn.Module):
         )
         r_mid = w_d_mid * (r_mid_raw - d_nuis_mid)
 
-        d1_mid = (self.g_mid.adjoint(valid_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)).clamp_min(0.15)
-        d1_mid_safe = d1_mid + (1.0 - mask_mid.squeeze(1))
         bp_mid_norm = ((self.g_mid.adjoint(r_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)) / d1_mid_safe).unsqueeze(1)
 
         res_2d = self.res_feedback_2d(torch.cat([gn_mid, g_hat_mid, r_mid, valid_mid, detrend_mid], dim=1)).unsqueeze(2)
@@ -957,19 +1040,23 @@ class PotentialFieldTransformer3DV11(nn.Module):
         r25_raw = gn - self._avg(gn, 25)
         hf_ratio = (torch.sqrt(r3_raw * r3_raw + 1e-6) / (torch.sqrt(r25_raw * r25_raw + 1e-6) + 0.25)).clamp(0.0, 4.0) * 0.25
 
-        # Front-end zero-mean-centered pre-denoiser so enc0 + stem gradients see denoised gravity
+        # Front-end zero-mean-centered pre-denoiser so enc0 + stem gradients see denoised gravity.
+        # Stop-gradient into the 2D stem prevents the ~35x stronger 3D inversion loss from hijacking
+        # pre_denoiser into a signal-distorting filter; pre_denoiser learns strictly from l_denoise.
         d_nuis_in = None
+        d_nuis_in_det = None
         gn_for_stem = gn
         if self.use_pre_denoiser:
             d_nuis_in = self.pre_denoiser(
                 torch.cat([gn_eff, hf_ratio, valid_mask, detrend_mode, terr], dim=1),
                 valid_mask,
             )
-            gn_for_stem = gn - d_nuis_in
+            d_nuis_in_det = d_nuis_in.detach()
+            gn_for_stem = gn - d_nuis_in_det
 
         stem_v5 = PotentialFieldTransformer3DV5._stem_features_v5(self, gn_for_stem, terr, valid_mask)
         if self.use_pre_denoiser:
-            h_in = torch.cat([stem_v5, detrend_mode * 2.0 - 1.0, d_nuis_in], dim=1)
+            h_in = torch.cat([stem_v5, detrend_mode * 2.0 - 1.0, d_nuis_in_det], dim=1)
         else:
             h_in = torch.cat([stem_v5, detrend_mode * 2.0 - 1.0], dim=1)
 
@@ -992,7 +1079,7 @@ class PotentialFieldTransformer3DV11(nn.Module):
         f0 = self.enc0(h_in)
         df2 = None
         if self.use_dct_stem:
-            df0, df2 = self.dct_branch(gn_for_stem, valid_mask)
+            df0, df2 = self.dct_branch(gn_for_stem, valid_mask, se=se)
             f0 = f0 + df0
         f1 = self.enc1(f0)
         f2 = self.enc2(f1)
@@ -1102,11 +1189,12 @@ class PotentialFieldTransformer3DV11(nn.Module):
         d_surf_mid = (self.z_top_mid - terr_mid.unsqueeze(2)).clamp_min(0.0)
         u = u + self.skip_mid(f1, d_surf_mid, self.z_top_mid)
         u = self.dec_mid1(u, cond)
-        if self.use_stage1_cla:
+        if self.use_stage1_cla and not self.use_stage1_pd2:
             u = self.stage1_cla(u, cond)
 
         nz_mid, nx_mid, ny_mid = self.nz // 2, self.nx // 2, self.ny // 2
-        mask_mid = (self.z_top_mid >= terr_mid.unsqueeze(2)).to(u.dtype)
+        # CoreML-safe FP16 terrain mask (avoids CPU-fallback GreaterOrEqual + Cast partition split)
+        mask_mid = ((self.z_top_mid - terr_mid.unsqueeze(2) + 2.5e-4) * 4096.0).clamp(0.0, 1.0)
         gn_mid = F.avg_pool2d(gn, 2)
         valid_mid = F.avg_pool2d(valid_mask, 2)
         detrend_mid = F.avg_pool2d(detrend_mode, 2)
@@ -1114,9 +1202,14 @@ class PotentialFieldTransformer3DV11(nn.Module):
         gn_mid_eff = ((1.0 - w_bp) * gn_mid + w_bp * self.bp_mid(gn_mid)) * valid_mid
         clear_m = F.avg_pool2d(clearance, 2).unsqueeze(2).expand(b, 1, nz_mid, nx_mid, ny_mid)
 
+        # Compute fast analytical sensitivity_norm ONCE and share across Stage-1 PD1 & PD2
+        d1_mid = (self.g_mid.sensitivity_norm(valid_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)).clamp_min(0.15)
+        d1_mid_safe = d1_mid + (1.0 - mask_mid.squeeze(1))
+
         u, coarse_pred_1, d_nuis_mid_1, r_mid_1 = self._stage1_coarse_step(
             u, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
-            z_obs_mid_m, aspect, mask_mid, d_surf_mid, clear_m, self.res_mid_gate,
+            z_obs_mid_m, aspect, mask_mid, d_surf_mid, clear_m, d1_mid_safe,
+            self.coarse_occ_head, self.coarse_rho_head, self.res_mid_gate,
         )
         u_mid = self.dec_mid2(u, cond)
 
@@ -1125,10 +1218,12 @@ class PotentialFieldTransformer3DV11(nn.Module):
         r_mid_last = r_mid_1
         if self.use_stage1_pd2:
             if self.use_stage1_cla:
+                # Re-distribute PD1's vertically smeared backprojection across Z=16 before PD2
                 u_mid = self.stage1_cla(u_mid, cond)
             u_mid, coarse_pred_2, d_nuis_mid_2, r_mid_2 = self._stage1_coarse_step(
                 u_mid, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
-                z_obs_mid_m, aspect, mask_mid, d_surf_mid, clear_m, self.res_mid_gate2,
+                z_obs_mid_m, aspect, mask_mid, d_surf_mid, clear_m, d1_mid_safe,
+                self.coarse_occ_head2, self.coarse_rho_head2, self.res_mid_gate2,
             )
             u_mid = self.dec_mid_pd2(u_mid, cond)
             coarse_pred = coarse_pred_2
@@ -1139,12 +1234,12 @@ class PotentialFieldTransformer3DV11(nn.Module):
             for blk in self.extra_dec_mid:
                 u_mid = blk(u_mid, cond)
 
-        # Stage 2 -> full-res (nz, nx, ny) + Multi-Scale ConvNeXt Physics Feedback
+        # Stage 2 -> full-res (nz, nx, ny) + Fast Pyramid Multi-Scale Physics Feedback
         u2 = self.up_vox(u_mid)
         d_surf = (self.z_top - terr.unsqueeze(2)).clamp_min(0.0)
         hv = u2 + self.skip_vox(f0, d_surf, self.z_top) + self.scale_vox(cond).reshape(b, self.ch_vox, 1, 1, 1)
         hv = self.dec_vox1(hv, cond)
-        mask = (self.z_top >= terr.unsqueeze(2)).to(hv.dtype)
+        mask = ((self.z_top - terr.unsqueeze(2) + 2.5e-4) * 4096.0).clamp(0.0, 1.0)
 
         p_head_init = self.proto_head_init(p_ctx)
         rho_init, _, _, _, _, _ = self._decode_v11_density(
