@@ -290,8 +290,6 @@ class CompoundInversionLoss(nn.Module):
         """
         b, _, d, _, _ = m_true.shape
         dev, dt = m_pred.device, m_pred.dtype
-        if not bool((fg_mask > 0).any()):
-            return torch.zeros((), device=dev, dtype=dt)
 
         z_rel = (torch.arange(d, device=dev, dtype=dt) + 0.5) / float(d)
         z_grid = z_rel.view(1, 1, d, 1, 1)
@@ -305,8 +303,6 @@ class CompoundInversionLoss(nn.Module):
             (neg_mask, d3_neg, F.relu(-m_pred), -1.0),
         ):
             has_s = s_mask.flatten(1).sum(1) > 0
-            if not bool(has_s.any()):
-                continue
             w_t = m_true.abs() * s_mask
             w_p = p_same * d3_s
             t_sum = w_t.sum(dim=(1, 2, 3, 4)).clamp_min(1e-6)
@@ -414,7 +410,7 @@ class CompoundInversionLoss(nn.Module):
 
     def _lithology_coherence_loss(
         self, aux, m_true, fg_mask, d3, w_z, wz_faces, pos_zone, neg_zone,
-        contact_vox=None, unit_id=None, is_v6: bool = False,
+        contact_vox=None, unit_id=None, is_v6: bool = False, pre_unit_masks=None,
     ):
         """Composite-safe body-lithology coherence loss (zero at exact match).
 
@@ -462,8 +458,10 @@ class CompoundInversionLoss(nn.Module):
                     for ca, cb in c_pairs
                 )
 
-            # Per-unit masks (unit_id when available, else active lithology classes 1..K-1)
-            if unit_id is not None and int(unit_id.amax().item()) > 0:
+            # Per-unit masks (reuse precomputed u_id_masks when available to avoid extra GPU sync & one_hot)
+            if pre_unit_masks is not None:
+                grp_masks = pre_unit_masks.to(probs.dtype)
+            elif unit_id is not None and int(unit_id.amax().item()) > 0:
                 uid_3d = unit_id[:, 0].long()
                 max_u = min(16, int(uid_3d.amax().item()))
                 grp_masks = (
@@ -588,18 +586,22 @@ class CompoundInversionLoss(nn.Module):
         l_ce_far = ((ce * bg_far_w).flatten(1).sum(1) / bg_far_w.flatten(1).sum(1).clamp_min(1.0)).mean()
         l_ce = 0.50 * l_ce_fg + 0.35 * l_ce_bd + 0.15 * l_ce_far
 
-        # Multi-class soft Dice (foreground classes + boundary-shell background) & absent-class suppression
-        dice_losses = []
+        # Multi-class soft Dice (branchless GPU accumulation: zero .any() CPU syncs, exact same math)
+        dice_sum = torch.zeros((), device=m_true.device, dtype=m_true.dtype)
+        dice_cnt = torch.zeros((), device=m_true.device, dtype=m_true.dtype)
         absent_leak = torch.zeros(m_true.shape[0], device=m_true.device, dtype=m_true.dtype)
         for c_idx in range(1, num_classes):
             tgt_c = (cls_tgt == c_idx).float().unsqueeze(1)
             prob_c = probs[:, c_idx:c_idx + 1] * sub_mask
             present = tgt_c.flatten(1).sum(1) > 0
+            present_f = present.to(m_true.dtype)
+            p_cnt = present_f.sum()
+            has_c = (p_cnt > 0).to(m_true.dtype)
             inter = (prob_c * tgt_c).flatten(1).sum(1)
             union = prob_c.flatten(1).sum(1) + tgt_c.flatten(1).sum(1)
             dc = 1.0 - (2.0 * inter + 1e-5) / (union + 1e-5)
-            if present.any():
-                dice_losses.append(dc[present].mean())
+            dice_sum = dice_sum + ((dc * present_f).sum() / p_cnt.clamp_min(1.0)) * has_c
+            dice_cnt = dice_cnt + has_c
             absent_leak = absent_leak + torch.where(
                 present, torch.zeros_like(absent_leak), prob_c.flatten(1).mean(1)
             )
@@ -608,8 +610,9 @@ class CompoundInversionLoss(nn.Module):
         bg_prob = probs[:, 0:1] * bg_shell
         bg_inter = (bg_prob * bg_tgt).flatten(1).sum(1)
         bg_union = bg_prob.flatten(1).sum(1) + bg_tgt.flatten(1).sum(1)
-        dice_losses.append((1.0 - (2.0 * bg_inter + 1e-5) / (bg_union + 1e-5)).mean())
-        l_dice_cls = sum(dice_losses) / len(dice_losses)
+        dice_sum = dice_sum + (1.0 - (2.0 * bg_inter + 1e-5) / (bg_union + 1e-5)).mean()
+        dice_cnt = dice_cnt + 1.0
+        l_dice_cls = dice_sum / dice_cnt.clamp_min(1.0)
         return 0.5 * l_ce + 0.5 * l_dice_cls + 0.25 * absent_leak.mean()
 
     def _unit_and_instance_iou_loss(self, pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, u_d3, t_dil3):
@@ -758,7 +761,8 @@ class CompoundInversionLoss(nn.Module):
         return 0.45 * l_inst_tversky + 0.55 * l_unit_iou
 
     def forward(self, m_pred, m_true, d_clean=None, z_obs=None, aux=None, unit_id=None,
-                pointwise_scale: float = 1.0, member_target_scale: float = 1.0):
+                pointwise_scale: float = 1.0, member_target_scale: float = 1.0,
+                max_unit_id: int | None = None, stats_as_tensors: bool = False):
         force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
         is_v11 = bool(aux is not None and aux.get("is_v11", False))
         is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
@@ -851,7 +855,7 @@ class CompoundInversionLoss(nn.Module):
             u_present_sum = None
             if (is_v6 or use_unit_id_v9_2) and unit_id is not None:
                 uid_3d = unit_id[:, 0].long()
-                max_u = min(16, int(uid_3d.amax().item()))
+                max_u = min(16, int(max_unit_id)) if max_unit_id is not None else min(16, int(uid_3d.amax().item()))
                 if max_u > 0:
                     u_id_masks = (
                         F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:]
@@ -989,21 +993,23 @@ class CompoundInversionLoss(nn.Module):
             l_grad_unit = (((u_ge / u_gt) * u_present).sum(dim=1) / u_present_sum).mean()
             l_grad = 0.50 * l_grad + 0.50 * l_grad_unit
 
-        # Multi-band mass conservation (exact core mass + 1-cell zone prevents skirt amplitude bleed)
-        band_errs = []
+        # Multi-band mass conservation (branchless GPU accumulation: zero .any() CPU syncs)
+        band_sum = torch.zeros((), device=m_pred.device, dtype=pn.dtype)
+        band_cnt = torch.zeros((), device=m_pred.device, dtype=pn.dtype)
+        t_sgn_band = torch.where(tn < 0, -torch.ones_like(tn), torch.ones_like(tn))
         for bm, bm_d1 in zip((hi_neg, lo_neg, hi_pos, lo_pos), band_d1):
             has_b = bm.flatten(1).sum(1) > 0
-            if has_b.any():
-                b_zone = bm_d1 * (1.0 - (fg_mask - bm)).clamp_min(0.0)
-                t_sgn = torch.where(tn < 0, -torch.ones_like(tn), torch.ones_like(tn))
-                m_true_b = (tn.abs() * bm).flatten(1).sum(1)
-                m_pred_core = (F.relu(pn * t_sgn) * bm).flatten(1).sum(1)
-                m_pred_zone = (F.relu(pn * t_sgn) * b_zone).flatten(1).sum(1)
-                core_rel = (m_pred_core - m_true_b).abs() / m_true_b.clamp_min(1e-6)
-                zone_rel = (m_pred_zone - m_true_b).abs() / m_true_b.clamp_min(1e-6)
-                band_errs.append(torch.where(has_b, 0.65 * core_rel + 0.35 * zone_rel,
-                                             torch.zeros_like(m_true_b)).mean())
-        l_band = sum(band_errs) / max(len(band_errs), 1)
+            has_b_any = has_b.any().to(pn.dtype)
+            b_zone = bm_d1 * (1.0 - (fg_mask - bm)).clamp_min(0.0)
+            m_true_b = (tn.abs() * bm).flatten(1).sum(1)
+            m_pred_core = (F.relu(pn * t_sgn_band) * bm).flatten(1).sum(1)
+            m_pred_zone = (F.relu(pn * t_sgn_band) * b_zone).flatten(1).sum(1)
+            core_rel = (m_pred_core - m_true_b).abs() / m_true_b.clamp_min(1e-6)
+            zone_rel = (m_pred_zone - m_true_b).abs() / m_true_b.clamp_min(1e-6)
+            b_mean = torch.where(has_b, 0.65 * core_rel + 0.35 * zone_rel, torch.zeros_like(m_true_b)).mean()
+            band_sum = band_sum + b_mean * has_b_any
+            band_cnt = band_cnt + has_b_any
+        l_band = band_sum / band_cnt.clamp_min(1.0)
 
         # Foreground amplitude consistency (prevents systematic underestimation in large bodies)
         l_amp_cons = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
@@ -1268,7 +1274,7 @@ class CompoundInversionLoss(nn.Module):
         if eff_lambda_coh > 0 and aux is not None and "probs" in aux:
             l_coherence = self._lithology_coherence_loss(
                 aux, m_true, fg_mask, d3, w_z, wz_faces, pos_zone, neg_zone,
-                contact_vox=contact_vox, unit_id=unit_id, is_v6=is_v6,
+                contact_vox=contact_vox, unit_id=unit_id, is_v6=is_v6, pre_unit_masks=u_id_masks,
             )
 
         # v9.2/v11: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
@@ -1386,48 +1392,55 @@ class CompoundInversionLoss(nn.Module):
                  + w_coarse + w_tier + w_rho_init
                  + w_nll + w_data + w_peak_amp + w_focus
                  + w_iter_data)
-        stats = {
-            "loss_total": total.item(),
-            "loss_sup": l_sup.item(),
-            "loss_data": l_data.item(),
-            "loss_ms": l_rel_l1.item(),
-            "loss_grad": l_grad.item(),
-            "loss_halo": l_halo.item(),
-            "loss_cls": l_cls.item(),
-            "loss_coherence": l_coherence.item(),
-            "loss_edt": l_edt.item(),
-            "loss_coarse": l_coarse.item(),
-            "loss_tier": l_tier.item(),
-            "loss_rho_init": l_rho_init.item(),
-            "loss_peak_amp": l_peak_amp.item(),
-            "loss_focus": l_focus.item(),
-            "loss_iter_data": l_iter_data.item(),
-            "loss_nll": l_nll.item(),
-            "loss_amp": l_amp_cons.item(),
-            "loss_unit_iou": l_unit_inst_iou.item(),
+        stat_tensors = {
+            "loss_total": total.detach(),
+            "loss_sup": l_sup.detach(),
+            "loss_data": l_data.detach(),
+            "loss_ms": l_rel_l1.detach(),
+            "loss_grad": l_grad.detach(),
+            "loss_halo": l_halo.detach(),
+            "loss_cls": l_cls.detach(),
+            "loss_coherence": l_coherence.detach(),
+            "loss_edt": l_edt.detach(),
+            "loss_coarse": l_coarse.detach(),
+            "loss_tier": l_tier.detach(),
+            "loss_rho_init": l_rho_init.detach(),
+            "loss_peak_amp": l_peak_amp.detach(),
+            "loss_focus": l_focus.detach(),
+            "loss_iter_data": l_iter_data.detach(),
+            "loss_nll": l_nll.detach(),
+            "loss_amp": l_amp_cons.detach(),
+            "loss_unit_iou": l_unit_inst_iou.detach(),
             # Exact weighted additive contributions summing to loss_total
-            "wloss_sup": w_sup.item(),
-            "wloss_data": w_data.item(),
-            "wloss_cls": w_cls.item(),
-            "wloss_coherence": w_coherence.item(),
-            "wloss_edt": w_edt.item(),
-            "wloss_coarse": w_coarse.item(),
-            "wloss_tier": w_tier.item(),
-            "wloss_rho_init": w_rho_init.item(),
-            "wloss_nll": w_nll.item(),
-            "wloss_peak_amp": w_peak_amp.item(),
-            "wloss_focus": w_focus.item(),
-            "wloss_iter_data": w_iter_data.item(),
+            "wloss_sup": w_sup.detach(),
+            "wloss_data": w_data.detach(),
+            "wloss_cls": w_cls.detach(),
+            "wloss_coherence": w_coherence.detach(),
+            "wloss_edt": w_edt.detach(),
+            "wloss_coarse": w_coarse.detach(),
+            "wloss_tier": w_tier.detach(),
+            "wloss_rho_init": w_rho_init.detach(),
+            "wloss_nll": w_nll.detach(),
+            "wloss_peak_amp": w_peak_amp.detach(),
+            "wloss_focus": w_focus.detach(),
+            "wloss_iter_data": w_iter_data.detach(),
         }
         if eff_lambda_keel > 0.0 or is_v9_2:
-            stats["loss_keel"] = l_keel.item()
-            stats["wloss_keel"] = w_keel.item()
+            stat_tensors["loss_keel"] = l_keel.detach()
+            stat_tensors["wloss_keel"] = w_keel.detach()
         if eff_lambda_denoise > 0.0 or is_v9_2:
-            stats["loss_denoise"] = l_denoise.item()
-            stats["wloss_denoise"] = w_denoise.item()
+            stat_tensors["loss_denoise"] = l_denoise.detach()
+            stat_tensors["wloss_denoise"] = w_denoise.detach()
+        if stats_as_tensors:
+            return total, stat_tensors
+        # Single batched GPU->CPU transfer (1 sync instead of 34 separate .item() stalls)
+        s_keys = list(stat_tensors.keys())
+        s_vals = torch.stack([stat_tensors[k].float() for k in s_keys]).cpu().tolist()
+        stats = dict(zip(s_keys, s_vals))
         return total, stats
 
-    def compute_fair_crps_loss(self, preds_k, m_true, sub_mask=None, unit_id=None, occ_k=None):
+    def compute_fair_crps_loss(self, preds_k, m_true, sub_mask=None, unit_id=None, occ_k=None,
+                               max_unit_id: int | None = None):
         """Scale-normalized, depth- and unit-balanced Fair CRPS over ``K >= 2`` FGN ensemble draws.
 
         ``preds_k`` has shape ``(K, B, 1, D, H, W)``; ``m_true`` has shape ``(B, 1, D, H, W)``.
@@ -1474,7 +1487,7 @@ class CompoundInversionLoss(nn.Module):
         if unit_id is not None:
             with torch.no_grad():
                 uid_3d = unit_id[:, 0].long()
-                max_u = min(16, int(uid_3d.amax().item()))
+                max_u = min(16, int(max_unit_id)) if max_unit_id is not None else min(16, int(uid_3d.amax().item()))
                 if max_u >= 2:
                     u_masks = (
                         F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:]
@@ -1512,6 +1525,8 @@ class CompoundInversionLoss(nn.Module):
         pointwise_scale: float = 0.50,
         member_target_scale: float = 0.25,
         mean_anchor_weight: float = 0.55,
+        max_unit_id: int | None = None,
+        stats_as_tensors: bool = False,
     ):
         """Phase-2 FGN posterior ensemble loss preventing single-truth posterior collapse.
 
@@ -1528,6 +1543,8 @@ class CompoundInversionLoss(nn.Module):
         k, b = int(preds_k.shape[0]), int(preds_k.shape[1])
         eff_crps = float(self.lambda_crps if lambda_crps is None else lambda_crps)
         use_crps = (eff_crps > 0.0) and (k >= 2)
+        if max_unit_id is None and unit_id is not None:
+            max_unit_id = min(16, int(unit_id[:, 0].amax().item()))
         # Flatten (K, B, ...) -> (B * K, ...) matching repeat_interleave(K, dim=0)
         pred_flat = preds_k.permute(1, 0, 2, 3, 4, 5).reshape(b * k, *preds_k.shape[2:])
         y_rep = m_true.repeat_interleave(k, dim=0)
@@ -1537,12 +1554,17 @@ class CompoundInversionLoss(nn.Module):
 
         orig_asp = getattr(self.forward_op, "aspect_indices", None) if self.forward_op is not None else None
         if orig_asp is not None and len(orig_asp) == b:
-            self.forward_op.aspect_indices = orig_asp.repeat_interleave(k, dim=0)
+            if isinstance(orig_asp, (list, tuple)):
+                self.forward_op.aspect_indices = [v for v in orig_asp for _ in range(k)]
+            else:
+                self.forward_op.aspect_indices = orig_asp.repeat_interleave(k, dim=0)
         try:
             base_loss, stats = self.forward(
                 pred_flat, y_rep, d_clean=d_rep, z_obs=z_rep, aux=aux_k, unit_id=u_rep,
                 pointwise_scale=(pointwise_scale if use_crps else 1.0),
                 member_target_scale=(member_target_scale if use_crps else 1.0),
+                max_unit_id=max_unit_id,
+                stats_as_tensors=stats_as_tensors,
             )
         finally:
             if orig_asp is not None and self.forward_op is not None:
@@ -1576,6 +1598,8 @@ class CompoundInversionLoss(nn.Module):
             mean_loss, mean_stats = self.forward(
                 pred_mean, m_true, d_clean=None, z_obs=None, aux=aux_mean, unit_id=unit_id,
                 pointwise_scale=1.0, member_target_scale=1.0,
+                max_unit_id=max_unit_id,
+                stats_as_tensors=stats_as_tensors,
             )
             w_mean_anchor = float(mean_anchor_weight) * mean_loss
             # Merge ensemble-mean sup/keel into wloss_sup / wloss_keel so wloss_* still sums to loss_total
@@ -1584,12 +1608,16 @@ class CompoundInversionLoss(nn.Module):
                 stats["wloss_keel"] = stats.get("wloss_keel", 0.0) + float(mean_anchor_weight) * mean_stats.get("wloss_keel", 0.0)
 
         l_crps, ens_spread = self.compute_fair_crps_loss(
-            preds_k, m_true, sub_mask=sub_mask, unit_id=unit_id, occ_k=occ_k,
+            preds_k, m_true, sub_mask=sub_mask, unit_id=unit_id, occ_k=occ_k, max_unit_id=max_unit_id,
         )
         w_crps = eff_crps * l_crps
         total = base_loss + w_mean_anchor + w_crps
-        stats["loss_crps"] = l_crps.item()
-        stats["wloss_crps"] = w_crps.item()
-        stats["ens_spread"] = ens_spread.item()
-        stats["loss_total"] = total.item()
+        if stats_as_tensors:
+            stats["loss_crps"] = l_crps.detach()
+            stats["wloss_crps"] = w_crps.detach()
+            stats["ens_spread"] = ens_spread.detach()
+            stats["loss_total"] = total.detach()
+        else:
+            vals = torch.stack([l_crps.detach().float(), w_crps.detach().float(), ens_spread.detach().float(), total.detach().float()]).cpu().tolist()
+            stats["loss_crps"], stats["wloss_crps"], stats["ens_spread"], stats["loss_total"] = vals
         return total, stats

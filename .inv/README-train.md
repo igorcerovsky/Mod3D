@@ -344,9 +344,11 @@ caffeinate -i .venv/bin/python -u train.py \
   --vol3d-stride 10 --save-dir ./checkpoints_v11_base
 
 # v11 heavy Phase 1 (full deterministic training, z_noise=0, pure FP32 on MPS)
+# Note: on 32 GB Apple Silicon, batch-size 4 x grad-accum 2 x steps 400 keeps identical
+#       effective batch=8 (200 opt steps = 1600 scenes/ep) at ~10 GB MPS RAM (zero SSD swap).
 caffeinate -i .venv/bin/python -u train.py \
   --variant v11 --model-size heavy \
-  --epochs 250 --steps 200 --batch-size 8 --lr 3.5e-4 \
+  --epochs 250 --steps 400 --batch-size 4 --grad-accum 2 --lr 3.5e-4 \
   --warmup-epochs 10 --curriculum-epochs 25 --dropout 0.05 \
   --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
   --vol3d-stride 10 --save-dir ./checkpoints_v11_heavy
