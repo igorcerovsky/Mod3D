@@ -1437,6 +1437,22 @@ V11_SIZE_PRESETS = {
     for sz, cfg in V5_SIZE_PRESETS.items()
 }
 
+V11_1_SIZE_PRESETS = {
+    sz: {
+        **cfg,
+        "variant": "v11.1",
+        "use_eq_denoiser": True,
+        "use_s_eff": True,
+        "use_dct_taper": True,
+        "use_stage1_xy_attn": True,
+        "use_spatial_fgn": True,
+        "use_l2_bp": False,
+        "eq_n_steps": 4,
+        "eq_dz_m": 25.0,
+    }
+    for sz, cfg in V11_SIZE_PRESETS.items()
+}
+
 
 def _rep_pad1(t: torch.Tensor) -> torch.Tensor:
     """CoreML-safe 1-pixel replicate padding for 4D ``(B, C, H, W)`` via Slice+Concat (no edge Pad)."""
@@ -4036,9 +4052,10 @@ def create_model(nx=64, ny=64, nz=32, **arch):
     """Instantiate v11, v9.2, v9.1, v9, v8, v7, v6, v5, v4, v3, v2, or legacy v1 from checkpoint ``arch``."""
     cfg = dict(arch)
     variant = cfg.pop("variant", "v1")
-    if variant == "v11":
+    if variant in ("v11", "v11.1"):
         from model_v11 import PotentialFieldTransformer3DV11
-        presets, cls = V11_SIZE_PRESETS, PotentialFieldTransformer3DV11
+        presets = V11_1_SIZE_PRESETS if variant == "v11.1" else V11_SIZE_PRESETS
+        cls = PotentialFieldTransformer3DV11
     else:
         presets_and_cls = {
             "v9.2": (V9_2_SIZE_PRESETS, PotentialFieldTransformer3DV9),
@@ -4058,7 +4075,7 @@ def create_model(nx=64, ny=64, nz=32, **arch):
             merged.pop("model_size", None)
             merged.update(cfg)
             cfg = merged
-        if variant in ("v9", "v9.1", "v9.2", "v11"):
+        if variant in ("v9", "v9.1", "v9.2", "v11", "v11.1"):
             cfg["variant"] = variant
         return cls(nx, ny, nz, **cfg)
     if variant == "v4":

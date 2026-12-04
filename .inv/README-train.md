@@ -127,6 +127,54 @@ Building on `v9.2`'s proven unified `(32, 64, 64)` decoder, per-unit volume-norm
   * Keeps every tensor strictly rank $\le 5$D (`4D` prototype `logsumexp`, no `torch.roll`, static `scale_factor=2.0` resize, FP16-safe continuous terrain masks with zero `GreaterOrEqual`/`Expand` splits). Verified `v11 base` ONNX opset-17 + CoreML MLProgram parity: `2.69e-4` (`2277/2333` CoreML nodes, `21` partitions, `21.3 MB`, 1-input drop-in C++ contract) and `3.16e-4` (`2294/2350` CoreML nodes, `21` partitions, `21.4 MB`, 2-input `--fgn-input` ensemble contract), with `NaN = 0` on MPS FP16 across `clr = [0.007, 4.0, 8.0]`.
   * Supports one-flag ablations: `--no-pre-denoiser`, `--no-dct-stem`, `--no-perceiver-lift`, `--no-stage1-cla`, `--no-stage1-pd2`.
 
+### 1.5 Roadmap: `v11.1` (Warm-Start Physics Upgrade) vs. `v12` (Next-Gen Architecture)
+
+Auditing `v11` across potential-field inverse theory, live `v11_heavy` telemetry, and denoising physics identified two cleanly separated tiers of upgrades. **Tier A (`v11.1`)** preserves every core channel width and the `(1, 6, 64, 64)` C++/ONNX/CoreML contract so training can **continue (warm-start)** directly from a completed `v11_heavy/best_swin3d.pt` checkpoint (~60–80 epochs instead of ~250 from scratch). **Tier B (`v12`)** changes core decoder widths, lifter resolution, or input contracts and requires a fresh from-scratch run.
+
+#### Tier A — `v11.1` (Warm-Start Compatible from `v11_heavy`, Preserves 6-ch ONNX Contract)
+
+1. **Learned Equivalent-Layer (Physics-Range) Front-End Denoiser (`pre_denoiser` replacement — Flagship Physics Upgrade)**:
+   * **Motivation**: Unconstrained 2D CNN denoisers (`CenteredResidualDenoiser2D`) can invent smooth low-frequency residuals that erase real deep bodies, while classic fixed Fourier/DCT/Gaussian filters introduce flat-plane topography and border-ringing artifacts and blur compact shallow bodies.
+   * **Physics Design (Green's Equivalent-Stratum Theorem, 100% CoreML-Safe)**:
+     * Place a terrain-conforming 2D equivalent mass sheet $\sigma_{\text{eq}}(x, y)$ at physical depth $z_{\text{eq}}(x, y) = t(x, y) + \Delta z_{\text{eq}}$ ($\Delta z_{\text{eq}} \approx 1.0\,\Delta z = 50\text{ m}$ below topography, encoded via a continuous FP16-safe linear hat function over the top `nz_eq = 12` layers so steep terrain relief is followed smoothly).
+     * Use a lightweight draped Nagy-prism operator $G_{\text{eq}}$ and its exact transpose adjoint $G_{\text{eq}}^T$ (reusing `OddPyramidGravity` mechanics with a `4`-cell lateral padding collar and affine border-trend preservation to eliminate edge roll-off). Because $G_{\text{eq}}$ uses the true draped `z_obs = t - clearance`, airborne altitude filtering ($e^{-k(z_{\text{eq}} + h)}$), multi-aspect scaling, steep relief, and missing-station voids (`valid_mask` masking residuals inside the loop) are handled with exact potential-field physics.
+     * Run `2–3` unrolled learned proximal steps:
+       $$\tilde{\sigma}^{(k)} = \sigma^{(k)} + \eta_k\,\frac{G_{\text{eq}}^T\!\big(\text{valid\_mask} \odot (g_{\text{obs}} - G_{\text{eq}}\sigma^{(k)})\big)}{\text{sens}_{\text{eq}}}, \qquad \sigma^{(k+1)} = \operatorname{Prox}_{\theta_k}\!\big(\tilde{\sigma}^{(k)},\,\text{clearance},\,\text{terr}\big)$$
+       yielding $\hat{g}_{\text{clean}} = G_{\text{eq}}\,\sigma^{(T)}$ and $d_{\text{nuis,in}} = (g_{\text{obs}} - \hat{g}_{\text{clean}}) \cdot \text{valid\_mask}$ (detached before `gn_for_stem`).
+     * **Guarantees**: Any real body at or below $z_{\text{eq}}$ has an exact smooth equivalent sheet (zero low-frequency signal loss), whereas non-harmonic station noise, cross-track flight-line stripes, sub-voxel slivers, and isolated 1-voxel surface speckles ($z < z_{\text{eq}}$) amplify exponentially under downward continuation to $z_{\text{eq}}$ and are cleanly suppressed by $\operatorname{Prox}_{\theta_k}$.
+   * **Decoupled Denoiser Supervision**: Supervise `pre_denoiser` strictly against the high-frequency / shallow-clutter / line-drift noise component (`noise_mix + bg_vox_noise + subvox_cap + line_drift`), **not** smooth regional bowls or exterior off-grid mass ramps; leave smooth regional / `BorderProjectorConv` leakage exclusively to `dual_mid`/`dual_64` after `G(rho_init)`.
+   * **Warm-Start Path**: `d_nuis_in` is a detached 1-channel `(B, 1, 64, 64)` residual, so swapping `pre_denoiser` changes zero downstream shapes (`strict=False` on `pre_denoiser.*` only; optional zero-init blend gate or short denoiser-only warmup before joint fine-tuning).
+2. **Damped Li & Oldenburg $L_2$-Sensitivity Backprojection Channel (`vertical_stack` Deep-Body Fix — Ablate Explicitly)**:
+   * **Historical Check (`v3`–`v11`)**: True integrated $L_2$ column sensitivity $S_j = \sqrt{\sum_i G_{ij}^2}$ has previously existed only in C++ `FocusingSolver` ([focusing_solver.hpp:251](file:///Users/igorcerovsky/Documents/Mod3D/.inv/include/inv/focusing_solver.hpp#L251), tuned to $\gamma = 0.75$) and never in PyTorch `v1`–`v11`. What *was* added in `v6.1` was a polynomial `w_bp_z` factor (`bp_z_beta`) on top of $L_1$ `d1_64`, which froze dead at `0.0` in `v6.1`/`v7`/`v8` due to `F.relu(0)` on `v6.0` warm-start migration — once `v9` switched to `F.softplus`, `bp_z_beta` consistently grew from `0.85 → 1.05–1.08` in `v9.2_heavy` and `v11_heavy`.
+   * **Design & Noise Guard**: Because $S_j$ decays `~71×` (`S_j^2` decays `5,100×`) from `25 m` to `1525 m`, an undamped `1/S_j` boost risks amplifying deep noise. Add a **damped** $L_2$ channel $G^T(r) / (S_j + \epsilon)^\gamma$ ($\gamma \in [0.5, 0.75]$) alongside `bp_norm` in `res_bp_mid` and `res_vox_3d` (`2 → 3` input channels) plus Stage-1 `w_bp_z`, gated by an ablation flag so its impact on `vertical_stack` vs. deep-noise false positives is measured independently of Option C.
+   * **Warm-Start Path**: Zero-pad the new 3rd input channel in `res_bp_mid.0.weight` and `res_vox_3d.0.weight` inside `_load_from_state_dict` for bit-identical step-0 output.
+3. **Ramp-Invariant Post-Detrend Amplitude Feature `s_eff` in `scale_mlp`**:
+   * Compute `s_eff = max|gn_eff * s|` *after* `bp_64` detrending and append `[log(s_eff / SLAB), s_eff / (s_eff + SLAB)]` to `s_vec` (`10 → 12` dims) so strong regional ramps or off-grid exterior masses do not distort amplitude conditioning.
+   * **Warm-Start Path**: Zero-pad the 2 new input columns in `scale_mlp.0.weight` for bit-identical step-0 output.
+4. **Fine-Band `StaticDCT2DContinuation` Cosine Edge Taper**:
+   * Apply a parameter-free `4`-cell smooth cosine edge taper to fine high-$k$ DCT outputs (`df0`) to suppress Type-II DCT even-reflection boundary leakage on edge-truncated / `exterior_mass` anomalies.
+   * **Warm-Start Path**: Zero new parameters.
+5. **Zero-Init Stage-1 `32×32` Local XY Window Attention (Compact `ground_clean` Boost)**:
+   * Compact shallow bodies (`60–180 m`) are sub-token at the `16×16` (`200 m`) transformer bottleneck and currently rely only on convolutional skips (`skip_mid`/`skip_vox`). Inserting a lightweight zero-init-LayerScale `4×4` windowed XY attention block at `16×32×32` (`100 m` stride) adds spatial reasoning for compact targets without altering channel dimensions.
+   * **Warm-Start Path**: Zero-init LayerScale starts as an exact identity map at step 0.
+6. **Low-Rank Spatial FGN Noise Injection (Phase-2 Multi-Body Posterior Independence)**:
+   * Global-only `cond = se + fgn_mlp(z_noise)` modulates every `AdaLN`/`FiLM` uniformly `(B, 1, C)`, which can correlate depth draws across separated bodies in multi-body scenes.
+   * Add a zero-init low-rank spatial noise basis mapped from `z_noise` (keeping the exact `(1, 32)` 2nd ONNX input contract) injected at the `(8, 16, 16)` 3D bottleneck before `blocks` during Phase-2 Fair-CRPS fine-tuning.
+   * **Warm-Start Path**: Inactive during Phase 1 (`z_noise = None`); zero-init residual on Phase-2 launch.
+
+#### Tier B — `v12` (From-Scratch Architecture & Multi-Physics Horizon)
+
+* **Wider Stage-2 Decoder, Higher-Res Lifting & Stage-2 PD2**: Widen `ch_vox` (`32 → 40/48`), lift Perceiver cross-attention to `32×32`, and evaluate a 2nd full-resolution `g_64` primal-dual step (`Stage-2 PD2`) to close the remaining `ground_clean` vs. `hard_large` IoU gap and push `data_rel_misfit < 0.05` (benchmark MPS RAM/speed carefully on 32 GB Apple Silicon first).
+* **Multi-Physics & Hard-Constraint Conditioning (ClimaX-Style Tokenization)**: Extend the 6-channel input contract to jointly invert gravity $\Delta g_z$, vertical gravity gradient $g_{zz}$ / FTG, total magnetic intensity $\Delta T$, and optional borehole/drillhole hard-constraint masks (paired with C++ `NeuralPriorInference` updates).
+* **Auxiliary `v10_physics` 5th Validation Suite**: Log an independent `v10_physics=True` validation score (`salt_dome`, quadratic bowl drift, correlated noise) alongside the legacy 4-bucket `val_loss` so cross-version comparisons remain unbroken while `v10_physics` robustness is tracked every epoch.
+
+#### Recommended Execution Plan (`v11` → `v11.1` → Phase 2)
+
+1. **Finish `v11_heavy` Phase 1 (to Epoch 250)** untouched to lock in a clean, fully converged `v11_heavy/best_swin3d.pt` baseline and run full `evaluate.py` (standard 4-bucket + `--v10-physics`).
+2. **Offline Prototype & Unit-Test Option C (`EquivalentLayerDenoiser2D`)** on held-out Mod3D scenes (ground, rugged relief, airborne `160 m`, missing stations, isolated 1-voxel clutter vs. real `3×3` shallow cavities) to verify noise correlation, zero low-frequency bias, MPS speed, and CoreML MLProgram single-partition parity *before* training.
+3. **Warm-Start `v11.1_heavy` Phase 1 (~60–80 epochs)** from `checkpoints_v11_heavy/best_swin3d.pt` with Tier A items `#1–#5` (optionally freezing backbone for `3–5` warmup epochs so the new equivalent-layer denoiser converges cleanly before unfreezing), then verify direct improvement on the identical 4-bucket + `--v10-physics` benchmarks.
+4. **Launch `v11.1_heavy` Phase 2 (FGN Fair-CRPS + Tier A `#6` spatial FGN basis)** for ~50 epochs, then export 1-input (`inv_v11_1_heavy.onnx`) and 2-input (`--fgn-input`) CoreML-verified models. Reserve **Tier B (`v12`)** for a future from-scratch cycle once C++/multi-physics expansion is needed.
+
 ---
 
 ## 2. Prerequisites & Environment Setup
@@ -352,6 +400,29 @@ caffeinate -i .venv/bin/python -u train.py \
   --warmup-epochs 10 --curriculum-epochs 25 --dropout 0.05 \
   --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
   --vol3d-stride 10 --save-dir ./checkpoints_v11_heavy
+
+# v11.1 heavy Phase 1 (warm-start from finished v11_heavy best: Option C EqLayer + Tier A upgrades)
+# First 4 epochs freeze the backbone to warm up EquivalentLayerDenoiser2D cleanly before full fine-tuning.
+# Append --use-l2-bp for the controlled damped Li & Oldenburg L2 backprojection ablation.
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v11.1 --model-size heavy \
+  --resume ./checkpoints_v11_heavy/best_swin3d.pt --warm-restart --reset-best \
+  --freeze-backbone-epochs 4 \
+  --epochs 70 --steps 400 --batch-size 4 --grad-accum 2 --lr 1.5e-4 \
+  --warmup-epochs 6 --curriculum-epochs 0 --dropout 0.05 \
+  --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v11_1_heavy
+
+# v11.1 heavy Phase 2 (FGN Fair-CRPS + low-rank spatial FGN basis, warm-started from v11.1 Phase-1 best)
+# Note: on 32 GB Apple Silicon, batch-size 1 x fgn-k 4 x grad-accum 8 x steps 800 keeps peak MPS RAM low.
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v11.1 --model-size heavy \
+  --resume ./checkpoints_v11_1_heavy/best_swin3d.pt --warm-restart --reset-best \
+  --fgn-k 4 --fgn-val-k 4 --lambda-crps 1.0 --crps-sup-scale 0.50 \
+  --epochs 50 --steps 400 --batch-size 2 --grad-accum 4 --lr 1.0e-4 \
+  --warmup-epochs 4 --curriculum-epochs 0 --dropout 0.04 \
+  --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v11_1_heavy_fgn
 
 # v11 heavy Phase 2 (FGN Fair-CRPS probabilistic ensemble fine-tune from Phase-1 best)
 # Note: batch-size 2 x fgn-k 4 = 8 3D draws/micro-batch (same MPS RAM as Phase-1 B=8),

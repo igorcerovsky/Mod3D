@@ -89,6 +89,10 @@ try:
 except ImportError:
     V11_SIZE_PRESETS = None
 try:
+    from model_swin3d import V11_1_SIZE_PRESETS
+except ImportError:
+    V11_1_SIZE_PRESETS = None
+try:
     from model_swin3d import PotentialFieldTransformer3DV7
 except ImportError:
     PotentialFieldTransformer3DV7 = None
@@ -125,6 +129,8 @@ if V9_2_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9.2"] = dict(V9_2_SIZE_PRESETS["base"])
 if V11_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v11"] = dict(V11_SIZE_PRESETS["base"])
+if V11_1_SIZE_PRESETS is not None:
+    ARCH_BY_VARIANT["v11.1"] = dict(V11_1_SIZE_PRESETS["base"])
 ARCH = ARCH_BY_VARIANT["v5"]
 
 V6_BUCKET_WEIGHTS = {
@@ -604,15 +610,23 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+    p.add_argument("--variant", type=str, default="v5", choices=["v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
                    help="model architecture variant (default: v5)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
-                   help="v5/v6/v7/v9/v11 capacity tier: slim, base, heavy")
-    p.add_argument("--no-pre-denoiser", action="store_true", help="v11 ablation: disable front-end pre-denoiser before enc0")
-    p.add_argument("--no-dct-stem", action="store_true", help="v11 ablation: disable static 2D-DCT harmonic continuation branch")
-    p.add_argument("--no-perceiver-lift", action="store_true", help="v11 ablation: disable Perceiver 2D->3D cross-attention lifter")
-    p.add_argument("--no-stage1-cla", action="store_true", help="v11 ablation: disable ArchesWeather Stage-1 vertical CLA")
-    p.add_argument("--no-stage1-pd2", action="store_true", help="v11 ablation: disable Stage-1 2nd coarse primal-dual update")
+                   help="v5/v6/v7/v9/v11/v11.1 capacity tier: slim, base, heavy")
+    p.add_argument("--no-pre-denoiser", action="store_true", help="v11/v11.1 ablation: disable front-end pre-denoiser before enc0")
+    p.add_argument("--no-dct-stem", action="store_true", help="v11/v11.1 ablation: disable static 2D-DCT harmonic continuation branch")
+    p.add_argument("--no-perceiver-lift", action="store_true", help="v11/v11.1 ablation: disable Perceiver 2D->3D cross-attention lifter")
+    p.add_argument("--no-stage1-cla", action="store_true", help="v11/v11.1 ablation: disable ArchesWeather Stage-1 vertical CLA")
+    p.add_argument("--no-stage1-pd2", action="store_true", help="v11/v11.1 ablation: disable Stage-1 2nd coarse primal-dual update")
+    p.add_argument("--use-l2-bp", action="store_true", help="v11.1 ablation: enable damped Li & Oldenburg L2-sensitivity backprojection channel")
+    p.add_argument("--no-eq-denoiser", action="store_true", help="v11.1 ablation: revert pre_denoiser to legacy CNN instead of Option C EqLayer")
+    p.add_argument("--no-s-eff", action="store_true", help="v11.1 ablation: disable ramp-invariant post-detrend s_eff feature in scale_mlp")
+    p.add_argument("--no-dct-taper", action="store_true", help="v11.1 ablation: disable 4-cell cosine edge taper on fine DCT band")
+    p.add_argument("--no-stage1-xy-attn", action="store_true", help="v11.1 ablation: disable Stage-1 32x32 local XY window attention")
+    p.add_argument("--no-spatial-fgn", action="store_true", help="v11.1 ablation: disable low-rank spatial FGN noise basis in Phase 2")
+    p.add_argument("--freeze-backbone-epochs", type=int, default=0,
+                   help="v11.1 warm-start: freeze backbone for first N epochs to warm up pre_denoiser cleanly")
     p.add_argument("--curriculum-epochs", type=int, default=25,
                    help="number of initial epochs to ramp difficulty & max clearance (0 disables)")
     p.add_argument("--dropout", type=float, default=None,
@@ -650,10 +664,11 @@ def main():
     depth_total = NZ * CELL
 
     eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
-    if args.variant == "v11":
-        if V11_SIZE_PRESETS is None:
-            raise RuntimeError("--variant v11 requires V11_SIZE_PRESETS in model_swin3d.py / model_v11.py")
-        arch = dict(V11_SIZE_PRESETS[args.model_size])
+    if args.variant in ("v11", "v11.1"):
+        presets_v11 = V11_1_SIZE_PRESETS if args.variant == "v11.1" else V11_SIZE_PRESETS
+        if presets_v11 is None:
+            raise RuntimeError(f"--variant {args.variant} requires V11/V11.1 presets in model_swin3d.py / model_v11.py")
+        arch = dict(presets_v11[args.model_size])
         arch["dropout"] = eff_dropout
         if args.no_pre_denoiser:
             arch["use_pre_denoiser"] = False
@@ -665,6 +680,19 @@ def main():
             arch["use_stage1_cla"] = False
         if args.no_stage1_pd2:
             arch["use_stage1_pd2"] = False
+        if args.variant == "v11.1":
+            if args.use_l2_bp:
+                arch["use_l2_bp"] = True
+            if args.no_eq_denoiser:
+                arch["use_eq_denoiser"] = False
+            if args.no_s_eff:
+                arch["use_s_eff"] = False
+            if args.no_dct_taper:
+                arch["use_dct_taper"] = False
+            if args.no_stage1_xy_attn:
+                arch["use_stage1_xy_attn"] = False
+            if args.no_spatial_fgn:
+                arch["use_spatial_fgn"] = False
     elif args.variant == "v9.2":
         if V9_2_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9.2 requires V9_2_SIZE_PRESETS in model_swin3d.py")
@@ -705,7 +733,7 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11") and ck_variant != args.variant:
+        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1") and ck_variant != args.variant:
             migrating = True
             print(
                 f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
@@ -722,14 +750,14 @@ def main():
             print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
-    is_v11 = variant == "v11"
-    is_v9_2 = variant in ("v9.2", "v11")
-    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11")
+    is_v11 = variant in ("v11", "v11.1")
+    is_v9_2 = variant in ("v9.2", "v11", "v11.1")
+    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    is_v5_or_v6 = variant in ("v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
     fgn_k = max(1, int(args.fgn_k)) if is_v11 else 1
     fgn_val_k = (fgn_k if args.fgn_val_k is None else max(1, int(args.fgn_val_k))) if is_v11 else 1
     eff_lambda_crps = (1.0 if fgn_k >= 2 else 0.0) if args.lambda_crps is None else float(args.lambda_crps)
@@ -837,7 +865,7 @@ def main():
     if ck_resumed is not None and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=not migrating)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
@@ -862,6 +890,9 @@ def main():
     opt_steps_per_ep = max(1, math.ceil(args.steps / grad_accum))
     total_steps = max(1, (end_epoch - start_epoch + 1) * opt_steps_per_ep)
     opt_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
+    freeze_bb_epochs = max(0, int(args.freeze_backbone_epochs))
+    bb_frozen_now = False
     opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
     if ck_resumed is not None and not args.warm_restart and not migrating and "optimizer_state_dict" in ck_resumed:
         try:
@@ -1003,6 +1034,24 @@ def main():
             print("Zero predictor (hard): " + " ".join(f"{k} {v:.3f}" for k, v in zero_h.items()))
 
     for epoch in range(start_epoch, end_epoch + 1):
+        want_bb_freeze = (
+            freeze_bb_epochs > 0
+            and epoch < start_epoch + freeze_bb_epochs
+            and hasattr(model, "pre_denoiser")
+            and fgn_k == 1
+        )
+        if want_bb_freeze and not bb_frozen_now:
+            for pname, p in model.named_parameters():
+                if pname in trainable_names:
+                    p.requires_grad_(pname.startswith("pre_denoiser."))
+            bb_frozen_now = True
+            print(f"Epoch {epoch}: backbone frozen for pre_denoiser warmup ({freeze_bb_epochs} ep)", flush=True)
+        elif not want_bb_freeze and bb_frozen_now:
+            for pname, p in model.named_parameters():
+                if pname in trainable_names:
+                    p.requires_grad_(True)
+            bb_frozen_now = False
+            print(f"Epoch {epoch}: unfroze full backbone after pre_denoiser warmup", flush=True)
         sim_kw = {}
         if use_v6_data:
             c_cfg = compute_v6_curriculum(

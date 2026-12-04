@@ -181,6 +181,21 @@ class CompoundInversionLoss(nn.Module):
         self._bp_cache = {}
         self._incompat_cache = {}
         self._xy_cache = {}
+        self._lp_cache = {}
+
+    def _lowpass_2d(self, x: torch.Tensor) -> torch.Tensor:
+        """Fixed separable Gaussian low-pass (sigma=3.5 cells -> 175 m) for v11.1 HF denoiser decoupling."""
+        key = (str(x.device), x.dtype)
+        ker = self._lp_cache.get(key)
+        if ker is None:
+            coords = torch.arange(-7, 8, device=x.device, dtype=x.dtype)
+            k1 = torch.exp(-0.5 * (coords / 3.5) ** 2)
+            k1 = k1 / k1.sum()
+            ker = (k1.view(1, 1, 15, 1), k1.view(1, 1, 1, 15))
+            self._lp_cache[key] = ker
+        kh, kw = ker
+        xp = F.pad(x, (7, 7, 7, 7), mode="replicate")
+        return F.conv2d(F.conv2d(xp, kh), kw)
 
     def _border_project_2d(self, g: torch.Tensor) -> torch.Tensor:
         """Project out perimeter-fitted affine plane P_BP(g) for detrend-invariant residual loss."""
@@ -1356,10 +1371,6 @@ class CompoundInversionLoss(nn.Module):
                     torch.cat([denoised_in - d_clean_eff, d_nuis_in], dim=1), vm, xy=xy_64,
                 )
                 err_in, dnin_dt = dt_in[:, 0:1], dt_in[:, 1:2]
-                l_din = _charbonnier_rmse(
-                    (err_in ** 2).flatten(1).sum(1),
-                    (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
-                )
                 dx_in = err_in[:, :, 1:, :] - err_in[:, :, :-1, :]
                 dy_in = err_in[:, :, :, 1:] - err_in[:, :, :, :-1]
                 l_gin = _charbonnier_rmse(
@@ -1371,7 +1382,29 @@ class CompoundInversionLoss(nn.Module):
                     (dnin_plane ** 2).flatten(1).sum(1),
                     vm.flatten(1).sum(1).clamp_min(1.0),
                 )
-                l_denoise = 0.70 * l_denoise + 0.30 * (0.65 * l_din + 0.35 * l_gin + 0.30 * l_planein)
+                if bool(aux.get("is_v11_1", False)):
+                    # v11.1 decoupled HF/clutter supervision: supervise pre_denoiser strictly on
+                    # high-frequency/shallow-clutter residuals + gradients, and explicitly penalize
+                    # low-frequency leakage (smooth regional/exterior-mass drift stays in dual_mid/dual_64).
+                    err_in_hf = (err_in - self._lowpass_2d(err_in)) * vm
+                    dnin_lp = self._lowpass_2d(dnin_dt) * vm
+                    l_din_hf = _charbonnier_rmse(
+                        (err_in_hf ** 2).flatten(1).sum(1),
+                        (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                    )
+                    l_lowk_in = _charbonnier_rmse(
+                        (dnin_lp ** 2).flatten(1).sum(1),
+                        (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                    )
+                    l_denoise = 0.70 * l_denoise + 0.30 * (
+                        0.55 * l_din_hf + 0.45 * l_gin + 0.25 * l_lowk_in + 0.30 * l_planein
+                    )
+                else:
+                    l_din = _charbonnier_rmse(
+                        (err_in ** 2).flatten(1).sum(1),
+                        (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                    )
+                    l_denoise = 0.70 * l_denoise + 0.30 * (0.65 * l_din + 0.35 * l_gin + 0.30 * l_planein)
 
         w_sup = l_sup
         w_cls = mt_s * self.lambda_cls * l_cls

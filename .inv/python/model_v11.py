@@ -60,11 +60,14 @@ from model_swin3d import (
     RHO_MAX_V6,
     RHO_WATER,
     SLAB,
+    V11_1_SIZE_PRESETS,
     V11_SIZE_PRESETS,
     _ROCK_BOUNDS_V6,
     _abs_coreml,
     _compute_v6_logvar,
+    _rebin_matrix_relu,
 )
+from denoiser_eq import EquivalentLayerDenoiser2D
 
 
 def _gn_groups(ch: int) -> int:
@@ -241,11 +244,13 @@ class StaticDCT2DContinuation(nn.Module):
     """
 
     def __init__(self, nx: int = 64, ny: int = 64, n_bands: int = 8, n_rad: int = 16,
-                 c0_out: int = 32, c2_out: int = 128, cond_dim: int = 128):
+                 c0_out: int = 32, c2_out: int = 128, cond_dim: int = 128,
+                 use_edge_taper: bool = False):
         super().__init__()
         self.nx, self.ny = int(nx), int(ny)
         self.n_bands = int(n_bands)
         self.n_rad = int(n_rad)
+        self.use_edge_taper = bool(use_edge_taper)
 
         c_h = _build_dct2_matrix(self.nx)
         c_w = _build_dct2_matrix(self.ny)
@@ -293,6 +298,17 @@ class StaticDCT2DContinuation(nn.Module):
         )
         self.gate_f0 = nn.Parameter(torch.tensor(0.20))
         self.gate_f2 = nn.Parameter(torch.tensor(0.20))
+        if self.use_edge_taper:
+            # Smooth 4-cell cosine edge taper (0.35 at border -> 1.0 at >=4 cells interior)
+            # suppresses Type-II DCT even-reflection ringing on edge-truncated exterior masses.
+            ix = torch.arange(self.nx, dtype=torch.float32)
+            iy = torch.arange(self.ny, dtype=torch.float32)
+            dx_e = torch.minimum(ix, (self.nx - 1) - ix).clamp(0.0, 4.0) / 4.0
+            dy_e = torch.minimum(iy, (self.ny - 1) - iy).clamp(0.0, 4.0) / 4.0
+            tx = 0.35 + 0.65 * (0.5 - 0.5 * torch.cos(math.pi * dx_e))
+            ty = 0.35 + 0.65 * (0.5 - 0.5 * torch.cos(math.pi * dy_e))
+            taper = (tx[:, None] * ty[None, :]).view(1, 1, self.nx, self.ny)
+            self.register_buffer("edge_taper", taper, persistent=False)
 
     def forward(self, gn_denoised: torch.Tensor, valid_mask: torch.Tensor, se: torch.Tensor | None = None):
         b = gn_denoised.shape[0]
@@ -318,6 +334,8 @@ class StaticDCT2DContinuation(nn.Module):
             bands = bands * (1.0 + 0.5 * torch.tanh(gamma).reshape(b, self.n_bands, 1, 1)) + 0.5 * torch.tanh(beta).reshape(b, self.n_bands, 1, 1)
 
         df0 = self.gate_f0.tanh() * self.proj_f0(bands)
+        if self.use_edge_taper:
+            df0 = df0 * self.edge_taper
         bands_c = F.avg_pool2d(bands, 4)
         df2 = self.gate_f2.tanh() * self.proj_f2(bands_c)
         return df0, df2
@@ -545,6 +563,95 @@ class VerticalCLABlock3D(nn.Module):
         return x_3d.reshape(b, h, w, d, c).permute(0, 4, 3, 1, 2)
 
 
+class LocalXYWindowAttn3D(nn.Module):
+    """CoreML-safe 4x4 local XY windowed attention at Stage 1 (16x32x32, 100 m stride).
+
+    Gives compact shallow targets (60-180 m, sub-token at the 16x16 bottleneck) spatial
+    attention reasoning while keeping every intermediate tensor strictly rank <= 5D.
+    Initialized with ``ls_init=0.0`` so warm-starting from v11 is an exact identity map at step 0.
+    """
+
+    def __init__(self, ch: int, cond_dim: int, wh: int = 4, ww: int = 4,
+                 heads: int = 4, dropout: float = 0.0, ls_init: float = 0.0):
+        super().__init__()
+        self.wh, self.ww = int(wh), int(ww)
+        eff_heads = heads if ch % heads == 0 else (2 if ch % 2 == 0 else 1)
+        self.attn_xy = ScaledCosineAttention(ch, eff_heads, dropout=dropout)
+        self.post_xy = AdaLNPostNorm(ch, cond_dim, ls_init=ls_init)
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(ch),
+            nn.Linear(ch, 2 * ch),
+            nn.GELU(),
+            nn.Linear(2 * ch, ch),
+        )
+        self.post_mlp = AdaLNPostNorm(ch, cond_dim, ls_init=ls_init)
+
+    def forward(self, u: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        # u: (B, C, D, H, W) — strictly <= 5D windowing
+        b, c, d, h, w = u.shape
+        nh, nw = h // self.wh, w // self.ww
+        x_3d = u.permute(0, 2, 3, 4, 1).reshape(b, d * h * w, c)
+        x_win = (
+            x_3d.reshape(b * d * nh, self.wh, nw, self.ww, c)
+            .permute(0, 2, 1, 3, 4)
+            .reshape(b * d * nh * nw, self.wh * self.ww, c)
+        )
+        a_out = self.attn_xy(x_win, x_win)
+        a_3d = (
+            a_out.reshape(b * d * nh, nw, self.wh, self.ww, c)
+            .permute(0, 2, 1, 3, 4)
+            .reshape(b, d * h * w, c)
+        )
+        x_3d = x_3d + self.post_xy(a_3d, cond)
+        x_3d = x_3d + self.post_mlp(self.mlp(x_3d), cond)
+        return x_3d.reshape(b, d, h, w, c).permute(0, 4, 1, 2, 3)
+
+
+class _L2SensitivityHelper(nn.Module):
+    """Zero-conv analytical Li & Oldenburg L2 column sensitivity ``S_j = sqrt(sum_i G_ij^2)``."""
+
+    def __init__(self, op: OddPyramidGravity):
+        super().__init__()
+        k_near_sq = (op.k_near ** 2).sum(dim=(-2, -1)).transpose(0, 1).contiguous()  # (D, n_a*L)
+        # k_mid averages over 3x3 cells (1/9 per cell), k_far over 9x9 cells (1/81 per cell)
+        k_mf_sq = (
+            (op.k_mid ** 2).sum(dim=(-2, -1)) / 9.0 + (op.k_far ** 2).sum(dim=(-2, -1)) / 81.0
+        ).transpose(0, 1).contiguous()  # (D_ref, L)
+        self.register_buffer("k_near_sq", k_near_sq, persistent=False)
+        self.register_buffer("k_mf_sq", k_mf_sq, persistent=False)
+
+    def forward(
+        self,
+        op: OddPyramidGravity,
+        valid_mask: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+    ) -> torch.Tensor:
+        B, _, H, W = valid_mask.shape
+        D = op.nz
+        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
+        wa, wh = op._aspect_and_h_weights(z_obs_clip, aspect)
+        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, op.n_a * op.L, H, W)
+        s_self = op._self_kernel_voxel(z_obs_clip, aspect, wa) * valid_mask
+        s2_self = s_self * s_self
+        vm_near = F.avg_pool2d(valid_mask, 5, stride=1, padding=2)
+        s2_near = (
+            torch.matmul(self.k_near_sq, wah.reshape(B, op.n_a * op.L, H * W)).reshape(B, D, H, W)
+            * vm_near
+        )
+        vm_mf = F.avg_pool2d(valid_mask, 9, stride=1, padding=4)
+        s2_mf_ref = (
+            torch.matmul(self.k_mf_sq, wh.reshape(B, op.L, H * W)).reshape(B, op.D_ref, H, W)
+            * (op.mf_taper * op.mf_taper)
+            * vm_mf
+        )
+        Wz = _rebin_matrix_relu(
+            op.z_k_idx, aspect, op.dz_ref, op.z_ref_lo, op.z_ref_hi, op.z_ref_dz, op.z0_ref
+        )
+        s2_mf = torch.bmm(Wz.transpose(1, 2), s2_mf_ref.reshape(B, op.D_ref, H * W)).reshape(B, D, H, W)
+        return torch.sqrt((s2_self + s2_near + s2_mf).clamp_min(1e-6))
+
+
 class CoreMLSharpSubpixelUp3D(nn.Module):
     """CoreML-native 2x 3D upsampler: separable trilinear base + 2.5D subpixel detail (rank <= 5D)."""
 
@@ -681,6 +788,14 @@ class PotentialFieldTransformer3DV11(nn.Module):
         use_perceiver_lift: bool = True,
         use_stage1_cla: bool = True,
         use_stage1_pd2: bool = True,
+        use_eq_denoiser: bool = False,
+        use_s_eff: bool = False,
+        use_dct_taper: bool = False,
+        use_stage1_xy_attn: bool = False,
+        use_spatial_fgn: bool = False,
+        use_l2_bp: bool = False,
+        eq_n_steps: int = 4,
+        eq_dz_m: float = 25.0,
         variant: str = "v11",
         **_unused,
     ):
@@ -700,26 +815,54 @@ class PotentialFieldTransformer3DV11(nn.Module):
         self.use_perceiver_lift = bool(use_perceiver_lift)
         self.use_stage1_cla = bool(use_stage1_cla)
         self.use_stage1_pd2 = bool(use_stage1_pd2)
+        self.use_eq_denoiser = bool(use_eq_denoiser)
+        self.use_s_eff = bool(use_s_eff)
+        self.use_dct_taper = bool(use_dct_taper)
+        self.use_stage1_xy_attn = bool(use_stage1_xy_attn)
+        self.use_spatial_fgn = bool(use_spatial_fgn)
+        self.use_l2_bp = bool(use_l2_bp)
+        self.eq_n_steps = int(eq_n_steps)
+        self.eq_dz_m = float(eq_dz_m)
         c = int(embed_dim)
         c0, c1 = max(24, c // 4), max(48, c // 2)
 
-        # 10-dim physics/survey/noise conditioning MLP + zero-init FGN latent noise MLP
-        self.scale_mlp = nn.Sequential(nn.Linear(10, c), nn.GELU(), nn.Linear(c, c))
+        # 10-dim (v11) or 12-dim (+ ramp-invariant s_eff in v11.1) conditioning MLP + zero-init FGN MLP
+        scale_in_dim = 12 if self.use_s_eff else 10
+        self.scale_mlp = nn.Sequential(nn.Linear(scale_in_dim, c), nn.GELU(), nn.Linear(c, c))
         self.fgn_mlp = nn.Sequential(nn.Linear(self.fgn_dim, c), nn.SiLU(), nn.Linear(c, c))
         with torch.no_grad():
             self.fgn_mlp[-1].weight.zero_()
             self.fgn_mlp[-1].bias.zero_()
-
-        # Front-end zero-mean-centered pre-denoiser before enc0
-        if self.use_pre_denoiser:
-            self.pre_denoiser = CenteredResidualDenoiser2D(
-                in_ch=5, ch=max(16, min(24, c0)), out_trust=False, center_mean=True,
+        if self.use_spatial_fgn:
+            # Low-rank spatial FGN noise basis mapped from existing (B, fgn_dim) z_noise
+            self.fgn_xy = nn.Sequential(
+                nn.Linear(self.fgn_dim, 64),
+                nn.SiLU(),
+                nn.Linear(64, 4 * (self.hp // 2) * (self.wp // 2)),
             )
+            self.fgn_z = nn.Linear(self.fgn_dim, 4 * self.dp)
+            self.fgn_spatial_proj = nn.Linear(4, c)
+            with torch.no_grad():
+                self.fgn_spatial_proj.weight.zero_()
+                self.fgn_spatial_proj.bias.zero_()
+
+        # Front-end pre-denoiser before enc0 (v11: CenteredResidualDenoiser2D; v11.1: Option C EqLayer)
+        if self.use_pre_denoiser:
+            if self.use_eq_denoiser:
+                self.pre_denoiser = EquivalentLayerDenoiser2D(
+                    nx=nx, ny=ny, n_steps=self.eq_n_steps, ch=max(16, min(24, c0)),
+                    dz_eq_m=self.eq_dz_m, pad=4, learned=True,
+                )
+            else:
+                self.pre_denoiser = CenteredResidualDenoiser2D(
+                    in_ch=5, ch=max(16, min(24, c0)), out_trust=False, center_mean=True,
+                )
 
         # Static 2D-DCT harmonic depth-continuation stem branch (survey-physics conditioned)
         if self.use_dct_stem:
             self.dct_branch = StaticDCT2DContinuation(
                 nx=nx, ny=ny, n_bands=8, n_rad=16, c0_out=c0, c2_out=c, cond_dim=c,
+                use_edge_taper=self.use_dct_taper,
             )
 
         # GroupNorm-stabilized 2D U-Net encoder (20 ch: 18 V5 stem + detrend_mode + d_nuis_in)
@@ -780,6 +923,10 @@ class PotentialFieldTransformer3DV11(nn.Module):
         self.up_mid = CoreMLSharpSubpixelUp3D(c, ch_mid)
         self.skip_mid = DepthConditionedSkip(c1, ch_mid, nz_mid)
         self.dec_mid1 = CondSepConv25DBlock(ch_mid, c, multiscale=False, ls_init=0.50)
+        if self.use_stage1_xy_attn:
+            self.stage1_xy_attn = LocalXYWindowAttn3D(
+                ch_mid, c, wh=4, ww=4, heads=4, dropout=dropout, ls_init=0.0,
+            )
         if self.use_stage1_cla:
             # Single Vertical CLA placed after PD1 backprojection (where vertical smearing
             # actually enters at 16x32x32) and right before PD2 (or pre-PD1 if PD2 is disabled).
@@ -813,7 +960,8 @@ class PotentialFieldTransformer3DV11(nn.Module):
             nn.Conv2d(5, ch_mid, 3, padding=1), nn.GELU(),
             nn.Conv2d(ch_mid, ch_mid, 1),
         )
-        self.res_bp_mid = nn.Conv2d(2, ch_mid, 1)  # [bp_mid_norm, coarse_pred]
+        bp_in_ch = 3 if self.use_l2_bp else 2
+        self.res_bp_mid = nn.Conv2d(bp_in_ch, ch_mid, 1)  # [bp_mid_norm, coarse_pred (, bp_mid_l2)]
         self.res_depth_gate = nn.Sequential(nn.Conv2d(3, ch_mid, 1), nn.Sigmoid())
         self.res_mid_gate = nn.Parameter(torch.tensor(0.25))
         self.dec_mid2 = CondSepConv25DBlock(ch_mid, c, multiscale=False, ls_init=0.50)
@@ -846,7 +994,15 @@ class PotentialFieldTransformer3DV11(nn.Module):
             nn.Conv2d(6, ch_vox, 3, padding=1), nn.GELU(),  # + persistent coarse residual cue
             nn.Conv2d(ch_vox, ch_vox, 1),
         )
-        self.res_vox_3d = nn.Conv2d(2, ch_vox, 1)  # [bp_64_z, rho_init]
+        self.res_vox_3d = nn.Conv2d(bp_in_ch, ch_vox, 1)  # [bp_64_z, rho_init (, bp_64_l2)]
+        if self.use_l2_bp:
+            self.l2_sens_mid = _L2SensitivityHelper(self.g_mid)
+            self.l2_sens_64 = _L2SensitivityHelper(self.g_64)
+            # Damped Li & Oldenburg exponent gamma in [0.30, 0.85], init 0.65
+            self.l2_gamma_logit = nn.Parameter(torch.tensor(math.log(0.35 / 0.20)))
+            with torch.no_grad():
+                self.res_bp_mid.weight[:, 2:3].zero_()
+                self.res_vox_3d.weight[:, 2:3].zero_()
         self.res_vox_gate = nn.Parameter(torch.tensor(0.25))
         self.bp_z_beta = nn.Parameter(torch.tensor(0.85))
         self.dec_vox2 = CondSepConv25DBlock(ch_vox, c, multiscale=True, ls_init=0.50)
@@ -897,6 +1053,63 @@ class PotentialFieldTransformer3DV11(nn.Module):
     @staticmethod
     def _avg(g: torch.Tensor, k: int) -> torch.Tensor:
         return PotentialFieldTransformer3DV3._avg(g, k)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict,
+        missing_keys, unexpected_keys, error_msgs,
+    ):
+        """Auto-migrate v11 checkpoints cleanly into v11.1 (zero-padded expansions & EqLayer swap)."""
+        cur_sd = self.state_dict()
+        # 1. Expand scale_mlp.0.weight (10 -> 12) when migrating v11 -> v11.1 (use_s_eff=True)
+        sk = f"{prefix}scale_mlp.0.weight"
+        if sk in state_dict and "scale_mlp.0.weight" in cur_sd:
+            w_in, w_tgt = state_dict[sk], cur_sd["scale_mlp.0.weight"]
+            if w_in.dim() == 2 and w_tgt.dim() == 2 and w_in.shape[0] == w_tgt.shape[0] and w_in.shape[1] < w_tgt.shape[1]:
+                w_new = torch.zeros_like(w_tgt)
+                w_new[:, : w_in.shape[1]] = w_in
+                state_dict[sk] = w_new
+
+        # 2. Expand res_bp_mid / res_vox_3d (2 -> 3 ch) when migrating v11 -> v11.1 (--use-l2-bp)
+        for cname in ("res_bp_mid.weight", "res_vox_3d.weight"):
+            ck = f"{prefix}{cname}"
+            if ck in state_dict and cname in cur_sd:
+                w_in, w_tgt = state_dict[ck], cur_sd[cname]
+                if w_in.dim() == 4 and w_tgt.dim() == 4 and w_in.shape[0] == w_tgt.shape[0] and w_in.shape[1] < w_tgt.shape[1]:
+                    w_new = torch.zeros_like(w_tgt)
+                    w_new[:, : w_in.shape[1]] = w_in
+                    state_dict[ck] = w_new
+
+        # 3. Swap legacy CNN pre_denoiser keys cleanly when migrating v11 -> v11.1 EqLayer
+        if self.use_pre_denoiser and self.use_eq_denoiser:
+            has_legacy_pre = f"{prefix}pre_denoiser.head.weight" in state_dict
+            has_eq_pre = f"{prefix}pre_denoiser.eta_logits" in state_dict
+            if has_legacy_pre and not has_eq_pre:
+                for k in list(state_dict.keys()):
+                    if k.startswith(f"{prefix}pre_denoiser."):
+                        del state_dict[k]
+                for k, v in cur_sd.items():
+                    if k.startswith("pre_denoiser."):
+                        state_dict[f"{prefix}{k}"] = v.detach().clone()
+
+        # 4. Populate newly added zero-init v11.1 modules when missing from a v11 checkpoint
+        is_v11_ckpt = f"{prefix}enc0.0.weight" in state_dict
+        if is_v11_ckpt:
+            v11_1_prefixes = (
+                "stage1_xy_attn.",
+                "fgn_xy.",
+                "fgn_z.",
+                "fgn_spatial_proj.",
+                "l2_gamma_logit",
+            )
+            for k, v in cur_sd.items():
+                if any(k.startswith(p) for p in v11_1_prefixes):
+                    fk = f"{prefix}{k}"
+                    if fk not in state_dict:
+                        state_dict[fk] = v.detach().clone()
+
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def _unpack_input(self, x: torch.Tensor):
         c_in = x.shape[1]
@@ -986,6 +1199,7 @@ class PotentialFieldTransformer3DV11(nn.Module):
         occ_head: nn.Module,
         rho_head: nn.Module,
         gate_param: nn.Parameter,
+        d2_mid_safe: torch.Tensor | None = None,
     ):
         b = u.shape[0]
         nz_mid, nx_mid, ny_mid = self.nz // 2, self.nx // 2, self.ny // 2
@@ -1006,12 +1220,16 @@ class PotentialFieldTransformer3DV11(nn.Module):
         )
         r_mid = w_d_mid * (r_mid_raw - d_nuis_mid)
 
-        bp_mid_norm = ((self.g_mid.adjoint(r_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)) / d1_mid_safe).unsqueeze(1)
+        bp_mid_raw = self.g_mid.adjoint(r_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)
+        bp_mid_norm = (bp_mid_raw / d1_mid_safe).unsqueeze(1)
 
         res_2d = self.res_feedback_2d(torch.cat([gn_mid, g_hat_mid, r_mid, valid_mid, detrend_mid], dim=1)).unsqueeze(2)
-        res_bp_3d = self.res_bp_mid(
-            torch.cat([bp_mid_norm, coarse_pred], dim=1).reshape(b, 2, nz_mid * nx_mid, ny_mid)
-        ).reshape(b, self.ch_mid, nz_mid, nx_mid, ny_mid)
+        if self.use_l2_bp and d2_mid_safe is not None:
+            bp_mid_l2 = (bp_mid_raw / d2_mid_safe).unsqueeze(1)
+            bp_cat = torch.cat([bp_mid_norm, coarse_pred, bp_mid_l2], dim=1).reshape(b, 3, nz_mid * nx_mid, ny_mid)
+        else:
+            bp_cat = torch.cat([bp_mid_norm, coarse_pred], dim=1).reshape(b, 2, nz_mid * nx_mid, ny_mid)
+        res_bp_3d = self.res_bp_mid(bp_cat).reshape(b, self.ch_mid, nz_mid, nx_mid, ny_mid)
         z_m = self.z_top_mid.expand(b, 1, nz_mid, nx_mid, ny_mid)
         d_gate = self.res_depth_gate(
             torch.cat([d_surf_mid, z_m, clear_m], dim=1).reshape(b, 3, nz_mid * nx_mid, ny_mid)
@@ -1033,24 +1251,33 @@ class PotentialFieldTransformer3DV11(nn.Module):
 
         s = _abs_coreml(gz).amax(dim=(2, 3), keepdim=True).clamp_min(1e-6)
         gn = gz / s
-        gn_eff = ((1.0 - w_bp) * gn + w_bp * self.bp_64(gn)) * valid_mask
+        gn_unmasked_eff = (1.0 - w_bp) * gn + w_bp * self.bp_64(gn)
+        gn_eff = gn_unmasked_eff * valid_mask
 
         # High-frequency energy ratio on raw observation (noise-level indicator)
         r3_raw = gn - self._avg(gn, 3)
         r25_raw = gn - self._avg(gn, 25)
         hf_ratio = (torch.sqrt(r3_raw * r3_raw + 1e-6) / (torch.sqrt(r25_raw * r25_raw + 1e-6) + 0.25)).clamp(0.0, 4.0) * 0.25
 
-        # Front-end zero-mean-centered pre-denoiser so enc0 + stem gradients see denoised gravity.
+        # Front-end pre-denoiser so enc0 + stem gradients see denoised gravity.
         # Stop-gradient into the 2D stem prevents the ~35x stronger 3D inversion loss from hijacking
         # pre_denoiser into a signal-distorting filter; pre_denoiser learns strictly from l_denoise.
         d_nuis_in = None
         d_nuis_in_det = None
         gn_for_stem = gn
         if self.use_pre_denoiser:
-            d_nuis_in = self.pre_denoiser(
-                torch.cat([gn_eff, hf_ratio, valid_mask, detrend_mode, terr], dim=1),
-                valid_mask,
-            )
+            if self.use_eq_denoiser:
+                total_depth_m = self.nz * REF_CELL * aspect
+                terr_m = terr * total_depth_m
+                z_obs_m_enc = terr_m - clearance * REF_CELL
+                d_nuis_in = self.pre_denoiser(
+                    gn_unmasked_eff, valid_mask, terr_m, z_obs_m_enc, clr_s, terr, hf_ratio,
+                )
+            else:
+                d_nuis_in = self.pre_denoiser(
+                    torch.cat([gn_eff, hf_ratio, valid_mask, detrend_mode, terr], dim=1),
+                    valid_mask,
+                )
             d_nuis_in_det = d_nuis_in.detach()
             gn_for_stem = gn - d_nuis_in_det
 
@@ -1062,7 +1289,7 @@ class PotentialFieldTransformer3DV11(nn.Module):
 
         s_flat = s.reshape(b, 1)
         s_slab = s_flat / SLAB
-        s_vec = torch.cat([
+        s_parts = [
             torch.log(s_slab + 1e-4) * 0.25,
             s_slab / (s_slab + 1.0),
             gz.amax(dim=(2, 3)).reshape(b, 1) / s_flat,
@@ -1073,7 +1300,15 @@ class PotentialFieldTransformer3DV11(nn.Module):
             torch.log1p(clearance.mean(dim=(2, 3)).reshape(b, 1)),
             detrend_mode.mean(dim=(2, 3)).reshape(b, 1),
             hf_ratio.mean(dim=(2, 3)).reshape(b, 1),
-        ], dim=1)
+        ]
+        if self.use_s_eff:
+            s_eff_flat = (_abs_coreml(gn_eff).amax(dim=(2, 3), keepdim=True).clamp_min(1e-6) * s).reshape(b, 1)
+            s_eff_slab = s_eff_flat / SLAB
+            s_parts.extend([
+                torch.log(s_eff_slab + 1e-4) * 0.25,
+                s_eff_slab / (s_eff_slab + 1.0),
+            ])
+        s_vec = torch.cat(s_parts, dim=1)
         se = self.scale_mlp(s_vec)
 
         f0 = self.enc0(h_in)
@@ -1162,6 +1397,15 @@ class PotentialFieldTransformer3DV11(nn.Module):
             t2, cond, self.z_top_coarse, terr_coarse, clear_coarse_2d, asp_coarse_2d,
             valid_coarse_2d, aspect, nz=self.nz, use_perceiver=self.use_perceiver_lift,
         )
+        if self.use_spatial_fgn and z_noise is not None:
+            # Zero-init low-rank spatial FGN noise injection for multi-body posterior independence
+            s_xy = F.interpolate(
+                self.fgn_xy(z_noise).reshape(b, 4, self.hp // 2, self.wp // 2),
+                scale_factor=2.0, mode="bilinear", align_corners=False,
+            )  # (B, 4, hp, wp)
+            s_z = self.fgn_z(z_noise).reshape(b, 4, self.dp, 1, 1)
+            s_3d = (s_z * s_xy.unsqueeze(2)).permute(0, 2, 3, 4, 1)  # (B, dp, hp, wp, 4)
+            v = v + self.fgn_spatial_proj(s_3d)
 
         # Deep 3D Swin-V2 + Axial-V2 bottleneck
         for blk in self.blocks:
@@ -1189,6 +1433,8 @@ class PotentialFieldTransformer3DV11(nn.Module):
         d_surf_mid = (self.z_top_mid - terr_mid.unsqueeze(2)).clamp_min(0.0)
         u = u + self.skip_mid(f1, d_surf_mid, self.z_top_mid)
         u = self.dec_mid1(u, cond)
+        if self.use_stage1_xy_attn:
+            u = self.stage1_xy_attn(u, cond)
         if self.use_stage1_cla and not self.use_stage1_pd2:
             u = self.stage1_cla(u, cond)
 
@@ -1205,11 +1451,21 @@ class PotentialFieldTransformer3DV11(nn.Module):
         # Compute fast analytical sensitivity_norm ONCE and share across Stage-1 PD1 & PD2
         d1_mid = (self.g_mid.sensitivity_norm(valid_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)).clamp_min(0.15)
         d1_mid_safe = d1_mid + (1.0 - mask_mid.squeeze(1))
+        d2_mid_safe = None
+        l2_gamma = None
+        if self.use_l2_bp:
+            l2_gamma = 0.30 + 0.55 * torch.sigmoid(self.l2_gamma_logit)
+            s2_mid = self.l2_sens_mid(self.g_mid, valid_mid, z_obs_mid_m, aspect) * mask_mid.squeeze(1)
+            s2_mid_max = s2_mid.amax(dim=(1, 2, 3), keepdim=True).clamp_min(1e-4)
+            s2_mid_c = s2_mid.clamp_min(0.03 * s2_mid_max)
+            d2_mid = torch.exp(l2_gamma * torch.log(s2_mid_c) + (1.0 - l2_gamma) * torch.log(d1_mid))
+            d2_mid_safe = d2_mid * mask_mid.squeeze(1) + (1.0 - mask_mid.squeeze(1))
 
         u, coarse_pred_1, d_nuis_mid_1, r_mid_1 = self._stage1_coarse_step(
             u, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
             z_obs_mid_m, aspect, mask_mid, d_surf_mid, clear_m, d1_mid_safe,
             self.coarse_occ_head, self.coarse_rho_head, self.res_mid_gate,
+            d2_mid_safe=d2_mid_safe,
         )
         u_mid = self.dec_mid2(u, cond)
 
@@ -1224,6 +1480,7 @@ class PotentialFieldTransformer3DV11(nn.Module):
                 u_mid, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
                 z_obs_mid_m, aspect, mask_mid, d_surf_mid, clear_m, d1_mid_safe,
                 self.coarse_occ_head2, self.coarse_rho_head2, self.res_mid_gate2,
+                d2_mid_safe=d2_mid_safe,
             )
             u_mid = self.dec_mid_pd2(u_mid, cond)
             coarse_pred = coarse_pred_2
@@ -1258,7 +1515,8 @@ class PotentialFieldTransformer3DV11(nn.Module):
 
         d1_64 = (self.g_64.sensitivity_norm(valid_mask, z_obs_m, aspect) * mask.squeeze(1)).clamp_min(0.15)
         d1_64_safe = d1_64 + (1.0 - mask.squeeze(1))
-        bp_64_norm = ((self.g_64.adjoint(r_64, z_obs_m, aspect) * mask.squeeze(1)) / d1_64_safe).unsqueeze(1)
+        bp_64_raw = self.g_64.adjoint(r_64, z_obs_m, aspect) * mask.squeeze(1)
+        bp_64_norm = (bp_64_raw / d1_64_safe).unsqueeze(1)
         w_bp_z = 1.0 + F.softplus(self.bp_z_beta) * d_surf * (1.0 + 2.0 * d_surf)
         bp_64_z = bp_64_norm * w_bp_z
 
@@ -1266,9 +1524,17 @@ class PotentialFieldTransformer3DV11(nn.Module):
         f_vox_2d = self.res_vox_2d(
             torch.cat([gn, g_init_hat, r_64, r_mid_up, valid_mask, detrend_mode], dim=1)
         ).unsqueeze(2)
-        f_vox_3d = self.res_vox_3d(
-            torch.cat([bp_64_z, rho_init], dim=1).reshape(b, 2, self.nz * self.nx, self.ny)
-        ).reshape(b, self.ch_vox, self.nz, self.nx, self.ny)
+        if self.use_l2_bp:
+            s2_64 = self.l2_sens_64(self.g_64, valid_mask, z_obs_m, aspect) * mask.squeeze(1)
+            s2_64_max = s2_64.amax(dim=(1, 2, 3), keepdim=True).clamp_min(1e-4)
+            s2_64_c = s2_64.clamp_min(0.03 * s2_64_max)
+            d2_64 = torch.exp(l2_gamma * torch.log(s2_64_c) + (1.0 - l2_gamma) * torch.log(d1_64))
+            d2_64_safe = d2_64 * mask.squeeze(1) + (1.0 - mask.squeeze(1))
+            bp_64_l2 = (bp_64_raw / d2_64_safe).unsqueeze(1)
+            vox_bp_cat = torch.cat([bp_64_z, rho_init, bp_64_l2], dim=1).reshape(b, 3, self.nz * self.nx, self.ny)
+        else:
+            vox_bp_cat = torch.cat([bp_64_z, rho_init], dim=1).reshape(b, 2, self.nz * self.nx, self.ny)
+        f_vox_3d = self.res_vox_3d(vox_bp_cat).reshape(b, self.ch_vox, self.nz, self.nx, self.ny)
         hv = hv + torch.tanh(self.res_vox_gate) * (f_vox_2d + f_vox_3d) * mask
 
         hv = self.dec_vox2(hv, cond)
@@ -1299,6 +1565,7 @@ class PotentialFieldTransformer3DV11(nn.Module):
             "is_v9_1": True,
             "is_v9_2": True,
             "is_v11": True,
+            "is_v11_1": bool(self.variant == "v11.1" or self.use_eq_denoiser),
             "logits": logits,
             "probs": probs,
             "edt": edt,
