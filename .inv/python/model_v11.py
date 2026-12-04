@@ -123,9 +123,11 @@ class ScaledCosineAttention(nn.Module):
         scale = torch.clamp(self.logit_scale, min=0.0, max=math.log(100.0)).exp()
         bias_4d = None if attn_bias is None else (attn_bias.unsqueeze(0) if attn_bias.dim() == 3 else attn_bias)
         drop_p = self.dropout if self.training else 0.0
-        # PyTorch MPS SDPA rejects dropout_p > 0 when grad is disabled (e.g. MC-dropout inference)
+        # PyTorch MPS SDPA rejects dropout_p > 0 whenever q/k/v do not require grad
+        # (e.g. torch.no_grad() MC-dropout OR frozen backbone warmup with detached inputs).
+        needs_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
         use_sdpa = (not torch.onnx.is_in_onnx_export()) and not (
-            q.device.type == "mps" and drop_p > 0.0 and not torch.is_grad_enabled()
+            q.device.type == "mps" and drop_p > 0.0 and not needs_grad
         )
         if use_sdpa:
             # Bit-identical fused Metal/CPU SDPA path (O(N) memory, ~1.75x faster on M4 MPS)
