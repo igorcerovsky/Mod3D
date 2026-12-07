@@ -1,0 +1,237 @@
+{
+  "model_id": "inv_v11_1_heavy_fgn",
+  "onnx_file": "inv_v11_1_heavy_fgn.onnx",
+  "sha256": "91dd2033fcf038a25acda452354aeac85ceac4da69bcf74da28450f93e744d31",
+  "size_bytes": 53170522,
+  "size_mb": 50.7,
+  "exported_utc": "2026-12-07",
+  "git_branch": "inv-v11.1",
+  "source_checkpoint": "checkpoints_v11_1_heavy_fgn2/best_swin3d.pt",
+  "source_epoch": 61,
+  "mode": "probabilistic_fgn_ensemble_2_input",
+  "parameters": 9849000,
+  "parameters_millions": 9.85,
+  "opset": 17,
+  "grid": {
+    "nx": 64,
+    "ny": 64,
+    "nz": 32,
+    "cell_m": 50.0,
+    "domain_m": [3200.0, 3200.0, 1600.0]
+  },
+  "io_contract": {
+    "inputs": [
+      {
+        "name": "observation_field",
+        "shape": [1, 6, 64, 64],
+        "dtype": "float32",
+        "channels": [
+          "0: gz_mGal scaled by (50 m / L_eff)",
+          "1: terrain_depth / domain_depth",
+          "2: valid_mask in [0, 1]",
+          "3: log(aspect_ratio dz/dx)",
+          "4: sensor_clearance / dxy (clamped to [0, 8.0])",
+          "5: detrend_mode (0.0 = raw, 1.0 = border_planar)"
+        ]
+      },
+      {
+        "name": "z_noise",
+        "shape": [1, 32],
+        "dtype": "float32",
+        "meaning": "FGN latent draw: zeros -> deterministic mode (matches inv_v11_1_heavy.onnx), i.i.d. N(0, I) -> single-pass posterior 3D realization"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "density_volume",
+        "shape": [1, 1, 32, 64, 64],
+        "dtype": "float32",
+        "units": "g/cm^3",
+        "range": [-2.67, 1.85]
+      },
+      {
+        "name": "log_var_volume",
+        "shape": [1, 1, 32, 64, 64],
+        "dtype": "float32",
+        "meaning": "parametric aleatoric log(sigma^2) per realization",
+        "range": [-8.0, 4.0]
+      }
+    ]
+  },
+  "architecture": {
+    "variant": "v11.1",
+    "model_size": "heavy",
+    "embed_dim": 192,
+    "num_heads": 6,
+    "depth": 8,
+    "ch_mid": 64,
+    "ch_vox": 36,
+    "n_sub": 4,
+    "dec_depth": 3,
+    "num_classes": 7,
+    "dropout": 0.04,
+    "in_channels": 6,
+    "fgn_dim": 32,
+    "use_pre_denoiser": true,
+    "use_dct_stem": true,
+    "use_perceiver_lift": true,
+    "use_stage1_cla": true,
+    "use_stage1_pd2": true,
+    "use_eq_denoiser": true,
+    "use_s_eff": true,
+    "use_dct_taper": true,
+    "use_stage1_xy_attn": true,
+    "use_spatial_fgn": true,
+    "use_l2_bp": false,
+    "eq_n_steps": 4,
+    "eq_dz_m": 25.0
+  },
+  "verification": {
+    "onnxruntime_cpu": {
+      "density_max_rel_diff": 5.44e-6,
+      "log_var_max_rel_diff": 1.55e-6,
+      "status": "PASS"
+    },
+    "coreml_mlprogram_ane": {
+      "coreml_nodes_supported": 3613,
+      "total_nodes": 3678,
+      "coverage_pct": 98.2,
+      "partitions": 25,
+      "density_rmse_rel": 3.19e-4,
+      "density_max_rel_diff": 1.56e-2,
+      "log_var_rmse_rel": 2.48e-4,
+      "log_var_max_rel_diff": 3.97e-3,
+      "status": "PASS"
+    },
+    "mps_fp16_nan_check": {
+      "clearances_tested": [0.007, 4.0, 8.0],
+      "nan_count": 0,
+      "status": "PASS"
+    }
+  },
+  "training_summary": {
+    "shared_weights_with": "inv_v11_1_heavy.onnx",
+    "lineage": "v11_heavy (200 ep) -> v11.1_heavy P1 (60 ep, 4 ep freeze) -> +30 ep warm-restart (clean-stripped L2) -> v11.1_heavy_fgn2 (39 ep, Ep 23..61)",
+    "phase2_command": "train.py --variant v11.1 --model-size heavy --resume ./checkpoints_v11_1_heavy_p1_clean/best_swin3d.pt --warm-restart --reset-best --fgn-k 4 --fgn-val-k 4 --lambda-crps 2.2 --crps-sup-scale 0.35 --member-target-scale 0.15 --fgn-lr-mult 5.0 --ema-decay 0.993 --epochs 60 --steps 400 --batch-size 1 --grad-accum 8 --lr 6.0e-5 --warmup-epochs 2 --curriculum-epochs 0 --dropout 0.04 --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 --save-dir ./checkpoints_v11_1_heavy_fgn2",
+    "hardware": "Apple Silicon M4 32 GB Unified Memory (MPS pure FP32, ~10.4 GB peak driver RAM)"
+  },
+  "evaluation_metrics_k8_ensemble": {
+    "protocol": "evaluate.py --v6-buckets --samples 128 --seed 12345 --fgn-k 8 (8-draw empirical ensemble mean & variance)",
+    "standard_v6_buckets": {
+      "mean": {
+        "iou": 0.5928,
+        "centroid_dz_m": 35.89,
+        "data_rel_misfit": 0.0594,
+        "keel_mass_ratio": 0.6528,
+        "ens_spread_g_cm3": 0.0316,
+        "fair_crps": 0.0709,
+        "unc_spearman_d3": 0.6227,
+        "fg_1sig_cov": 0.2936,
+        "bd_sig_err_ratio": 0.3487,
+        "aurc": 0.0053,
+        "member_halo_opp": 0.00005
+      },
+      "ground_clean": {
+        "iou": 0.5865,
+        "centroid_dz_m": 25.29,
+        "data_rel_misfit": 0.0448,
+        "ens_spread_g_cm3": 0.0235,
+        "fair_crps": 0.0488,
+        "unc_spearman_d3": 0.6341,
+        "fg_1sig_cov": 0.3435,
+        "bd_sig_err_ratio": 0.3627,
+        "aurc": 0.0014,
+        "member_halo_opp": 0.0
+      },
+      "ground_hard_large_detrend": {
+        "iou": 0.6500,
+        "centroid_dz_m": 35.67,
+        "data_rel_misfit": 0.0599,
+        "ens_spread_g_cm3": 0.0387,
+        "fair_crps": 0.0770,
+        "unc_spearman_d3": 0.6865,
+        "fg_1sig_cov": 0.3464,
+        "bd_sig_err_ratio": 0.4169,
+        "aurc": 0.0062,
+        "member_halo_opp": 0.0
+      },
+      "airborne_relief_drape": {
+        "iou": 0.6123,
+        "centroid_dz_m": 38.24,
+        "data_rel_misfit": 0.0593,
+        "ens_spread_g_cm3": 0.0382,
+        "fair_crps": 0.0757,
+        "unc_spearman_d3": 0.6186,
+        "fg_1sig_cov": 0.3289,
+        "bd_sig_err_ratio": 0.3492,
+        "aurc": 0.0064,
+        "member_halo_opp": 0.0
+      },
+      "multi_aspect": {
+        "iou": 0.5224,
+        "centroid_dz_m": 44.35,
+        "data_rel_misfit": 0.0734,
+        "ens_spread_g_cm3": 0.0258,
+        "fair_crps": 0.0822,
+        "unc_spearman_d3": 0.5515,
+        "fg_1sig_cov": 0.1554,
+        "bd_sig_err_ratio": 0.2660,
+        "aurc": 0.0071,
+        "member_halo_opp": 0.0002
+      }
+    },
+    "v10_physics_buckets": {
+      "mean": {
+        "iou": 0.5504,
+        "centroid_dz_m": 46.75,
+        "data_rel_misfit": 0.0829,
+        "keel_mass_ratio": 0.6405,
+        "ens_spread_g_cm3": 0.0261,
+        "fair_crps": 0.0792,
+        "unc_spearman_d3": 0.5637,
+        "fg_1sig_cov": 0.2186,
+        "member_halo_opp": 0.0002
+      },
+      "ground_clean": {
+        "iou": 0.5233,
+        "centroid_dz_m": 37.69,
+        "data_rel_misfit": 0.0570,
+        "ens_spread_g_cm3": 0.0177,
+        "fair_crps": 0.0560,
+        "unc_spearman_d3": 0.5329,
+        "fg_1sig_cov": 0.2007,
+        "member_halo_opp": 0.0
+      },
+      "ground_hard_large_detrend": {
+        "iou": 0.6209,
+        "centroid_dz_m": 40.08,
+        "data_rel_misfit": 0.0840,
+        "ens_spread_g_cm3": 0.0331,
+        "fair_crps": 0.0950,
+        "unc_spearman_d3": 0.5904,
+        "fg_1sig_cov": 0.2786,
+        "member_halo_opp": 0.0
+      },
+      "airborne_relief_drape": {
+        "iou": 0.5764,
+        "centroid_dz_m": 52.26,
+        "data_rel_misfit": 0.0832,
+        "ens_spread_g_cm3": 0.0247,
+        "fair_crps": 0.0770,
+        "unc_spearman_d3": 0.5994,
+        "fg_1sig_cov": 0.2206,
+        "member_halo_opp": 0.0001
+      },
+      "multi_aspect": {
+        "iou": 0.4808,
+        "centroid_dz_m": 56.96,
+        "data_rel_misfit": 0.1072,
+        "ens_spread_g_cm3": 0.0287,
+        "fair_crps": 0.0888,
+        "unc_spearman_d3": 0.5321,
+        "fg_1sig_cov": 0.1743,
+        "member_halo_opp": 0.0007
+      }
+    }
+  }
+}

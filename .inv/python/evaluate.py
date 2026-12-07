@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt, label
 
 from dataset import align_pred_field_to_obs_detrend, apply_mod3d_detrend
-from losses import _dilate3d
+from losses import _dilate3d, _gap_saddle_mask
 from vol3d_io import write_vol3d_sidecars
 
 
@@ -45,11 +45,15 @@ def _centroid_depth(m, dz, thresh_frac=0.20):
     return float((w * z).sum() / tot) if tot > 0 else float("nan")
 
 
-def _sample_centroid_dz(p, t, dz, uid=None):
-    """Mass-weighted per-component (or integer ``unit_id``) 3D Voronoi vertical depth centroid error [m]."""
-    if float(p.abs().max()) < 1e-6:
-        return float("nan")
+def _sample_centroid_and_keel(p, t, dz, uid=None):
+    """Mass-weighted per-component (or ``unit_id``) 3D Voronoi depth centroid & keel metrics.
 
+    Returns ``(abs_dz, signed_dz, keel_mass_ratio)`` where:
+      - ``abs_dz`` / ``signed_dz`` are mass-weighted across all geological units (negative
+        ``signed_dz`` = predicted too shallow, positive = too deep; never drops weak units).
+      - ``keel_mass_ratio`` measures predicted same-sign mass inside each unit's *own* deep half
+        (``z >= zt_unit``), preventing ``vertical_stack`` scenes from mixing shallow/deep centroids.
+    """
     comps = []
     if uid is not None:
         u_max = int(uid.max().item())
@@ -69,7 +73,7 @@ def _sample_centroid_dz(p, t, dz, uid=None):
         t_np = t.detach().cpu().numpy()
         vals = [float(v) for v in np.unique(t_np) if v != 0.0]
         if not vals:
-            return float("nan")
+            return float("nan"), float("nan"), float("nan")
         t_np_comps = []
         for v in vals:
             lbl, n_c = label(t_np == v)
@@ -79,23 +83,35 @@ def _sample_centroid_dz(p, t, dz, uid=None):
                 t_np_comps.append(c_np)
 
     if not comps:
-        return float("nan")
+        return float("nan"), float("nan"), float("nan")
+
+    has_pred = float(p.abs().max()) >= 1e-6
+    z_idx = (torch.arange(t.shape[0], device=t.device, dtype=t.dtype) + 0.5) * dz
 
     # Partition same-sign space by 3D Voronoi cells so nested or stacked bodies don't interfere
     voronoi = [None] * len(comps)
-    for sgn in (1.0, -1.0):
-        idxs = [k for k, (v, _, _) in enumerate(comps) if v * sgn > 0.0]
-        if len(idxs) > 1:
-            dists = np.stack([distance_transform_edt(~t_np_comps[k]) for k in idxs], axis=0)
-            owners = np.argmin(dists, axis=0)
-            for pos_i, k in enumerate(idxs):
-                voronoi[k] = torch.from_numpy(owners == pos_i).to(t.device)
+    if has_pred:
+        for sgn in (1.0, -1.0):
+            idxs = [k for k, (v, _, _) in enumerate(comps) if v * sgn > 0.0]
+            if len(idxs) > 1:
+                dists = np.stack([distance_transform_edt(~t_np_comps[k]) for k in idxs], axis=0)
+                owners = np.argmin(dists, axis=0)
+                for pos_i, k in enumerate(idxs):
+                    voronoi[k] = torch.from_numpy(owners == pos_i).to(t.device)
 
-    errs, weights = [], []
-    zp_global = _centroid_depth(p, dz)
+    abs_errs, signed_errs, weights = [], [], []
+    keel_pred_sum, keel_true_sum = 0.0, 0.0
+    zp_global = _centroid_depth(p, dz) if has_pred else float("nan")
     for k, (v, comp_obj, mass_w) in enumerate(comps):
         bm = comp_obj if isinstance(comp_obj, torch.Tensor) else torch.from_numpy(comp_obj).to(t.device)
         zt_b = _centroid_depth(t * bm, dz)
+        if not np.isnan(zt_b):
+            keel_u = bm & (z_idx[:, None, None] >= zt_b)
+            if keel_u.any():
+                keel_true_sum += float(t[keel_u].abs().sum())
+                keel_pred_sum += float((p * torch.sign(t))[keel_u].sum()) if has_pred else 0.0
+        if not has_pred:
+            continue
         foot = bm.any(dim=0, keepdim=True).unsqueeze(0).float()
         foot_dil = (F.max_pool2d(foot, kernel_size=7, stride=1, padding=3)[0] > 0)
         reg = foot_dil & (p * v > 0)
@@ -106,9 +122,20 @@ def _sample_centroid_dz(p, t, dz, uid=None):
         if np.isnan(zp_b):
             zp_b = zp_global
         if not (np.isnan(zp_b) or np.isnan(zt_b)):
-            errs.append(abs(zp_b - zt_b))
+            dz_err = zp_b - zt_b
+            abs_errs.append(abs(dz_err))
+            signed_errs.append(dz_err)
             weights.append(mass_w)
-    return float(np.average(errs, weights=weights)) if errs else float("nan")
+
+    abs_dz = float(np.average(abs_errs, weights=weights)) if abs_errs else float("nan")
+    signed_dz = float(np.average(signed_errs, weights=weights)) if signed_errs else float("nan")
+    keel_ratio = (keel_pred_sum / (keel_true_sum + 1e-12)) if keel_true_sum > 0.0 else float("nan")
+    return abs_dz, signed_dz, keel_ratio
+
+
+def _sample_centroid_dz(p, t, dz, uid=None):
+    """Mass-weighted per-component (or integer ``unit_id``) 3D Voronoi vertical depth centroid error [m]."""
+    return _sample_centroid_and_keel(p, t, dz, uid=uid)[0]
 
 
 def _smooth_support(u: torch.Tensor) -> torch.Tensor:
@@ -121,7 +148,8 @@ def _smooth_support(u: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=None, detrend_modes=None):
+def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=None, detrend_modes=None,
+                    return_counts: bool = False):
     """pred/truth: (B,1,D,H,W); d_clean: (B,1,H,W); z_obs: (B,H,W). Batch-averaged metrics.
 
     When integer ``unit_id`` ``(B,1,D,H,W)`` is supplied, per-unit thresholds and Voronoi centroids
@@ -131,6 +159,8 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
     """
     keys = (
         "l1_rel", "body_l1_rel", "data_rel_misfit", "iou", "centroid_dz",
+        "signed_centroid_dz", "pos_centroid_dz", "neg_centroid_dz",
+        "keel_mass_ratio", "gap_leak", "far_fp_frac",
         "amp_ratio", "mass_d1", "mass_d3", "halo_opp", "sediment_recall", "mafic_recall",
     )
     if detrend_modes is not None:
@@ -144,8 +174,20 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
         dp_dt_all = d_dt_all = None
     pos_m, neg_m = (truth > 0).float(), (truth < 0).float()
     fg_m = (truth != 0).float()
-    d1_m = _dilate3d(fg_m, 1) > 0
-    d3_m = _dilate3d(fg_m, 3) > 0
+    d1_f = _dilate3d(fg_m, 1)
+    d3_f = _dilate3d(d1_f, 2)
+    d7_f = _dilate3d(d3_f, 4)
+    d1_m, d3_m, d7_m = d1_f > 0, d3_f > 0, d7_f > 0
+    d3_pos_m = _dilate3d(pos_m, 3) > 0
+    d3_neg_m = _dilate3d(neg_m, 3) > 0
+    gap_m = _gap_saddle_mask(fg_m, max_gap=3) > 0
+    if unit_id is not None:
+        uid_3d = unit_id[:, 0].long()
+        max_u = min(16, int(uid_3d.amax().item()))
+        if max_u >= 2:
+            u_m = F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:].permute(0, 4, 1, 2, 3).float()
+            gap_u = (_dilate3d(u_m, 2).sum(dim=1, keepdim=True) >= 1.5) & (truth == 0)
+            gap_m = gap_m | gap_u
     pos_p = _dilate3d(pos_m, 1) + _dilate3d(pos_m, 3) + _dilate3d(pos_m, 7)
     neg_p = _dilate3d(neg_m, 1) + _dilate3d(neg_m, 3) + _dilate3d(neg_m, 7)
     for i in range(pred.shape[0]):
@@ -210,7 +252,22 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
         union = float((w_p + w_t - w_p * same_sign * w_t).sum().item())
         out["iou"].append(inter / union if union > 1e-12 else 1.0)
         uid_i_dz = unit_id[i, 0] if unit_id is not None else None
-        out["centroid_dz"].append(_sample_centroid_dz(p, t, dz, uid=uid_i_dz))
+        abs_dz_i, signed_dz_i, keel_i = _sample_centroid_and_keel(p, t, dz, uid=uid_i_dz)
+        out["centroid_dz"].append(abs_dz_i)
+        out["signed_centroid_dz"].append(signed_dz_i)
+        # Sign-separated (+rho / -rho) signed centroid bias [m]
+        zp_pos = _centroid_depth(F.relu(p) * d3_pos_m[i, 0].to(p.dtype), dz)
+        zt_pos = _centroid_depth(F.relu(t), dz)
+        out["pos_centroid_dz"].append(zp_pos - zt_pos if not (np.isnan(zp_pos) or np.isnan(zt_pos)) else float("nan"))
+        zp_neg = _centroid_depth(F.relu(-p) * d3_neg_m[i, 0].to(p.dtype), dz)
+        zt_neg = _centroid_depth(F.relu(-t), dz)
+        out["neg_centroid_dz"].append(zp_neg - zt_neg if not (np.isnan(zp_neg) or np.isnan(zt_neg)) else float("nan"))
+        # 3D inter-body gap fusion & distant (>7-cell) false-positive fraction
+        gap_i = gap_m[i, 0]
+        out["gap_leak"].append(float(pa[gap_i].mean()) / a if gap_i.any() else float("nan"))
+        pa_sum = float(pa.sum())
+        out["far_fp_frac"].append(float(pa[~d7_m[i, 0]].sum()) / pa_sum if pa_sum > 1e-12 else 0.0)
+        out["keel_mass_ratio"].append(keel_i)
         t_mass = float(ta.sum()) + 1e-12
         out["amp_ratio"].append(float((p * torch.sign(t))[body].sum()) / t_mass)
         pp, np_ = pos_p[i, 0], neg_p[i, 0]
@@ -234,10 +291,14 @@ def compute_metrics(pred, truth, d_clean, z_obs, forward_op, dz=50.0, unit_id=No
         if maf_m.any():
             out["mafic_recall"].append(float(hit_same[maf_m].float().mean()))
 
-    return {
-        k: (float(np.mean(valid)) if (valid := [x for x in v if not np.isnan(x)]) else float("nan"))
-        for k, v in out.items()
-    }
+    means, counts = {}, {}
+    for k, v in out.items():
+        valid = [x for x in v if not np.isnan(x)]
+        means[k] = float(np.mean(valid)) if valid else float("nan")
+        counts[k] = len(valid)
+    if return_counts:
+        return means, counts
+    return means
 
 
 def compute_selection_score(metrics: dict, bucket_metrics: dict | None = None) -> float:
@@ -269,7 +330,7 @@ def compute_calibration_metrics(pred, truth, log_var, terrain=None, dz=50.0, log
     boundaries), and ``fg_1sig_cov`` (fraction of true body voxels with ``|err| <= sigma``).
     """
     if log_var is None:
-        return {"unc_spearman": float("nan"), "aurc": float("nan"),
+        return {"unc_spearman": float("nan"), "unc_spearman_d3": float("nan"), "aurc": float("nan"),
                 "bd_sig_err_ratio": float("nan"), "fg_1sig_cov": float("nan")}
     sigma = torch.exp(0.5 * log_var.clamp(float(log_var_range[0]), float(log_var_range[1])))
     err = (pred - truth).abs()
@@ -284,7 +345,7 @@ def compute_calibration_metrics(pred, truth, log_var, terrain=None, dz=50.0, log
     s_sub = sigma[sub_mask]
     n_sub = int(e_sub.numel())
     if n_sub < 16:
-        return {"unc_spearman": float("nan"), "aurc": float("nan"),
+        return {"unc_spearman": float("nan"), "unc_spearman_d3": float("nan"), "aurc": float("nan"),
                 "bd_sig_err_ratio": float("nan"), "fg_1sig_cov": float("nan")}
 
     # Subsample deterministically if huge (>180k voxels) to keep sorting fast on CPU/MPS
@@ -299,12 +360,17 @@ def compute_calibration_metrics(pred, truth, log_var, terrain=None, dz=50.0, log
         r[order] = torch.arange(x.numel(), dtype=torch.float32)
         return r
 
-    re = _rank(e_s)
-    rs = _rank(s_s)
-    re_c = re - re.mean()
-    rs_c = rs - rs.mean()
-    den = torch.sqrt((re_c ** 2).sum() * (rs_c ** 2).sum()).clamp_min(1e-12)
-    unc_spearman = float((re_c * rs_c).sum() / den)
+    def _spearman(ea: torch.Tensor, sa: torch.Tensor) -> float:
+        if ea.numel() < 16:
+            return float("nan")
+        ra = _rank(ea)
+        rb = _rank(sa)
+        ra_c = ra - ra.mean()
+        rb_c = rb - rb.mean()
+        d_val = torch.sqrt((ra_c ** 2).sum() * (rb_c ** 2).sum()).clamp_min(1e-12)
+        return float((ra_c * rb_c).sum() / d_val)
+
+    unc_spearman = _spearman(e_s, s_s)
 
     # AURC: cumulative mean L1 risk ordered from most confident (smallest sigma) to least confident
     conf_order = torch.argsort(s_s)
@@ -312,11 +378,18 @@ def compute_calibration_metrics(pred, truth, log_var, terrain=None, dz=50.0, log
     cum_mean = torch.cumsum(e_sorted, dim=0) / torch.arange(1, e_sorted.numel() + 1, dtype=torch.float32)
     aurc = float(cum_mean.mean())
 
-    # 1-cell body boundary calibration ratio sigma / |err|
+    # Active-zone (d3) Spearman + 1-cell body boundary calibration ratio sigma / |err|
     fg = truth != 0
+    unc_spearman_d3 = float("nan")
     if fg.any():
         fg_1sig_cov = float((err[fg] <= sigma[fg]).float().mean())
         fg_f = fg.float()
+        d3_sub = (_dilate3d(fg_f, 3) > 0.5) & sub_mask
+        if int(d3_sub.sum().item()) >= 16:
+            ed3 = err[d3_sub].detach().cpu().float()
+            sd3 = sigma[d3_sub].detach().cpu().float()
+            st_d3 = max(1, ed3.numel() // 150000)
+            unc_spearman_d3 = _spearman(ed3[::st_d3], sd3[::st_d3])
         fg_dil = F.max_pool3d(fg_f, kernel_size=3, stride=1, padding=1) > 0.5
         fg_ero = (-F.max_pool3d(-fg_f, kernel_size=3, stride=1, padding=1)) > 0.5
         bd = (fg_dil ^ fg_ero) & sub_mask
@@ -332,6 +405,7 @@ def compute_calibration_metrics(pred, truth, log_var, terrain=None, dz=50.0, log
 
     return {
         "unc_spearman": unc_spearman,
+        "unc_spearman_d3": unc_spearman_d3,
         "aurc": aurc,
         "bd_sig_err_ratio": bd_sig_err_ratio,
         "fg_1sig_cov": fg_1sig_cov,
@@ -474,6 +548,7 @@ def make_v6_val_buckets(
     aspect_ratios=None,
     chunk_size: int = 8,
     in_channels: int = 5,
+    v10_physics: bool = False,
 ):
     """Build 4 stratified v6/v7 validation buckets matching primary ground + large + airborne + multi-aspect:
 
@@ -516,9 +591,14 @@ def make_v6_val_buckets(
 
     out = {}
     for name, s_off, r_tuple, o_map, c_map, f_idx, d_kw, s_kw in specs:
+        d_kw_eff = dict(d_kw)
+        s_kw_eff = dict(s_kw)
+        if v10_physics:
+            d_kw_eff["v10_physics"] = True
+            s_kw_eff["v10_physics"] = True
         out[name] = _build_v6_bucket_chunks(
             n_per_bucket, seed + s_off, device, grid, o_map, c_map,
-            r_tuple, f_idx, d_kw, s_kw, chunk_size=chunk_size,
+            r_tuple, f_idx, d_kw_eff, s_kw_eff, chunk_size=chunk_size,
             in_channels=in_channels,
         )
     return out
@@ -659,10 +739,11 @@ def _infer_eval_model_cfg(model, clearance_clamp=None):
     model_variant = str(getattr(model, "variant", "") or "").lower()
     model_in_ch = getattr(model, "in_channels", None)
     is_v7 = (
-        model_variant in ("v7", "v8", "v9", "v9.1")
+        model_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
         or "V7" in type(model).__name__
         or "V8" in type(model).__name__
         or "V9" in type(model).__name__
+        or "V11" in type(model).__name__
         or (model_in_ch is not None and int(model_in_ch) >= 6)
     )
     is_v6 = (
@@ -870,11 +951,15 @@ def main():
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--hard-prob", type=float, default=0.0, help="fraction of harder/larger scenes in evaluation [0-1]")
     ap.add_argument("--v6-buckets", action="store_true", help="evaluate all 4 v6 stratified validation buckets")
+    ap.add_argument("--v10-physics", action="store_true",
+                    help="enable v10/v11 physics (salt_dome, correlated noise, quadratic bowl drift) in 4-bucket eval")
     ap.add_argument("--export-examples", type=str, default="", help="save 16-sample dashboard Truth/Pred X-Z figure to PNG")
     ap.add_argument("--export-vol3d", type=str, default="", help="write 3D volume sidecar files (.json/.js) to directory for dashboard 3D mode")
     ap.add_argument("--samples-per-category", type=int, default=1, help="samples per category in showcase (default 1, e.g. 8 for full web demo)")
     ap.add_argument("--random-val", action="store_true", help="use random validation data for demo examples")
     ap.add_argument("--showcase-only", action="store_true", help="omit standard/base set and export only category showcase")
+    ap.add_argument("--fgn-k", type=int, default=1,
+                    help="v11 FGN ensemble draws per scene (1 = deterministic z=0; >=2 = ensemble mean + Fair CRPS + spread)")
     default_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--device", default=default_dev)
     args = ap.parse_args()
@@ -887,8 +972,8 @@ def main():
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
     model.load_state_dict(ck["model_state_dict"])
     model.to(args.device).eval()
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1")
-    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
     h_min = -220.0 if is_v6_family else -85.0
     op = TerrainGravityOperator(*grid, h_min=h_min).to(args.device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_family else 4.0
@@ -918,27 +1003,103 @@ def main():
         }
         buckets = make_v6_val_buckets(
             n_pb, args.seed, op, op_bank, args.device, grid,
-            subvox_cap_bank=cap_bank, in_channels=in_ch,
+            subvox_cap_bank=cap_bank, in_channels=in_ch, v10_physics=bool(args.v10_physics),
         )
+        use_fgn_eval = int(args.fgn_k) >= 2 and hasattr(model, "forward_ensemble")
+        fgn_crit = None
+        if use_fgn_eval:
+            from losses import CompoundInversionLoss
+            fgn_crit = CompoundInversionLoss()
         with torch.no_grad():
+            chunk_idx = 0
             for bname, chunks in buckets.items():
                 agg = {}
-                tot_n = 0
+                w_agg = {}
                 for ch in chunks:
-                    out = model(ch["x"], return_aux=True)
-                    pred, aux = (out[0], out[1]) if isinstance(out, tuple) else (out, {})
-                    met = compute_metrics(
-                        pred, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
-                        unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
-                    )
-                    cal = compute_calibration_metrics(pred, ch["truth"], aux.get("log_var"), terrain=ch["terrain"], dz=ch["dz"])
-                    met.update(cal)
+                    chunk_idx += 1
                     n_c = ch["truth"].shape[0]
+                    if use_fgn_eval:
+                        k_eval = int(args.fgn_k)
+                        gen = torch.Generator(device="cpu").manual_seed(9024 + args.seed + chunk_idx)
+                        fgn_dim = int(getattr(model, "fgn_dim", 32))
+                        z_eval = torch.randn((n_c * k_eval, fgn_dim), generator=gen).to(
+                            device=ch["x"].device, dtype=ch["x"].dtype,
+                        )
+                        v_bs = max(1, 4 // k_eval)
+                        if n_c <= v_bs:
+                            preds_k, aux_k = model.forward_ensemble(
+                                ch["x"], k=k_eval, return_aux=True, z_noise=z_eval,
+                            )
+                        else:
+                            pk_parts, ak_parts = [], []
+                            for vi in range(0, n_c, v_bs):
+                                vj = min(n_c, vi + v_bs)
+                                pk_i, ak_i = model.forward_ensemble(
+                                    ch["x"][vi:vj], k=k_eval, return_aux=True,
+                                    z_noise=z_eval[vi * k_eval:vj * k_eval],
+                                )
+                                pk_parts.append(pk_i)
+                                if ak_i is not None:
+                                    ak_parts.append(ak_i)
+                            preds_k = torch.cat(pk_parts, dim=1)
+                            if ak_parts:
+                                aux_k = {}
+                                for ak_key, ak_v0 in ak_parts[0].items():
+                                    if isinstance(ak_v0, torch.Tensor):
+                                        aux_k[ak_key] = torch.cat([d_i[ak_key] for d_i in ak_parts], dim=0)
+                                    else:
+                                        aux_k[ak_key] = ak_v0
+                            else:
+                                aux_k = None
+                        pred = preds_k.mean(dim=0)
+                        log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
+                        met, met_cnt = compute_metrics(
+                            pred, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                            unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                            return_counts=True,
+                        )
+                        sub_m = aux_k["mask"][::int(args.fgn_k)] if (aux_k is not None and "mask" in aux_k) else None
+                        occ_k = (
+                            aux_k["occ"].reshape(n_c, int(args.fgn_k), *aux_k["occ"].shape[1:]).permute(1, 0, 2, 3, 4, 5).contiguous()
+                            if (aux_k is not None and aux_k.get("occ") is not None) else None
+                        )
+                        l_crps, sprd = fgn_crit.compute_fair_crps_loss(
+                            preds_k, ch["truth"], sub_mask=sub_m, unit_id=ch["unit_id"], occ_k=occ_k,
+                        )
+                        met["fair_crps"] = float(l_crps.item())
+                        met["ens_spread"] = float(sprd.item())
+                        mem_halos = []
+                        for kk in range(int(args.fgn_k)):
+                            m_kk = compute_metrics(
+                                preds_k[kk], ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                                unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                            )
+                            if not np.isnan(m_kk.get("halo_opp", float("nan"))):
+                                mem_halos.append(float(m_kk["halo_opp"]))
+                        if mem_halos:
+                            met["member_halo_opp"] = float(sum(mem_halos) / len(mem_halos))
+                        cal = compute_calibration_metrics(
+                            pred, ch["truth"], log_var_eval, terrain=ch["terrain"], dz=ch["dz"],
+                        )
+                    else:
+                        out = model(ch["x"], return_aux=True)
+                        pred, aux = (out[0], out[1]) if isinstance(out, tuple) else (out, {})
+                        met, met_cnt = compute_metrics(
+                            pred, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                            unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                            return_counts=True,
+                        )
+                        cal = compute_calibration_metrics(pred, ch["truth"], aux.get("log_var"), terrain=ch["terrain"], dz=ch["dz"])
+                    met.update(cal)
                     for k, v in met.items():
                         if not np.isnan(v):
-                            agg[k] = agg.get(k, 0.0) + v * n_c
-                    tot_n += n_c
-                line = " | ".join(f"{k}={agg[k] / tot_n:.4f}" for k in sorted(agg))
+                            w_k = met_cnt.get(k, n_c)
+                            if w_k > 0:
+                                agg[k] = agg.get(k, 0.0) + v * w_k
+                                w_agg[k] = w_agg.get(k, 0) + w_k
+                line = " | ".join(
+                    f"{k}={agg[k] / w_agg[k]:.4f}" for k in sorted(agg) if w_agg.get(k, 0) > 0
+                )
                 print(f"[{bname}] {line}")
         return
     x, truth, clean, z_obs = make_fixed_set(

@@ -12,6 +12,7 @@ Validation uses a FIXED seeded set; the best checkpoint is chosen by the validat
 """
 
 import argparse
+import gc
 import inspect
 import math
 import os
@@ -80,6 +81,18 @@ try:
 except ImportError:
     V9_1_SIZE_PRESETS = None
 try:
+    from model_swin3d import V9_2_SIZE_PRESETS
+except ImportError:
+    V9_2_SIZE_PRESETS = None
+try:
+    from model_swin3d import V11_SIZE_PRESETS
+except ImportError:
+    V11_SIZE_PRESETS = None
+try:
+    from model_swin3d import V11_1_SIZE_PRESETS
+except ImportError:
+    V11_1_SIZE_PRESETS = None
+try:
     from model_swin3d import PotentialFieldTransformer3DV7
 except ImportError:
     PotentialFieldTransformer3DV7 = None
@@ -87,6 +100,10 @@ try:
     from model_swin3d import PotentialFieldTransformer3DV9
 except ImportError:
     PotentialFieldTransformer3DV9 = None
+try:
+    from model_swin3d import PotentialFieldTransformer3DV11
+except ImportError:
+    PotentialFieldTransformer3DV11 = None
 from dashboard import TrainingMonitor
 
 ARCH_BY_VARIANT = {
@@ -108,6 +125,12 @@ if V9_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9"] = dict(V9_SIZE_PRESETS["base"])
 if V9_1_SIZE_PRESETS is not None:
     ARCH_BY_VARIANT["v9.1"] = dict(V9_1_SIZE_PRESETS["base"])
+if V9_2_SIZE_PRESETS is not None:
+    ARCH_BY_VARIANT["v9.2"] = dict(V9_2_SIZE_PRESETS["base"])
+if V11_SIZE_PRESETS is not None:
+    ARCH_BY_VARIANT["v11"] = dict(V11_SIZE_PRESETS["base"])
+if V11_1_SIZE_PRESETS is not None:
+    ARCH_BY_VARIANT["v11.1"] = dict(V11_1_SIZE_PRESETS["base"])
 ARCH = ARCH_BY_VARIANT["v5"]
 
 V6_BUCKET_WEIGHTS = {
@@ -119,28 +142,33 @@ V6_BUCKET_WEIGHTS = {
 
 
 class BatchAspectOperator:
-    """Dispatches forward modeling across per-sample cell aspect ratios inside a batch."""
+    """Dispatches forward modeling across per-sample cell aspect ratios inside a batch (zero GPU->CPU sync)."""
 
     def __init__(self, op_bank, canonical_op):
         self.op_bank = list(op_bank)
         self.canonical_op = canonical_op
         self.aspect_indices = None
+        self.last_max_unit_id = None
 
     def __call__(self, rho, z_obs, level_stride=1):
         idx = self.aspect_indices
         if idx is None:
             return self.canonical_op(rho, z_obs, level_stride=level_stride)
-        if (idx == idx[0]).all():
-            return self.op_bank[int(idx[0].item())](rho, z_obs, level_stride=level_stride)
+        idx_list = list(idx) if isinstance(idx, (list, tuple)) else idx.detach().cpu().tolist()
+        if not idx_list:
+            return self.canonical_op(rho, z_obs, level_stride=level_stride)
+        if all(v == idx_list[0] for v in idx_list):
+            return self.op_bank[int(idx_list[0])](rho, z_obs, level_stride=level_stride)
         out = torch.empty(
             (rho.shape[0], 1, rho.shape[3], rho.shape[4]),
             device=rho.device,
             dtype=rho.dtype,
         )
         for ai, op_i in enumerate(self.op_bank):
-            m = idx == ai
-            if m.any():
-                out[m] = op_i(rho[m], z_obs[m], level_stride=level_stride)
+            pos = [j for j, v in enumerate(idx_list) if int(v) == ai]
+            if pos:
+                sel = torch.tensor(pos, device=rho.device, dtype=torch.long)
+                out[sel] = op_i(rho[sel], z_obs[sel], level_stride=level_stride)
         return out
 
 
@@ -246,26 +274,41 @@ def compute_v6_curriculum(epoch: int, curriculum_epochs: int, hard_prob: float, 
     }
 
 
-def _call_crit(crit, pred, truth, clean, z_obs, aux=None, unit_id=None):
-    """Call ``CompoundInversionLoss`` passing ``unit_id`` when supported by ``crit.forward``."""
-    params = inspect.signature(crit.forward).parameters
+def _call_crit(crit, pred, truth, clean, z_obs, aux=None, unit_id=None,
+               max_unit_id: int | None = None, stats_as_tensors: bool = False):
+    """Call ``CompoundInversionLoss`` passing optional zero-sync kwargs when supported."""
+    params = getattr(crit, "_cached_fwd_params", None)
+    if params is None:
+        params = set(inspect.signature(crit.forward).parameters.keys())
+        try:
+            crit._cached_fwd_params = params
+        except Exception:
+            pass
+    kw = {"aux": aux}
     if unit_id is not None and "unit_id" in params:
-        return crit(pred, truth, clean, z_obs, aux=aux, unit_id=unit_id)
-    return crit(pred, truth, clean, z_obs, aux=aux)
+        kw["unit_id"] = unit_id
+    if max_unit_id is not None and "max_unit_id" in params:
+        kw["max_unit_id"] = max_unit_id
+    if stats_as_tensors and "stats_as_tensors" in params:
+        kw["stats_as_tensors"] = True
+    return crit(pred, truth, clean, z_obs, **kw)
 
 
 @torch.no_grad()
 def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
                      dropout_prob: float, sim_kwargs: dict | None = None,
-                     use_v7_input: bool = False, in_channels: int = 5):
-    """Simulate v6/v7 physics + D4 augment (with 2D clearance & unit_id) + build 5-ch or 6-ch input."""
+                     use_v7_input: bool = False, in_channels: int = 5,
+                     v10_physics: bool = False):
+    """Simulate v6/v7/v9.2 physics + D4 augment (with 2D clearance & unit_id) + build 5-ch or 6-ch input."""
     rho, uid, t, clr, nf, _, asp_idx = batch
+    # Compute integer aspect list and max unit_id on CPU BEFORE .to(dev) -> zero MPS->CPU sync stalls!
+    asp_idx_list = [int(i) for i in asp_idx.detach().cpu().tolist()]
+    batch_op.last_max_unit_id = min(16, int(uid.detach().cpu().amax().item()))
     rho = rho.to(dev)
     uid = uid.to(dev)
     t = t.to(dev)
     clr = clr.to(dev)
     nf = nf.to(dev)
-    asp_idx = asp_idx.to(dev)
     b, _, _, nx, ny = rho.shape
     obs = torch.empty((b, 1, nx, ny), device=dev, dtype=rho.dtype)
     clean = torch.empty((b, 1, nx, ny), device=dev, dtype=rho.dtype)
@@ -275,28 +318,29 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
     dmodes = ["raw"] * b if want_v7 else None
     kw = dict(sim_kwargs or {})
     for ai, op_i in enumerate(op_bank):
-        m_a = asp_idx == ai
-        if m_a.any():
+        pos = [j for j, v in enumerate(asp_idx_list) if v == ai]
+        if pos:
+            sel = torch.tensor(pos, device=dev, dtype=torch.long)
             cap_i = None if subvox_cap_bank is None else subvox_cap_bank[ai]
             if want_v7:
                 o_a, c_a, z_a, v_a, dm_a = simulate_batch(
-                    op_i, rho[m_a], t[m_a], clr[m_a], nf[m_a],
+                    op_i, rho[sel], t[sel], clr[sel], nf[sel],
                     dropout_prob=dropout_prob, return_mask=True, v6_physics=True,
-                    subvox_cap_op=cap_i, return_detrend_modes=True, **kw,
+                    subvox_cap_op=cap_i, return_detrend_modes=True, v10_physics=v10_physics, **kw,
                 )
-                for src_idx, dst_idx in enumerate(torch.nonzero(m_a, as_tuple=False).flatten().tolist()):
+                for src_idx, dst_idx in enumerate(pos):
                     dmodes[dst_idx] = dm_a[src_idx]
             else:
                 o_a, c_a, z_a, v_a = simulate_batch(
-                    op_i, rho[m_a], t[m_a], clr[m_a], nf[m_a],
+                    op_i, rho[sel], t[sel], clr[sel], nf[sel],
                     dropout_prob=dropout_prob, return_mask=True, v6_physics=True,
                     subvox_cap_op=cap_i, **kw,
                 )
-            obs[m_a], clean[m_a], z_obs[m_a], vm[m_a] = o_a, c_a, z_a, v_a
+            obs[sel], clean[sel], z_obs[sel], vm[sel] = o_a, c_a, z_a, v_a
     rho, t, obs, clean, z_obs, vm, clr, uid = augment_d4(
         rho, t, obs, clean, z_obs, valid_mask=vm, clearance=clr, unit_id=uid,
     )
-    asp_vals = torch.tensor([asp_list[int(i)] for i in asp_idx.tolist()], device=dev, dtype=rho.dtype)
+    asp_vals = torch.tensor([asp_list[i] for i in asp_idx_list], device=dev, dtype=rho.dtype)
     depth_totals = (rho.shape[2] * CELL) * asp_vals.view(b, 1, 1)
     if want_v7:
         x = build_v7_input(
@@ -305,12 +349,12 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
         )
     else:
         x = build_v6_input(obs, t, depth_totals, valid_mask=vm, aspect=asp_vals, clearance=clr)
-    batch_op.aspect_indices = asp_idx
+    batch_op.aspect_indices = asp_idx_list
     return x, rho, uid, clean, z_obs
 
 
 _LOSS_COMP_NAMES = (
-    "sup", "data", "cls", "coherence", "edt", "coarse",
+    "sup", "data", "cls", "coherence", "keel", "denoise", "crps", "edt", "coarse",
     "tier", "rho_init", "nll", "peak_amp", "focus", "iter_data",
 )
 
@@ -342,15 +386,19 @@ def _merge_bucket_metrics(bucket_metrics: dict, weights: dict):
 @torch.no_grad()
 def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit,
                         batch_op, canonical_op, showcase_tuple=None, weights=None,
-                        force_v3_loss: bool = False):
+                        force_v3_loss: bool = False, fgn_val_k: int = 1,
+                        lambda_crps: float = 0.0, crps_sup_scale: float = 0.50,
+                        member_target_scale: float = 0.25):
     """Evaluate all 4 stratified v6 buckets cleanly and return composite loss/metrics & monitor tensors."""
     eval_model.eval()
     w_map = dict(V6_BUCKET_WEIGHTS if weights is None else weights)
     orig_canon = batch_op.canonical_op
     orig_idx = batch_op.aspect_indices
+    use_fgn_val = (int(fgn_val_k) >= 2) and hasattr(eval_model, "forward_ensemble")
     bucket_losses, bucket_metrics = {}, {}
     bucket_preds = {}
     try:
+        chunk_counter = 0
         for bname, chunks in buckets.items():
             tot_n = 0
             loss_sum = 0.0
@@ -359,36 +407,104 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
             seen_keys = set()
             b_preds = []
             for ch in chunks:
+                chunk_counter += 1
                 batch_op.aspect_indices = None
                 batch_op.canonical_op = ch["op"]
-                p_c, a_c = forward_with_aux(eval_model, ch["x"])
-                if a_c is None and force_v3_loss:
-                    a_c = {}
-                if force_v3_loss and a_c is not None:
-                    a_c["use_v3_loss"] = True
-                b_preds.append(p_c)
-                closs, cstats = _call_crit(
-                    crit, p_c, ch["truth"], ch["clean"], ch["z_obs"], aux=a_c, unit_id=ch["unit_id"],
-                )
                 n_c = ch["truth"].shape[0]
+                if use_fgn_val:
+                    k_val = int(fgn_val_k)
+                    gen = torch.Generator(device="cpu").manual_seed(9024 + chunk_counter)
+                    fgn_dim = int(getattr(eval_model, "fgn_dim", 32))
+                    z_val = torch.randn((n_c * k_val, fgn_dim), generator=gen).to(
+                        device=ch["x"].device, dtype=ch["x"].dtype,
+                    )
+                    # Micro-batch FGN validation so at most <=4 3D draws live on MPS at once
+                    v_bs = max(1, 4 // k_val)
+                    if n_c <= v_bs:
+                        preds_k, a_k = eval_model.forward_ensemble(
+                            ch["x"], k=k_val, return_aux=True, z_noise=z_val,
+                        )
+                    else:
+                        pk_parts, ak_parts = [], []
+                        for vi in range(0, n_c, v_bs):
+                            vj = min(n_c, vi + v_bs)
+                            pk_i, ak_i = eval_model.forward_ensemble(
+                                ch["x"][vi:vj], k=k_val, return_aux=True,
+                                z_noise=z_val[vi * k_val:vj * k_val],
+                            )
+                            pk_parts.append(pk_i)
+                            if ak_i is not None:
+                                ak_parts.append(ak_i)
+                        preds_k = torch.cat(pk_parts, dim=1)
+                        if ak_parts:
+                            a_k = {}
+                            for ak_key, ak_v0 in ak_parts[0].items():
+                                if isinstance(ak_v0, torch.Tensor):
+                                    a_k[ak_key] = torch.cat([d_i[ak_key] for d_i in ak_parts], dim=0)
+                                else:
+                                    a_k[ak_key] = ak_v0
+                        else:
+                            a_k = None
+                    if force_v3_loss and a_k is not None:
+                        a_k["use_v3_loss"] = True
+                    p_c = preds_k.mean(dim=0)
+                    b_preds.append(p_c)
+                    closs, cstats = crit.forward_fgn_ensemble(
+                        preds_k, ch["truth"], d_clean=ch["clean"], z_obs=ch["z_obs"],
+                        aux_k=a_k, unit_id=ch["unit_id"],
+                        lambda_crps=float(lambda_crps), pointwise_scale=float(crps_sup_scale),
+                        member_target_scale=float(member_target_scale),
+                    )
+                    log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
+                    # Monitor per-member opposite-sign halo to guarantee sharp, halo-free draws
+                    mem_halos = []
+                    for kk in range(int(fgn_val_k)):
+                        m_kk = compute_metrics(
+                            preds_k[kk], ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
+                            unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                        )
+                        if not np.isnan(m_kk.get("halo_opp", float("nan"))):
+                            mem_halos.append(float(m_kk["halo_opp"]))
+                else:
+                    p_c, a_c = forward_with_aux(eval_model, ch["x"])
+                    if a_c is None and force_v3_loss:
+                        a_c = {}
+                    if force_v3_loss and a_c is not None:
+                        a_c["use_v3_loss"] = True
+                    b_preds.append(p_c)
+                    closs, cstats = _call_crit(
+                        crit, p_c, ch["truth"], ch["clean"], ch["z_obs"], aux=a_c, unit_id=ch["unit_id"],
+                    )
+                    log_var_eval = None if a_c is None else a_c.get("log_var")
+                    mem_halos = None
+
                 loss_sum += float(closs) * n_c
-                met = compute_metrics(
+                met, met_cnt = compute_metrics(
                     p_c, ch["truth"], ch["clean"], ch["z_obs"], ch["op"], ch["dz"],
                     unit_id=ch["unit_id"], detrend_modes=ch.get("detrend_modes"),
+                    return_counts=True,
                 )
                 if cstats.get("loss_coherence", 0.0) > 0.0:
                     met["val_coherence"] = float(cstats["loss_coherence"])
+                if "loss_crps" in cstats:
+                    met["val_crps"] = float(cstats["loss_crps"])
+                if "ens_spread" in cstats:
+                    met["ens_spread"] = float(cstats["ens_spread"])
+                if mem_halos:
+                    met["member_halo_opp"] = float(sum(mem_halos) / len(mem_halos))
                 _record_loss_components(met, cstats, "val_")
                 cal = compute_calibration_metrics(
-                    p_c, ch["truth"], None if a_c is None else a_c.get("log_var"),
+                    p_c, ch["truth"], log_var_eval,
                     terrain=ch["terrain"], dz=ch["dz"],
                 )
                 met.update(cal)
                 seen_keys.update(met.keys())
                 for mk, mv in met.items():
                     if not np.isnan(mv):
-                        agg_m[mk] = agg_m.get(mk, 0.0) + mv * n_c
-                        weight_m[mk] = weight_m.get(mk, 0) + n_c
+                        w_k = met_cnt.get(mk, n_c)
+                        if w_k > 0:
+                            agg_m[mk] = agg_m.get(mk, 0.0) + mv * w_k
+                            weight_m[mk] = weight_m.get(mk, 0) + w_k
                 tot_n += n_c
             bucket_losses[bname] = loss_sum / max(1, tot_n)
             bucket_metrics[bname] = {
@@ -400,7 +516,25 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
         show_part = None
         if showcase_tuple is not None:
             sx, st, sc, sz, _ = showcase_tuple
-            sp, _ = forward_with_aux(eval_model, sx)
+            # Micro-chunk showcase so validation never spikes MPS buffer pools (e.g. B=8 or B*K=32)
+            s_bs = min(4, max(1, 4 // max(1, int(fgn_val_k)))) if use_fgn_val else min(4, int(sx.shape[0]))
+            if use_fgn_val:
+                gen_s = torch.Generator(device="cpu").manual_seed(9999)
+                fgn_dim = int(getattr(eval_model, "fgn_dim", 32))
+                z_s = torch.randn((sx.shape[0] * int(fgn_val_k), fgn_dim), generator=gen_s).to(
+                    device=sx.device, dtype=sx.dtype,
+                )
+                sp_parts = []
+                for si in range(0, sx.shape[0], s_bs):
+                    sj = min(sx.shape[0], si + s_bs)
+                    z_sub = z_s[si * int(fgn_val_k):sj * int(fgn_val_k)]
+                    sp_parts.append(
+                        eval_model.forward_ensemble(sx[si:sj], k=int(fgn_val_k), return_aux=False, z_noise=z_sub).mean(dim=0)
+                    )
+                sp = torch.cat(sp_parts, dim=0)
+            else:
+                sp_parts = [forward_with_aux(eval_model, sx[si:si + s_bs])[0] for si in range(0, sx.shape[0], s_bs)]
+                sp = torch.cat(sp_parts, dim=0)
             show_part = (sx[:, :2], st, sp, sc, sz)
     finally:
         batch_op.canonical_op = orig_canon
@@ -462,8 +596,11 @@ def _load_ckpt_weights_compat(target_model: torch.nn.Module, state_dict: dict, s
 def parse_args():
     p = argparse.ArgumentParser(description="Train the 3D gravity-inversion transformer")
     p.add_argument("--epochs", type=int, default=20)
-    p.add_argument("--steps", type=int, default=200, help="optimizer steps per epoch")
+    p.add_argument("--steps", type=int, default=200,
+                   help="micro-batches per epoch (optimizer steps = ceil(steps / grad-accum))")
     p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=1,
+                   help="gradient accumulation micro-steps per optimizer update")
     p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--n-val", type=int, default=64)
     p.add_argument("--hard-prob", type=float, default=0.50,
@@ -475,7 +612,25 @@ def parse_args():
     p.add_argument("--lambda-ms", type=float, default=0.05)
     p.add_argument("--lambda-cls", type=float, default=0.25, help="lithology cross-entropy weight")
     p.add_argument("--lambda-coherence", type=float, default=None,
-                   help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1, 0.0 otherwise)")
+                   help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1/v9.2, 0.0 otherwise)")
+    p.add_argument("--lambda-keel", type=float, default=None,
+                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.07 for v11, 0.12 for v9.2, 0.0 otherwise)")
+    p.add_argument("--lambda-denoise", type=float, default=None,
+                   help="affine-detrend-invariant dual 2D denoiser loss weight (default: 0.18 for v9.2/v11, 0.0 otherwise)")
+    p.add_argument("--fgn-k", type=int, default=1,
+                   help="v11 Phase-2 FGN ensemble draws per scene (1 = Phase-1 deterministic; e.g. 4 for Phase-2 Fair CRPS)")
+    p.add_argument("--fgn-val-k", type=int, default=None,
+                   help="v11 validation ensemble draws when --fgn-k >= 2 (default: same as --fgn-k; 1 validates deterministic z=0)")
+    p.add_argument("--lambda-crps", type=float, default=None,
+                   help="v11 Phase-2 Fair CRPS loss weight (default: 1.0 when --fgn-k >= 2, else 0.0)")
+    p.add_argument("--crps-sup-scale", type=float, default=0.50,
+                   help="pointwise L1/L2 scale during Phase-2 CRPS fine-tuning so CRPS drives spread (default: 0.50)")
+    p.add_argument("--member-target-scale", type=float, default=0.25,
+                   help="per-member target-pinned geometry/class scale during Phase-2 CRPS fine-tuning (default: 0.25)")
+    p.add_argument("--fgn-lr-mult", type=float, default=1.0,
+                   help="LR multiplier for FGN noise heads (fgn_*) relative to backbone --lr during Phase-2 (default: 1.0)")
+    p.add_argument("--grad-clip", type=float, default=None,
+                   help="global L2 gradient clip norm (default: 1.5 for v11, 2.5 for v9.2, 1.0 otherwise)")
     p.add_argument("--depth-boost", type=float, default=0.5, help="depth sensitivity ramp in loss [0.0 = uniform]")
     p.add_argument("--ema-decay", type=float, default=None,
                    help="EMA decay for eval/best weights (default: 0.997 for v6/v7, 0.995 for v1-v5; 0 disables)")
@@ -486,13 +641,27 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+    p.add_argument("--variant", type=str, default="v5", choices=["v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
                    help="model architecture variant (default: v5)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
-                   help="v5/v6/v7 capacity tier: slim, base, heavy")
+                   help="v5/v6/v7/v9/v11/v11.1 capacity tier: slim, base, heavy")
+    p.add_argument("--no-pre-denoiser", action="store_true", help="v11/v11.1 ablation: disable front-end pre-denoiser before enc0")
+    p.add_argument("--no-dct-stem", action="store_true", help="v11/v11.1 ablation: disable static 2D-DCT harmonic continuation branch")
+    p.add_argument("--no-perceiver-lift", action="store_true", help="v11/v11.1 ablation: disable Perceiver 2D->3D cross-attention lifter")
+    p.add_argument("--no-stage1-cla", action="store_true", help="v11/v11.1 ablation: disable ArchesWeather Stage-1 vertical CLA")
+    p.add_argument("--no-stage1-pd2", action="store_true", help="v11/v11.1 ablation: disable Stage-1 2nd coarse primal-dual update")
+    p.add_argument("--use-l2-bp", action="store_true", help="v11.1 ablation: enable damped Li & Oldenburg L2-sensitivity backprojection channel")
+    p.add_argument("--no-eq-denoiser", action="store_true", help="v11.1 ablation: revert pre_denoiser to legacy CNN instead of Option C EqLayer")
+    p.add_argument("--no-s-eff", action="store_true", help="v11.1 ablation: disable ramp-invariant post-detrend s_eff feature in scale_mlp")
+    p.add_argument("--no-dct-taper", action="store_true", help="v11.1 ablation: disable 4-cell cosine edge taper on fine DCT band")
+    p.add_argument("--no-stage1-xy-attn", action="store_true", help="v11.1 ablation: disable Stage-1 32x32 local XY window attention")
+    p.add_argument("--no-spatial-fgn", action="store_true", help="v11.1 ablation: disable low-rank spatial FGN noise basis in Phase 2")
+    p.add_argument("--freeze-backbone-epochs", type=int, default=0,
+                   help="v11.1 warm-start: freeze backbone for first N epochs to warm up pre_denoiser cleanly")
     p.add_argument("--curriculum-epochs", type=int, default=25,
                    help="number of initial epochs to ramp difficulty & max clearance (0 disables)")
-    p.add_argument("--dropout", type=float, default=0.05, help="Dropout3d/MLP rate for v5/v6/v7")
+    p.add_argument("--dropout", type=float, default=None,
+                   help="Dropout3d/MLP rate for v5+ (default: 0.05; overrides checkpoint dropout when explicitly passed on --resume)")
     p.add_argument("--fault-prob", type=float, default=0.40, help="v5/v6/v7 dipping fault cut probability")
     p.add_argument("--dropout-prob", type=float, default=0.35, help="v5/v6/v7 missing-station infill prob")
     p.add_argument("--large-prob", type=float, default=LARGE_BODY_PROB_V6,
@@ -525,34 +694,69 @@ def main():
     grid = (NX, NY, NZ, CELL, CELL, CELL)
     depth_total = NZ * CELL
 
-    if args.variant == "v9.1":
+    eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
+    if args.variant in ("v11", "v11.1"):
+        presets_v11 = V11_1_SIZE_PRESETS if args.variant == "v11.1" else V11_SIZE_PRESETS
+        if presets_v11 is None:
+            raise RuntimeError(f"--variant {args.variant} requires V11/V11.1 presets in model_swin3d.py / model_v11.py")
+        arch = dict(presets_v11[args.model_size])
+        arch["dropout"] = eff_dropout
+        if args.no_pre_denoiser:
+            arch["use_pre_denoiser"] = False
+        if args.no_dct_stem:
+            arch["use_dct_stem"] = False
+        if args.no_perceiver_lift:
+            arch["use_perceiver_lift"] = False
+        if args.no_stage1_cla:
+            arch["use_stage1_cla"] = False
+        if args.no_stage1_pd2:
+            arch["use_stage1_pd2"] = False
+        if args.variant == "v11.1":
+            if args.use_l2_bp:
+                arch["use_l2_bp"] = True
+            if args.no_eq_denoiser:
+                arch["use_eq_denoiser"] = False
+            if args.no_s_eff:
+                arch["use_s_eff"] = False
+            if args.no_dct_taper:
+                arch["use_dct_taper"] = False
+            if args.no_stage1_xy_attn:
+                arch["use_stage1_xy_attn"] = False
+            if args.no_spatial_fgn:
+                arch["use_spatial_fgn"] = False
+    elif args.variant == "v9.2":
+        if V9_2_SIZE_PRESETS is None:
+            raise RuntimeError("--variant v9.2 requires V9_2_SIZE_PRESETS in model_swin3d.py")
+        arch = dict(V9_2_SIZE_PRESETS[args.model_size])
+        arch["dropout"] = eff_dropout
+    elif args.variant == "v9.1":
         if V9_1_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9.1 requires V9_1_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_1_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v9":
         if V9_SIZE_PRESETS is None:
             raise RuntimeError("--variant v9 requires V9_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V9_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v8":
         if V8_SIZE_PRESETS is None:
             raise RuntimeError("--variant v8 requires V8_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V8_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v7":
         if V7_SIZE_PRESETS is None:
             raise RuntimeError("--variant v7 requires V7_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V7_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v6":
         if V6_SIZE_PRESETS is None:
             raise RuntimeError("--variant v6 requires V6_SIZE_PRESETS in model_swin3d.py")
         arch = dict(V6_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     elif args.variant == "v5":
         arch = dict(V5_SIZE_PRESETS[args.model_size])
-        arch["dropout"] = float(args.dropout)
+        arch["dropout"] = eff_dropout
     else:
         arch = dict(ARCH_BY_VARIANT[args.variant])
     start_epoch, best, ck_resumed, migrating = 1, float("inf"), None, False
@@ -560,27 +764,48 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1") and ck_variant != args.variant:
+        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1") and ck_variant != args.variant:
             migrating = True
             print(
                 f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
                 f"(checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
             )
         else:
+            l2_bp_changed = (
+                args.variant == "v11.1"
+                and args.use_l2_bp
+                and not bool(ck_arch.get("use_l2_bp", False))
+            )
             arch = dict(ck_arch)
-            if "epoch" in ck_resumed:
-                start_epoch = ck_resumed["epoch"] + 1
-            if "val_loss" in ck_resumed:
-                best = ck_resumed["val_loss"]
-            print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
+            if args.dropout is not None and "dropout" in arch:
+                arch["dropout"] = float(args.dropout)
+            if l2_bp_changed:
+                arch["use_l2_bp"] = True
+                migrating = True
+                print(
+                    f"Warm-starting {args.variant} ({args.model_size}) with --use-l2-bp from {args.resume} "
+                    f"(checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
+                )
+            else:
+                if "epoch" in ck_resumed:
+                    start_epoch = ck_resumed["epoch"] + 1
+                if "val_loss" in ck_resumed:
+                    best = ck_resumed["val_loss"]
+                print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
-    is_v9 = variant in ("v9", "v9.1")
+    is_v11 = variant in ("v11", "v11.1")
+    is_v9_2 = variant in ("v9.2", "v11", "v11.1")
+    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v9.1", "v9", "v8", "v7", "v6", "v5")
+    is_v5_or_v6 = variant in ("v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    fgn_k = max(1, int(args.fgn_k)) if is_v11 else 1
+    fgn_val_k = (fgn_k if args.fgn_val_k is None else max(1, int(args.fgn_val_k))) if is_v11 else 1
+    eff_lambda_crps = (1.0 if fgn_k >= 2 else 0.0) if args.lambda_crps is None else float(args.lambda_crps)
+    grad_clip = (1.5 if is_v11 else (2.5 if is_v9_2 else 1.0)) if args.grad_clip is None else float(args.grad_clip)
     use_v6_data = is_v6 and (not args.v3_data)
     num_workers = (4 if use_v6_data else 0) if args.num_workers is None else int(args.num_workers)
     ema_decay = (0.997 if is_v6 else 0.995) if args.ema_decay is None else float(args.ema_decay)
@@ -626,6 +851,7 @@ def main():
         args.steps * args.batch_size, *grid, hard_prob=hard_prob,
         fault_prob=fault_prob, clearance_range=clear_rng, aspect_ratios=asp_list,
         v6_mode=use_v6_data, large_prob=large_prob, ground_prob=ground_prob,
+        v10_physics=is_v9_2,
     )
     loader = _build_train_loader(train_ds, args.batch_size, num_workers)
 
@@ -644,9 +870,10 @@ def main():
         n_per_bucket = max(8, eff_n_val // 4)
         op_bank_map = {i: o for i, o in enumerate(op_bank)}
         cap_bank_map = {i: c for i, c in enumerate(subvox_cap_bank)}
+        val_chunk_sz = min(8, max(4, int(args.batch_size)))
         v6_buckets = make_v6_val_buckets(
             n_per_bucket, 2024, op, op_bank_map, dev, grid,
-            subvox_cap_bank=cap_bank_map, aspect_ratios=asp_list, in_channels=val_ch,
+            subvox_cap_bank=cap_bank_map, aspect_ratios=asp_list, chunk_size=val_chunk_sz, in_channels=val_ch,
         )
         n_gc = min(4, v6_buckets["ground_clean"][0]["truth"].shape[0])
         n_hl = min(4, v6_buckets["ground_hard_large_detrend"][0]["truth"].shape[0])
@@ -682,32 +909,61 @@ def main():
     if ck_resumed is not None and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=not migrating)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
     curr_tag = f" | Curriculum epochs: {args.curriculum_epochs}" if (use_v6_data or is_v5) and args.curriculum_epochs > 0 else ""
+    fgn_lr_mult = max(0.1, float(args.fgn_lr_mult))
+    fgn_tag = (
+        f" | FGN Phase-2 (K={fgn_k}, valK={fgn_val_k}, crps={eff_lambda_crps:.2f}, "
+        f"supS={args.crps_sup_scale:.2f}, mtS={args.member_target_scale:.2f}"
+        + (f", fgnLR={fgn_lr_mult:.1f}x" if abs(fgn_lr_mult - 1.0) > 1e-6 else "")
+        + ")"
+        if is_v11 and fgn_k >= 2 else (" | FGN Phase-1 (deterministic z=0)" if is_v11 else "")
+    )
     print(f"Architecture: {variant}{size_tag} | "
-          f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M{curr_tag}")
+          f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M{curr_tag}{fgn_tag}")
     lambda_data = ((0.50 if is_v9 else (0.80 if is_v8 else 0.50)) if is_v6 else 0.25) if args.lambda_data is None else float(args.lambda_data)
     crit = CompoundInversionLoss(lambda_data=lambda_data, lambda_ms=args.lambda_ms,
                                  lambda_cls=args.lambda_cls, depth_boost=args.depth_boost,
                                  forward_op=batch_op, use_v6_losses=(is_v6 and (not is_v9) and (not args.v3_loss)),
-                                 lambda_coherence=args.lambda_coherence)
+                                 lambda_coherence=args.lambda_coherence,
+                                 lambda_keel=args.lambda_keel,
+                                 lambda_denoise=args.lambda_denoise,
+                                 lambda_crps=eff_lambda_crps)
 
     end_epoch = start_epoch + args.epochs - 1
-    total_steps = max(1, (end_epoch - start_epoch + 1) * args.steps)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    grad_accum = max(1, int(args.grad_accum))
+    opt_steps_per_ep = max(1, math.ceil(args.steps / grad_accum))
+    total_steps = max(1, (end_epoch - start_epoch + 1) * opt_steps_per_ep)
+    opt_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
+    freeze_bb_epochs = max(0, int(args.freeze_backbone_epochs))
+    bb_frozen_now = False
+    if is_v11 and abs(fgn_lr_mult - 1.0) > 1e-6:
+        bb_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("fgn_")]
+        fgn_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("fgn_")]
+        if fgn_params:
+            opt_groups = [
+                {"params": bb_params, "lr": args.lr, "lr_mult": 1.0},
+                {"params": fgn_params, "lr": args.lr * fgn_lr_mult, "lr_mult": fgn_lr_mult},
+            ]
+            opt = torch.optim.AdamW(opt_groups, lr=args.lr, weight_decay=1e-4)
+        else:
+            opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
+    else:
+        opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
     if ck_resumed is not None and not args.warm_restart and not migrating and "optimizer_state_dict" in ck_resumed:
         try:
             opt.load_state_dict(ck_resumed["optimizer_state_dict"])
             for pg in opt.param_groups:
-                pg["initial_lr"] = args.lr
+                pg["initial_lr"] = args.lr * float(pg.get("lr_mult", 1.0))
         except Exception:
             pass
     if is_v6:
         sched = build_resume_v6_scheduler(
-            opt, None if migrating else ck_resumed, start_epoch, end_epoch, args.steps, args.warmup_epochs,
+            opt, None if migrating else ck_resumed, start_epoch, end_epoch, opt_steps_per_ep, args.warmup_epochs,
             total_epochs=args.total_epochs, warm_restart=(args.warm_restart or migrating), min_lr_frac=0.02,
         )
     elif args.resume:
@@ -760,12 +1016,21 @@ def main():
         xs, ts, ps, cs, zs = zip(*parts)
         return tuple(torch.cat(seq, dim=0) for seq in (xs, ts, ps, cs, zs))
 
+    def _mps_empty_cache():
+        if str(dev).startswith("mps") and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+
     def validate():
+        _mps_empty_cache()
         if use_v6_data:
-            return validate_v6_buckets(
+            res = validate_v6_buckets(
                 eval_model, model, forward_with_aux, v6_buckets, crit,
                 batch_op, op, showcase_tuple=show_tuple, force_v3_loss=args.v3_loss,
+                fgn_val_k=fgn_val_k, lambda_crps=eff_lambda_crps, crps_sup_scale=float(args.crps_sup_scale),
+                member_target_scale=float(args.member_target_scale),
             )
+            _mps_empty_cache()
+            return res
         eval_model.eval()
         std_loss, std_m, std_pred = _eval_split(vx, vtrue, vclean, vz)
         with torch.no_grad():
@@ -809,7 +1074,9 @@ def main():
     if args.resume:
         init_vloss, *_ = validate()
         best_ckpt_exists = os.path.exists(os.path.join(args.save_dir, "best_swin3d.pt"))
-        if args.reset_best or not best_ckpt_exists:
+        if not best_ckpt_exists:
+            best = float("inf")
+        elif args.reset_best:
             best = init_vloss
         else:
             best = min(best, init_vloss)
@@ -828,6 +1095,24 @@ def main():
             print("Zero predictor (hard): " + " ".join(f"{k} {v:.3f}" for k, v in zero_h.items()))
 
     for epoch in range(start_epoch, end_epoch + 1):
+        want_bb_freeze = (
+            freeze_bb_epochs > 0
+            and epoch < start_epoch + freeze_bb_epochs
+            and hasattr(model, "pre_denoiser")
+            and fgn_k == 1
+        )
+        if want_bb_freeze and not bb_frozen_now:
+            for pname, p in model.named_parameters():
+                if pname in trainable_names:
+                    p.requires_grad_(pname.startswith("pre_denoiser."))
+            bb_frozen_now = True
+            print(f"Epoch {epoch}: backbone frozen for pre_denoiser warmup ({freeze_bb_epochs} ep)", flush=True)
+        elif not want_bb_freeze and bb_frozen_now:
+            for pname, p in model.named_parameters():
+                if pname in trainable_names:
+                    p.requires_grad_(True)
+            bb_frozen_now = False
+            print(f"Epoch {epoch}: unfroze full backbone after pre_denoiser warmup", flush=True)
         sim_kw = {}
         if use_v6_data:
             c_cfg = compute_v6_curriculum(
@@ -854,12 +1139,15 @@ def main():
         else:
             cur_do = do_prob
         t0, acc, n = time.time(), {}, 0
-        for batch in loader:
+        opt.zero_grad(set_to_none=True)
+        total_batches = len(loader)
+        for step_idx, batch in enumerate(loader, start=1):
             uid = None
             if use_v6_data:
                 x, rho, uid, clean, z_obs = prepare_v6_batch(
                     batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op, cur_do,
                     sim_kwargs=sim_kw, use_v7_input=is_v7, in_channels=val_ch,
+                    v10_physics=is_v9_2,
                 )
             elif is_v5:
                 rho, t, c, nf, _, asp_idx = batch
@@ -901,21 +1189,51 @@ def main():
                 else:
                     x = torch.cat([obs, terrain_channel(t, depth_total)], dim=1)
 
-            pred, aux = forward_with_aux(model, x)
-            if args.v3_loss:
-                if aux is None:
-                    aux = {}
-                aux["use_v3_loss"] = True
-            loss, m = _call_crit(crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            ema.update(model)
-            sched.step()
+            max_uid_step = getattr(batch_op, "last_max_unit_id", None) if use_v6_data else None
+            if is_v11 and fgn_k >= 2:
+                preds_k, aux_k = model.forward_ensemble(x, k=fgn_k, return_aux=True)
+                if args.v3_loss and aux_k is not None:
+                    aux_k["use_v3_loss"] = True
+                loss, m = crit.forward_fgn_ensemble(
+                    preds_k, rho, d_clean=clean, z_obs=z_obs, aux_k=aux_k, unit_id=uid,
+                    lambda_crps=eff_lambda_crps, pointwise_scale=float(args.crps_sup_scale),
+                    member_target_scale=float(args.member_target_scale),
+                    max_unit_id=max_uid_step, stats_as_tensors=True,
+                )
+            else:
+                pred, aux = forward_with_aux(model, x)
+                if args.v3_loss:
+                    if aux is None:
+                        aux = {}
+                    aux["use_v3_loss"] = True
+                loss, m = _call_crit(
+                    crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid,
+                    max_unit_id=max_uid_step, stats_as_tensors=True,
+                )
+            (loss / float(grad_accum)).backward()
+            loss = None
+            pred = aux = preds_k = aux_k = None
+            x = rho = clean = z_obs = uid = None
+            if (step_idx % grad_accum == 0) or (step_idx == total_batches):
+                torch.nn.utils.clip_grad_norm_(opt_params, grad_clip)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                ema.update(model)
+                sched.step()
             for k, v in m.items():
-                acc[k] = acc.get(k, 0.0) + v
+                acc[k] = (acc[k] + v) if k in acc else v
             n += 1
+            # Periodically flush fragmented MPS Metal cache buckets (e.g. variable u_max per batch)
+            if str(dev).startswith("mps") and step_idx % 50 == 0:
+                _mps_empty_cache()
+
+        # Single end-of-epoch GPU->CPU stats transfer (replaces ~13,600 per-step .item() MPS sync stalls)
+        if acc:
+            t_keys = [k for k, v in acc.items() if isinstance(v, torch.Tensor)]
+            if t_keys:
+                t_vals = torch.stack([acc[k].detach().float() for k in t_keys]).cpu().tolist()
+                for k, fv in zip(t_keys, t_vals):
+                    acc[k] = float(fv)
 
         if use_v6_data:
             vloss, vm, b_losses, b_metrics, mon_t = validate()
@@ -933,6 +1251,20 @@ def main():
                 f"sedR {vm.get('sediment_recall', float('nan')):.2f} mafR {vm.get('mafic_recall', float('nan')):.2f} | "
                 f"sp {vm.get('unc_spearman', float('nan')):.2f} aurc {vm.get('aurc', float('nan')):.3f} "
                 f"bd {vm.get('bd_sig_err_ratio', float('nan')):.2f})"
+                + (
+                    f" | sdz {vm.get('signed_centroid_dz', float('nan')):+.0f}m"
+                    f" ({vm.get('pos_centroid_dz', float('nan')):+.0f}/{vm.get('neg_centroid_dz', float('nan')):+.0f})"
+                    f" keel {vm.get('keel_mass_ratio', float('nan')):.2f}"
+                    f" gap {vm.get('gap_leak', float('nan')):.2f}"
+                    f" fp7 {vm.get('far_fp_frac', float('nan')):.3f}"
+                    if is_v9_2 else ""
+                )
+                + (
+                    f" | crps {vm.get('val_crps', float('nan')):.3f}"
+                    f" sprd {vm.get('ens_spread', float('nan')):.3f}"
+                    f" mHalo {vm.get('member_halo_opp', float('nan')):.4f}"
+                    if (is_v11 and fgn_val_k >= 2) else ""
+                )
             )
             print(msg, flush=True)
             ck = {
@@ -1006,6 +1338,8 @@ def main():
                 rec_mon["hard_iou"] = hard_m["iou"]
                 rec_mon["hard_dz"] = hard_m["centroid_dz"]
             monitor.update(rec_mon, *mon_t, sample_labels=mon_labels, is_best=is_best, detrend_modes=mon_detrend_modes)
+        gc.collect()
+        _mps_empty_cache()
     print(f"Done. Best val loss {best:.4f}. Checkpoint: {os.path.join(args.save_dir, 'best_swin3d.pt')}")
 
 

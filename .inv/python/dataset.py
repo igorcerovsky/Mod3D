@@ -86,6 +86,13 @@ V6_SCENE_TYPES = (
     "isolated",
 )
 
+# v10-only additions (v10_physics=True); v6-v9.1 scene sampling and RNG streams stay untouched.
+V10_SCENE_TYPES = V6_SCENE_TYPES + ("salt_dome",)
+SALT_DOME_PROB_V10 = 0.07                         # share of rooted salt-diapir scenes in v10 sampling
+RHO_SALT_MIN, RHO_SALT_MAX = -0.55, -0.40         # halite ~2.12-2.27 g/cm^3 vs 2.67 host
+RHO_CAPROCK_MIN, RHO_CAPROCK_MAX = 0.12, 0.32     # anhydrite / calcite caprock ~2.79-2.99 g/cm^3
+RHO_RIM_SED_MIN, RHO_RIM_SED_MAX = -0.35, -0.12   # rim-syncline / withdrawal-basin sediment fill
+
 
 def random_terrain(rng, nx, ny, depth_total):
     """Terrain depth below the grid top, (nx, ny) metres, min == 0."""
@@ -1408,6 +1415,128 @@ def _build_graded_halo_v6(rng, t_cells, nz, hs, vs):
     return rho, unit_id
 
 
+def _build_salt_dome_v10(rng, t_cells, nz, hs, vs):
+    """v10-only rooted salt diapir: halite stock / mushroom / wall / pillow + caprock + rim syncline.
+
+    * Halite (-0.55..-0.40) rises from the domain floor (optional tapered mother-salt pad), with a
+      rounded crest 1-6 cells below terrain (pillows: deep broad swell), lobate flanks and a 0-12 deg lean.
+    * ~55% anhydrite/calcite caprock (+0.12..+0.32) replaces the uppermost crest cells -> mixed-sign
+      anomaly with a strong deep keel, the hardest case for shallow-biased inversions.
+    * ~50% rim-syncline / withdrawal-basin sediment fill (-0.35..-0.12) thickest next to the stem.
+    Lateral extents are kept inside the observation flanks so BorderPlanar detrending stays well-posed.
+    """
+    nx, ny = t_cells.shape
+    rho = np.zeros((nz, nx, ny), dtype=np.float32)
+    unit_id = np.zeros((nz, nx, ny), dtype=np.int32)
+    zc = np.arange(nz, dtype=np.float32) + 0.5
+    xg, yg = np.meshgrid(np.arange(nx, dtype=np.float32) + 0.5, np.arange(ny, dtype=np.float32) + 0.5,
+                         indexing="ij")
+    below = zc[:, None, None] >= t_cells[None, :, :]
+
+    style = str(rng.choice(["stock", "mushroom", "wall", "pillow"], p=[0.34, 0.24, 0.24, 0.18]))
+    cx = float(rng.uniform(0.34 * nx, 0.66 * nx))
+    cy = float(rng.uniform(0.34 * ny, 0.66 * ny))
+    top_ref = float(t_cells[int(np.clip(cx, 0, nx - 1)), int(np.clip(cy, 0, ny - 1))])
+    if style == "pillow":
+        z_crest = top_ref + rng.uniform(0.35, 0.60) * nz
+        r_stem = rng.uniform(5.0, 8.5) * hs
+        r_head = r_stem
+        elong = rng.uniform(1.0, 1.6)
+    else:
+        z_crest = top_ref + rng.uniform(1.0, max(1.5, 6.0 * vs))
+        r_stem = rng.uniform(2.0, 4.0) * hs
+        r_head = r_stem * (rng.uniform(1.6, 2.3) if style == "mushroom" else rng.uniform(1.0, 1.3))
+        elong = rng.uniform(1.8, 3.2) if style == "wall" else rng.uniform(1.0, 1.3)
+    z_crest = float(min(z_crest, nz - 3.0 * vs))
+    h_cap = (max(2.0 * vs, (nz - z_crest) * rng.uniform(0.70, 0.95)) if style == "pillow"
+             else rng.uniform(1.2, 2.8) * vs)
+
+    # Lean (root offset grows with depth) and lateral room inside the observation flanks
+    lean = math.radians(rng.uniform(0.0, 12.0)) if style != "pillow" else 0.0
+    az = rng.uniform(0.0, 2.0 * math.pi)
+    edge = min(cx, nx - cx, cy, ny - cy) - 1.5 * hs
+    depth_span = max(1.0, nz - z_crest)
+    if math.tan(lean) * depth_span > 0.35 * edge:
+        lean = math.atan(0.35 * edge / depth_span)
+    max_off = math.tan(lean) * depth_span
+    room = max(2.0 * hs, edge - max_off)
+    r_head = float(min(r_head, room, 0.20 * min(nx, ny)))
+    r_stem = float(min(r_stem, r_head))
+    elong = float(max(1.0, min(elong, room / max(r_head, 1e-3))))
+
+    # Vertical radius profile: stem + (mushroom) head bulge + neck, rounded circular crest cap
+    h_head = rng.uniform(1.8, 3.5) * vs
+    z_head = z_crest + 0.55 * h_head
+    rad = r_stem + (r_head - r_stem) * np.exp(-((zc - z_head) / h_head) ** 2)
+    if style == "mushroom":
+        rad = rad * (1.0 - 0.25 * np.exp(-((zc - (z_head + 1.6 * h_head)) / (0.8 * h_head)) ** 2))
+    u_cap = np.clip((zc - z_crest) / h_cap, 0.0, 1.0)
+    rad = rad * np.sqrt(np.clip(1.0 - (1.0 - u_cap) ** 2, 0.0, 1.0))
+    rad[zc < z_crest] = 0.0
+
+    th = rng.uniform(0.0, math.pi)
+    ct, st = math.cos(th), math.sin(th)
+    dz_rel = np.clip(zc - z_crest, 0.0, None)
+    offx = math.tan(lean) * math.cos(az) * dz_rel
+    offy = math.tan(lean) * math.sin(az) * dz_rel
+    dx3 = xg[None] - (cx + offx)[:, None, None]
+    dy3 = yg[None] - (cy + offy)[:, None, None]
+    a3 = dx3 * ct + dy3 * st
+    b3 = -dx3 * st + dy3 * ct
+    dist = np.sqrt((a3 / elong) ** 2 + b3 ** 2)
+    wob = 1.0 + rng.uniform(0.0, 0.12) * np.sin(int(rng.integers(3, 7)) * np.arctan2(b3, a3) + rng.uniform(0, 2 * math.pi))
+    salt = (dist <= rad[:, None, None] * wob) & below
+
+    # Tapered mother-salt pad on the domain floor feeding the stem
+    if style != "pillow" and rng.random() < 0.50:
+        pad_th = rng.uniform(1.2, 2.6) * vs
+        r_pad = max(r_head, min(edge, r_head * rng.uniform(1.6, 2.6)))
+        d_pad = np.sqrt((xg - cx - offx[-1]) ** 2 + (yg - cy - offy[-1]) ** 2) / max(r_pad, 1e-3)
+        th_col = pad_th * np.clip(1.0 - d_pad ** 2, 0.0, 1.0)
+        salt |= (zc[:, None, None] >= (nz - th_col)[None]) & (th_col[None] > 0.0) & below
+
+    if int(salt.sum()) < max(30, int(20 * hs * hs * vs)):
+        return rho, unit_id
+    rho[salt] = float(rng.uniform(RHO_SALT_MIN, RHO_SALT_MAX))
+    unit_id[salt] = 1
+
+    # Anhydrite / calcite caprock replacing the uppermost crest cells (not on overhang undersides)
+    if style != "pillow" and rng.random() < 0.55:
+        has = salt.any(axis=0)
+        top_idx = np.where(has, salt.argmax(axis=0), nz)
+        crest_cols = has & (top_idx <= z_crest + h_cap + 0.5)
+        cap_th = rng.uniform(0.8, 2.0) * vs
+        kidx = np.arange(nz)[:, None, None]
+        cap = salt & crest_cols[None] & (kidx < top_idx[None] + cap_th)
+        if cap.any() and int(cap.sum()) < 0.6 * int(salt.sum()):
+            rho[cap] = float(rng.uniform(RHO_CAPROCK_MIN, RHO_CAPROCK_MAX))
+            unit_id[cap] = 2
+
+    # Rim-syncline / withdrawal-basin sediments, thickest against the stem and thinning outward
+    if style != "pillow" and rng.random() < 0.50:
+        r_in = r_head * rng.uniform(0.9, 1.1)
+        r_out = min(edge + 1.5 * hs, r_head * rng.uniform(2.0, 3.0))
+        if r_out > r_in + 2.0 * hs:
+            a2 = (xg - cx) * ct + (yg - cy) * st
+            b2 = -(xg - cx) * st + (yg - cy) * ct
+            d2 = np.sqrt((a2 / elong) ** 2 + b2 ** 2)
+            s_r = np.clip((d2 - r_in) / (r_out - r_in), 0.0, 1.0)
+            th_max = rng.uniform(1.5, 4.0) * vs
+            th_col = np.where((d2 > r_in) & (d2 < r_out),
+                              th_max * (1.0 - s_r) ** 0.6 * np.minimum(1.0, 6.0 * s_r), 0.0)
+            rim = ((zc[:, None, None] < (t_cells + th_col)[None]) & below
+                   & (th_col[None] > 0.25) & (rho == 0.0))
+            if int(rim.sum()) >= 12:
+                base_r = float(rng.uniform(RHO_RIM_SED_MIN, RHO_RIM_SED_MAX))
+                if rng.random() < 0.50:
+                    rho[rim] = _apply_density_field_v6(
+                        rng, rim, base_r, t_cells, RHO_RIM_SED_MIN, RHO_RIM_SED_MAX, mode="linear")[rim]
+                else:
+                    rho[rim] = base_r
+                unit_id[rim] = 3
+    return rho, unit_id
+
+
 def _assign_unit_ids_from_piecewise(rho):
     """Assign compact integer unit_ids per connected same-value lithology body (for legacy builders)."""
     unit_id = np.zeros(rho.shape, dtype=np.int32)
@@ -1421,7 +1550,8 @@ def _assign_unit_ids_from_piecewise(rho):
 
 
 def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
-                     large_prob=LARGE_BODY_PROB_V6, scene_type=None, return_meta=False):
+                     large_prob=LARGE_BODY_PROB_V6, scene_type=None, return_meta=False,
+                     v10_physics: bool = False):
     """Generate v6 geological model returning ``(rho, unit_id[, meta])`` below terrain ``t``.
 
     Covers primary waste-disposal/landfill/basin/pluton large footprints (~22%), 3D structural geology
@@ -1438,6 +1568,8 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
     if scene_type is None:
         if not can_struct:
             scene_type = "isolated"
+        elif v10_physics and rng.random() < SALT_DOME_PROB_V10:
+            scene_type = "salt_dome"
         else:
             u = rng.random()
             if u < large_prob:
@@ -1477,6 +1609,8 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
         rho, unit_id = _build_basement_cover_step(rng, t_cells, nz, hs, vs)
     elif scene_type == "graded_halo":
         rho, unit_id = _build_graded_halo_v6(rng, t_cells, nz, hs, vs)
+    elif scene_type == "salt_dome":
+        rho, unit_id = _build_salt_dome_v10(rng, t_cells, nz, hs, vs)
     elif scene_type in HARD_SCENE_TYPES:
         rho = random_bodies(rng, t, nz, dz, dx, hard_prob=1.0, scene_type=scene_type, fault_prob=0.0)
         unit_id = _assign_unit_ids_from_piecewise(rho)
@@ -1507,12 +1641,13 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
                 rx, ry = rng.uniform(1.2, 3.6, 2) * hs
                 rz = rng.uniform(0.9, 2.5) * vs
                 dip, is_box = 0.0, (rng.random() < 0.25)
-            elif rng.random() < 0.22:
-                # Steep tabular dyke / sheet (50-82 deg dip)
+            elif rng.random() < (0.34 if v10_physics else 0.22):
+                # Steep tabular dyke / sheet (40-82 deg dip for v10, 50-82 deg for v6)
                 rx = rng.uniform(1.0, 2.2) * hs
                 ry = rng.uniform(4.2, 9.0) * hs
-                rz = rng.uniform(2.5, 5.5) * vs
-                dip = float(rng.choice([-1.0, 1.0]) * rng.uniform(math.radians(50.0), math.radians(82.0)))
+                rz = rng.uniform(2.5, 5.8 if v10_physics else 5.5) * vs
+                dip_lo = 40.0 if v10_physics else 50.0
+                dip = float(rng.choice([-1.0, 1.0]) * rng.uniform(math.radians(dip_lo), math.radians(82.0)))
                 is_box = True
             else:
                 rx, ry = rng.uniform(1.8, 9.0, 2) * hs
@@ -1539,7 +1674,7 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
                                      cavity=is_cav, border_margin=bm)
             if m is None or (m & blocked).any():
                 continue
-            if not is_cav and rng.random() < 0.30:
+            if not is_cav and rng.random() < (0.48 if v10_physics else 0.30):
                 rho[m] = _apply_density_field_v6(rng, m, rho_val, t_cells, lo_r, hi_r, mode="linear")[m]
             else:
                 rho[m] = rho_val
@@ -1555,7 +1690,7 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
         unit_id = _assign_unit_ids_from_piecewise(rho)
 
     # Optional continuous fault deformation (no integer-shift tears) across non-faulted scenes
-    if fault_prob > 0.0 and scene_type not in ("listric_graben",) and rng.random() < fault_prob:
+    if fault_prob > 0.0 and scene_type not in ("listric_graben", "salt_dome") and rng.random() < fault_prob:
         fmode = str(rng.choice(["planar", "listric", "graben"], p=[0.50, 0.30, 0.20]))
         rho, unit_id, fault_applied = apply_continuous_fault_v6(rng, rho, unit_id, t_cells, mode=fmode)
 
@@ -1648,13 +1783,13 @@ def _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=GROUND_PROB_V6, ma
 def sample_geometry_v6(rng, nx=NX, ny=NY, nz=NZ, dx=CELL, dy=CELL, dz=CELL,
                        hard_prob=0.50, fault_prob=0.40, large_prob=LARGE_BODY_PROB_V6,
                        ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
-                       scene_type=None):
+                       scene_type=None, v10_physics: bool = False):
     """Draw one v6 geometry + 2D spatial clearance sample ``(rho, unit_id, t, clearance_map, noise_frac)``."""
     t = random_terrain(rng, nx, ny, nz * dz)
     rho, unit_id, _ = random_bodies_v6(
         rng, t, nz, dz, dx,
         hard_prob=hard_prob, fault_prob=fault_prob, large_prob=large_prob,
-        scene_type=scene_type, return_meta=True,
+        scene_type=scene_type, return_meta=True, v10_physics=v10_physics,
     )
     clr_map = _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=ground_prob, max_airborne=max_airborne)
     noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
@@ -1751,12 +1886,14 @@ class BodyTerrainDataset(Dataset):
     def __init__(self, n_samples=2000, nx=NX, ny=NY, nz=NZ, dx=CELL, dy=CELL, dz=CELL,
                  seed=None, hard_prob=0.50, fault_prob=0.0, clearance_range=CLEARANCE,
                  aspect_ratios=None, v6_mode=False, large_prob=LARGE_BODY_PROB_V6,
-                 ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1]):
+                 ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
+                 v10_physics: bool = False):
         self.n, self.seed, self.hard_prob = n_samples, seed, float(hard_prob)
         self.fault_prob = float(fault_prob)
         self.clearance_range = tuple(clearance_range)
         self.aspect_ratios = tuple(float(a) for a in aspect_ratios) if aspect_ratios else None
         self.v6_mode = bool(v6_mode)
+        self.v10_physics = bool(v10_physics)
         self.large_prob = float(large_prob)
         self.ground_prob = float(ground_prob)
         self.max_airborne = float(max_airborne)
@@ -1816,7 +1953,7 @@ class BodyTerrainDataset(Dataset):
                 rng, nx, ny, nz, dx, dy, dz_cur,
                 hard_prob=cur_hard, fault_prob=cur_fault,
                 large_prob=cur_large, ground_prob=cur_ground,
-                max_airborne=cur_air_max,
+                max_airborne=cur_air_max, v10_physics=self.v10_physics,
             )
             noise_seed = int(rng.integers(0, 2**31 - 1))
             items = (
@@ -2155,7 +2292,8 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
                    line_drift_prob: float = 0.30,
                    bouguer_err_prob: float = 0.0,
                    anisotropic_clutter: bool = False,
-                   return_detrend_modes: bool = False):
+                   return_detrend_modes: bool = False,
+                   v10_physics: bool = False):
     """Batched forward on ``op``'s device. Returns ``(obs_noisy, obs_clean, z_obs[, valid_mask][, detrend_modes])``.
 
     ``obs_clean`` is always the exact un-detrended gravity field of clean ``rho`` (for ``l_data``).
@@ -2233,6 +2371,34 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
     noise_corr = torch.nn.functional.avg_pool2d(noise, kernel_size=3, stride=1, padding=1) * 2.1
     noise_mix = 0.75 * noise + 0.25 * noise_corr
     noisy = obs_vox + noise_mix * noise_frac.view(-1, 1, 1, 1) * peak
+
+    if v10_physics:
+        # Add spatially correlated Gaussian noise (sigma_c in [0.8, 2.2] cells, up to 6% peak) & mild quadratic drift
+        # strictly to obs_noisy (obs_clean stays 100% noise-free!).
+        c_coords = torch.arange(-3, 4, device=rho.device, dtype=rho.dtype)
+        xs_q = torch.linspace(-1.0, 1.0, nx, device=rho.device, dtype=rho.dtype)[:, None]
+        ys_q = torch.linspace(-1.0, 1.0, ny, device=rho.device, dtype=rho.dtype)[None, :]
+        for i in range(b):
+            rng_i = rng_np if rng_list is None else rng_list[i]
+            if float(_rand_uniform(rng_i, 0.0, 1.0, (1,), rho.device, rho.dtype).item()) < 0.35:
+                sig_c = float(_rand_uniform(rng_i, 0.8, 2.2, (1,), rho.device, rho.dtype).item())
+                amp_c = float(_rand_uniform(rng_i, 0.015, 0.060, (1,), rho.device, rho.dtype).item()) * float(peak[i].item())
+                k1_c = torch.exp(-0.5 * (c_coords / sig_c) ** 2)
+                k1_c = k1_c / k1_c.sum()
+                k2_c = (k1_c[:, None] * k1_c[None, :]).view(1, 1, 7, 7)
+                n_raw = (
+                    torch.randn((1, 1, nx, ny), device=rho.device, dtype=rho.dtype)
+                    if rng_i is None
+                    else torch.from_numpy(rng_i.standard_normal((1, 1, nx, ny)).astype(np.float32)).to(rho.device)
+                )
+                n_sm = torch.nn.functional.conv2d(torch.nn.functional.pad(n_raw, (3, 3, 3, 3), mode="reflect"), k2_c)
+                n_sm = n_sm / n_sm.std().clamp_min(1e-6)
+                noisy[i : i + 1].add_(n_sm * amp_c)
+            if float(_rand_uniform(rng_i, 0.0, 1.0, (1,), rho.device, rho.dtype).item()) < 0.15:
+                qa = float(_rand_uniform(rng_i, -0.04, 0.04, (1,), rho.device, rho.dtype).item())
+                qb = float(_rand_uniform(rng_i, -0.04, 0.04, (1,), rho.device, rho.dtype).item())
+                bowl = qa * (xs_q ** 2) + qb * (ys_q ** 2)
+                noisy[i, 0].add_((bowl - bowl.mean()) * float(peak[i].item()))
 
     if v6_physics and line_drift_prob > 0.0:
         coord_1d = torch.linspace(-1.0, 1.0, max(nx, ny), device=rho.device, dtype=rho.dtype)
