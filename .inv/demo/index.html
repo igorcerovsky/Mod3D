@@ -851,7 +851,7 @@
     </div>
     <div class="vol3d-group">
       <label for="vol3dThreshSlider" style="font-weight:600;" title="Hide weak voxels below this fraction of vmax (50% matches IoU)">|&rho;| Thresh</label>
-      <input type="range" id="vol3dThreshSlider" class="vol3d-slider" min="5" max="65" value="14">
+      <input type="range" id="vol3dThreshSlider" class="vol3d-slider" min="0" max="65" value="14">
       <span class="vol3d-val" id="vol3dThreshVal">14%</span>
       <label for="vol3dOpacitySlider" style="font-weight:600;" title="Ray opacity density gain">Opacity</label>
       <input type="range" id="vol3dOpacitySlider" class="vol3d-slider" min="2" max="30" value="12">
@@ -1501,7 +1501,8 @@
     }
     if (vol3dThreshSlider) {
       vol3dThreshSlider.addEventListener('input', e => {
-        const pct = parseInt(e.target.value, 10) || 14;
+        const parsed = parseInt(e.target.value, 10);
+        const pct = Number.isFinite(parsed) ? parsed : 14;
         vol3dOpts.thresh = pct / 100.0;
         if (vol3dThreshVal) vol3dThreshVal.textContent = pct + '%';
         scheduleVol3dRender();
