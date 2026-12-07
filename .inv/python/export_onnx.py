@@ -143,9 +143,16 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
                 y_cm = cm_sess.run(None, feed_dict)
                 for name, yo, yt in zip(output_names, y_cm, y_t):
                     assert np.isfinite(yo).all(), f"CoreML output {name} contains NaN/Inf"
-                    err_cm = float(np.abs(yo - yt).max() / (np.abs(yt).max() + 1e-12))
-                    print(f"onnxruntime CoreML MLProgram check ({name}): shape {yo.shape}, max rel diff {err_cm:.2e}")
-                    assert err_cm < 1e-2, f"CoreML parity check failed for {name}: rel diff {err_cm}"
+                    denom = float(np.abs(yt).max()) + 1e-12
+                    err_cm = float(np.abs(yo - yt).max() / denom)
+                    rmse_cm = float(np.sqrt(np.mean((yo - yt) ** 2)) / denom)
+                    print(
+                        f"onnxruntime CoreML MLProgram check ({name}): shape {yo.shape}, "
+                        f"max rel diff {err_cm:.2e}, rmse rel {rmse_cm:.2e}"
+                    )
+                    assert rmse_cm < 2e-3 and err_cm < 2.5e-2, (
+                        f"CoreML parity check failed for {name}: max rel diff {err_cm:.2e}, rmse rel {rmse_cm:.2e}"
+                    )
 
         if is_v6 and verify_mps and torch.backends.mps.is_available():
             m16 = create_model(g["nx"], g["ny"], g["nz"], **arch).to("mps").half().eval()

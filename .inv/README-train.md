@@ -164,16 +164,21 @@ Auditing `v11` across potential-field inverse theory, live `v11_heavy` telemetry
 
 #### Tier B — `v12` (From-Scratch Architecture & Multi-Physics Horizon)
 
-* **Wider Stage-2 Decoder, Higher-Res Lifting & Stage-2 PD2**: Widen `ch_vox` (`32 → 40/48`), lift Perceiver cross-attention to `32×32`, and evaluate a 2nd full-resolution `g_64` primal-dual step (`Stage-2 PD2`) to close the remaining `ground_clean` vs. `hard_large` IoU gap and push `data_rel_misfit < 0.05` (benchmark MPS RAM/speed carefully on 32 GB Apple Silicon first).
+* **Wider Stage-2 Decoder, Higher-Res Lifting, Stage-2 PD2 & Normalized Spatial FGN**: Widen `ch_vox` (`36 → 48`), lift Perceiver cross-attention to `32×32`, evaluate a 2nd full-resolution `g_64` primal-dual step (`Stage-2 PD2`), and replace the unnormalized additive `s_z * s_xy` spatial FGN term (`0.25%` of `v` RMS in `v11.1`) with normalized spatial `AdaGN`/FiLM modulation for multi-body posterior independence (benchmark MPS RAM/speed carefully on 32 GB Apple Silicon first).
 * **Multi-Physics & Hard-Constraint Conditioning (ClimaX-Style Tokenization)**: Extend the 6-channel input contract to jointly invert gravity $\Delta g_z$, vertical gravity gradient $g_{zz}$ / FTG, total magnetic intensity $\Delta T$, and optional borehole/drillhole hard-constraint masks (paired with C++ `NeuralPriorInference` updates).
 * **Auxiliary `v10_physics` 5th Validation Suite**: Log an independent `v10_physics=True` validation score (`salt_dome`, quadratic bowl drift, correlated noise) alongside the legacy 4-bucket `val_loss` so cross-version comparisons remain unbroken while `v10_physics` robustness is tracked every epoch.
 
 #### Recommended Execution Plan (`v11` → `v11.1` → Phase 2)
 
-1. **Finish `v11_heavy` Phase 1 (to Epoch 250)** untouched to lock in a clean, fully converged `v11_heavy/best_swin3d.pt` baseline and run full `evaluate.py` (standard 4-bucket + `--v10-physics`).
-2. **Offline Prototype & Unit-Test Option C (`EquivalentLayerDenoiser2D`)** on held-out Mod3D scenes (ground, rugged relief, airborne `160 m`, missing stations, isolated 1-voxel clutter vs. real `3×3` shallow cavities) to verify noise correlation, zero low-frequency bias, MPS speed, and CoreML MLProgram single-partition parity *before* training.
-3. **Warm-Start `v11.1_heavy` Phase 1 (~60–80 epochs)** from `checkpoints_v11_heavy/best_swin3d.pt` with Tier A items `#1–#5` (optionally freezing backbone for `3–5` warmup epochs so the new equivalent-layer denoiser converges cleanly before unfreezing), then verify direct improvement on the identical 4-bucket + `--v10-physics` benchmarks.
-4. **Launch `v11.1_heavy` Phase 2 (FGN Fair-CRPS + Tier A `#6` spatial FGN basis)** for ~50 epochs, then export 1-input (`inv_v11_1_heavy.onnx`) and 2-input (`--fgn-input`) CoreML-verified models. Reserve **Tier B (`v12`)** for a future from-scratch cycle once C++/multi-physics expansion is needed.
+1. **Finish `v11_heavy` Phase 1** *(completed Ep 200)*: `val_loss = 1.0886`, `IoU = 0.5842`, `|dz| = 43.7 m`, `misfit = 0.0625`.
+2. **Offline Prototype & Unit-Test Option C (`EquivalentLayerDenoiser2D`)** *(completed, `test_denoiser_eq.py` 5/5)*: `72 → 24 → 8` 3-level multigrid Nagy-prism pyramid (`0.53%` ground / `1.06%` airborne accuracy, `9.10e-7` adjoint parity, `4.77e-7` ORT CPU parity). End-to-end trained Option C vs. `v11` CNN: **`1VoxRej 97.5% vs. 59.0%`**, **`LowKLeak 0.0193 vs. 0.0409` (`-53%`)**, `B1_RMSE 0.0219 vs. 0.0491`.
+3. **Warm-Start `v11.1_heavy` Phase 1 + Controlled `--use-l2-bp` Ablation** *(completed)*:
+   * Initial `60 ep` warm-start reached `val_loss = 1.0760`, `IoU = 0.5898`, `|dz| = 41.4 m`, beating `v11_heavy` on all 4 `--v10-physics` buckets.
+   * Controlled `+30 ep` `--use-l2-bp` warm-restart reached **`val_loss = 1.0685`**, **`IoU = 0.5931`** (standalone `evaluate.py` `N=128`: **`IoU = 0.5917`**, `GC 0.590 / HL 0.645 / Air 0.606 / MA 0.526`, `misfit = 0.0591`, `keel = 0.648`, `spD3 = 0.738`). However, causal channel zero-out proved `ch2(L2)` contributed `ΔIoU ≤ +0.00002` (`l2_gamma = 0.6475`, `< 2%` RMS) — confirming damped $L_2$ backprojection is redundant given `bp_z_beta` + Perceiver + `VerticalCLA` + `PD2`, and the gain came from the 30 extra joint epochs. Stripping `ch2(L2)` into `checkpoints_v11_1_heavy_p1_clean/best_swin3d.pt` preserves `5.4e-4` parity with zero L2 overhead; exported `models/inv_v11_1_heavy.onnx` (`50.5 MB`, ORT CPU `5.31e-6`, CoreML MLProgram ANE `3593/3658` nodes, RMSE `2.39e-4`, MPS FP16 `NaN=0`).
+4. **Launch `v11.1_heavy` Phase 2 (Calibrated FGN Fair-CRPS — Flagship Release `checkpoints_v11_1_heavy_fgn2/best_swin3d.pt`, Ep 61)** *(completed & archived in [models/README.md](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/models/README.md))*:
+   * Initial `40 ep` pass at `--lambda-crps 1.0` preserved mean accuracy (`IoU = 0.589`, `misfit = 0.0588`) but stayed under-dispersed (`sprd = 0.0097`, `spD3 = 0.258`).
+   * Calibrated `fgn2` (`39 ep`, `--lambda-crps 2.2 --crps-sup-scale 0.35 --member-target-scale 0.15 --fgn-lr-mult 5.0 --ema-decay 0.993` from `p1_clean`) set all-time project records on **both** deterministic `K=1` (`z=0`: **`IoU = 0.5952`**, `GC 0.593 / HL 0.650 / Air 0.616 / MA 0.522`, **`|dz| = 34.6 m`** [Air `-4.0 m`, shallow bias cut `-26.4 → -15.9 m`], **`keel = 0.672`**, **`cov1 = 0.661`**) and `K=8` empirical posterior ensembles (**`IoU = 0.5928`**, **`ens_spread = 0.0316`**, **`fair_crps = 0.0709`**, **`spD3 = 0.623`**, **`aurc = 0.0053`**, `cov1 = 0.294`, **`mHalo = 0.00005`**; `--v10-physics` `K=8`: `fair_crps = 0.0792`, `spD3 = 0.564`, `keel = 0.641`).
+   * Both flagship models are exported and verified in `.inv/python/models/`: [inv_v11_1_heavy.onnx](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/models/inv_v11_1_heavy.onnx) (`50.5 MB`, CPU `4.03e-6`, CoreML ANE `3593/3658` nodes, RMSE `3.01e-4`) and [inv_v11_1_heavy_fgn.onnx](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/models/inv_v11_1_heavy_fgn.onnx) (`50.7 MB`, CPU `5.44e-6`, CoreML ANE `3613/3678` nodes, RMSE `3.19e-4`), accompanied by full JSON model cards and updated `.inv/demo/` interactive 3D previews. Reserve **Tier B (`v12`)** for the next from-scratch cycle.
 
 ---
 
@@ -413,16 +418,19 @@ caffeinate -i .venv/bin/python -u train.py \
   --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
   --vol3d-stride 10 --save-dir ./checkpoints_v11_1_heavy
 
-# v11.1 heavy Phase 2 (FGN Fair-CRPS + low-rank spatial FGN basis, warm-started from v11.1 Phase-1 best)
-# Note: on 32 GB Apple Silicon, batch-size 1 x fgn-k 4 x grad-accum 8 x steps 800 keeps peak MPS RAM low.
+# v11.1 heavy Phase 2 (Calibrated FGN Fair-CRPS + spatial FGN basis, warm-started from Phase-1 clean best)
+# Note: on 32 GB Apple Silicon, batch-size 1 x fgn-k 4 = 4 3D draws/micro-batch (~10.4 GB peak MPS RAM,
+#       zero swap vs ~20.4 GB at B=2), grad-accum 8 -> 8 scenes x 4 draws = 32 realizations/optimizer step.
+#       --fgn-lr-mult 5.0 wakes up zero-init fgn_mlp / fgn_spatial_proj at 3e-4 while anchoring the 3D
+#       backbone at 6e-5; --ema-decay 0.993 cuts EMA lag from 6.7 ep -> 2.8 ep at 50 opt steps/epoch.
 caffeinate -i .venv/bin/python -u train.py \
   --variant v11.1 --model-size heavy \
-  --resume ./checkpoints_v11_1_heavy/best_swin3d.pt --warm-restart --reset-best \
-  --fgn-k 4 --fgn-val-k 4 --lambda-crps 1.0 --crps-sup-scale 0.50 \
-  --epochs 50 --steps 400 --batch-size 2 --grad-accum 4 --lr 1.0e-4 \
-  --warmup-epochs 4 --curriculum-epochs 0 --dropout 0.04 \
+  --resume ./checkpoints_v11_1_heavy_p1_clean/best_swin3d.pt --warm-restart --reset-best \
+  --fgn-k 4 --fgn-val-k 4 --lambda-crps 2.2 --crps-sup-scale 0.35 --member-target-scale 0.15 \
+  --fgn-lr-mult 5.0 --ema-decay 0.993 --epochs 35 --steps 400 --batch-size 1 --grad-accum 8 \
+  --lr 6.0e-5 --warmup-epochs 2 --curriculum-epochs 0 --dropout 0.04 \
   --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
-  --vol3d-stride 10 --save-dir ./checkpoints_v11_1_heavy_fgn
+  --vol3d-stride 10 --save-dir ./checkpoints_v11_1_heavy_fgn2
 
 # v11 heavy Phase 2 (FGN Fair-CRPS probabilistic ensemble fine-tune from Phase-1 best)
 # Note: batch-size 2 x fgn-k 4 = 8 3D draws/micro-batch (same MPS RAM as Phase-1 B=8),
@@ -461,7 +469,9 @@ python train.py --resume checkpoints_v9_1/best_swin3d.pt --epochs 40 --lr 1.5e-4
 | `--fgn-k` | `1` | `v11` FGN ensemble draws per scene (`1` = Phase-1 deterministic `z=0`; `>= 2`, e.g. `4`, activates Phase-2 Fair-CRPS fine-tuning). |
 | `--fgn-val-k` | `same as --fgn-k` | `v11` validation ensemble draws when `--fgn-k >= 2` (fixed seeded noise for reproducible `best_swin3d.pt` selection). |
 | `--lambda-crps` | `1.0` (`--fgn-k >= 2`) / `0.0` | `v11` Phase-2 Fair CRPS loss weight (logged as `loss_crps` / `wloss_crps` in dashboard). |
-| `--crps-sup-scale` | `0.50` | Scale on pointwise `l_fg + l_rel_l1` during Phase-2 CRPS fine-tuning (paired with `0.25×` per-member target-pinned shape/class scaling and `0.55×` ensemble-mean anchor so Fair CRPS drives calibrated spread while per-member physics/priors stay at `1.0×`). |
+| `--crps-sup-scale` | `0.50` | Scale on pointwise `l_fg + l_rel_l1` during Phase-2 CRPS fine-tuning so Fair CRPS drives calibrated spread while per-member physics/priors stay at `1.0×`. |
+| `--member-target-scale` | `0.25` | Scale on per-member target-pinned shape/class/keel losses during Phase-2 CRPS fine-tuning (paired with `0.55×` ensemble-mean geometry anchor; lower e.g. `0.15` frees draws to explore depth/thickness non-uniqueness). |
+| `--fgn-lr-mult` | `1.0` | AdamW LR multiplier applied exclusively to `fgn_*` noise-injection parameters (`fgn_mlp`, `fgn_xy`, `fgn_z`, `fgn_spatial_proj`) relative to backbone `--lr` during Phase-2 (e.g. `5.0` wakes up zero-init spatial FGN while anchoring the converged 3D backbone). |
 | `--grad-clip` | `1.5` (`v11`) / `2.5` (`v9.2`) / `1.0` (others) | Global L2 gradient clip norm. |
 | `--depth-boost`| `0.5` | Linear vertical sensitivity ramp $w_z(z) = 1.0 + \text{depth\_boost} \cdot z/z_{\max}$. |
 | `--ema-decay` | `0.997` (`v6`–`v11`) / `0.995` (`v1`–`v5`) | Exponential moving average (`ModelEMA`) decay for validation and `best_swin3d.pt` weights (`0` disables). |
@@ -527,31 +537,38 @@ python train.py --resume checkpoints_v9_1/best_swin3d.pt --epochs 40 --lr 1.5e-4
 | `halo_opp` | Mass fraction sitting in opposite-sign compensating halos | `0.000` | `0.000` |
 
 #### Standalone Evaluation CLI
-To evaluate any trained checkpoint on independent standard, hard-only, 4-bucket, or `v11` FGN ensemble test sets:
+To evaluate any trained checkpoint on independent standard, hard-only, 4-bucket, `--v10-physics`, or `v11`/`v11.1` FGN ensemble test sets:
 ```bash
-python evaluate.py --checkpoint checkpoints_v11_heavy/best_swin3d.pt --samples 128
-python evaluate.py --checkpoint checkpoints_v11_heavy_fgn/best_swin3d.pt --samples 128 --fgn-k 8
-python evaluate.py --checkpoint checkpoints_v5.1/best_swin3d.pt --samples 64 --hard-prob 1.0
+python evaluate.py --checkpoint checkpoints_v11_1_heavy_fgn2/best_swin3d.pt --v6-buckets --samples 128 --fgn-k 1
+python evaluate.py --checkpoint checkpoints_v11_1_heavy_fgn2/best_swin3d.pt --v6-buckets --samples 128 --fgn-k 8
+python evaluate.py --checkpoint checkpoints_v11_1_heavy_fgn2/best_swin3d.pt --v6-buckets --v10-physics --samples 128 --fgn-k 8
 python evaluate.py --checkpoint checkpoints_v5.1/best_swin3d.pt --export-examples ../img/training_examples.png
 ```
 
 ---
 
-### Step 5: Exporting to ONNX for Mod3D Deployment
+### Step 5: Exporting to ONNX & Updating `.inv/demo`
 
-Once training is complete, convert the PyTorch model checkpoint into a portable ONNX runtime model:
+Once training is complete, convert the PyTorch model checkpoint into portable ONNX runtime models (see [models/README.md](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/models/README.md) for the archived `v11.1` release artifacts, checksums, and JSON model cards):
 
 ```bash
 # Drop-in 1-input C++ export (observation_field -> density_volume, log_var_volume)
 python export_onnx.py \
-  --checkpoint ./checkpoints_v11_heavy/best_swin3d.pt \
-  --output ./models/inv_v11_heavy.onnx
+  --checkpoint ./checkpoints_v11_1_heavy_fgn2/best_swin3d.pt \
+  --output ./models/inv_v11_1_heavy.onnx
 
-# Optional v11 2-input FGN ensemble export (observation_field, z_noise -> density_volume, log_var_volume)
+# 2-input FGN ensemble export (observation_field, z_noise -> density_volume, log_var_volume)
 python export_onnx.py \
-  --checkpoint ./checkpoints_v11_heavy_fgn/best_swin3d.pt \
-  --output ./models/inv_v11_heavy_fgn.onnx \
+  --checkpoint ./checkpoints_v11_1_heavy_fgn2/best_swin3d.pt \
+  --output ./models/inv_v11_1_heavy_fgn.onnx \
   --fgn-input
+
+# Export 64-scene interactive 2D+3D WebGL2 preview bundle into .inv/demo/
+python export_demo.py \
+  --checkpoint ./checkpoints_v11_1_heavy_fgn2/best_swin3d.pt \
+  --version-tag v11.1_heavy \
+  --label "v11.1 Heavy (EqLayer + FGN2)" \
+  --fixed-seed --append
 ```
 
 * **Model Input**:

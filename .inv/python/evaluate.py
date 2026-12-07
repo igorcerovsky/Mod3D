@@ -1019,14 +1019,38 @@ def main():
                     chunk_idx += 1
                     n_c = ch["truth"].shape[0]
                     if use_fgn_eval:
+                        k_eval = int(args.fgn_k)
                         gen = torch.Generator(device="cpu").manual_seed(9024 + args.seed + chunk_idx)
                         fgn_dim = int(getattr(model, "fgn_dim", 32))
-                        z_eval = torch.randn((n_c * int(args.fgn_k), fgn_dim), generator=gen).to(
+                        z_eval = torch.randn((n_c * k_eval, fgn_dim), generator=gen).to(
                             device=ch["x"].device, dtype=ch["x"].dtype,
                         )
-                        preds_k, aux_k = model.forward_ensemble(
-                            ch["x"], k=int(args.fgn_k), return_aux=True, z_noise=z_eval,
-                        )
+                        v_bs = max(1, 4 // k_eval)
+                        if n_c <= v_bs:
+                            preds_k, aux_k = model.forward_ensemble(
+                                ch["x"], k=k_eval, return_aux=True, z_noise=z_eval,
+                            )
+                        else:
+                            pk_parts, ak_parts = [], []
+                            for vi in range(0, n_c, v_bs):
+                                vj = min(n_c, vi + v_bs)
+                                pk_i, ak_i = model.forward_ensemble(
+                                    ch["x"][vi:vj], k=k_eval, return_aux=True,
+                                    z_noise=z_eval[vi * k_eval:vj * k_eval],
+                                )
+                                pk_parts.append(pk_i)
+                                if ak_i is not None:
+                                    ak_parts.append(ak_i)
+                            preds_k = torch.cat(pk_parts, dim=1)
+                            if ak_parts:
+                                aux_k = {}
+                                for ak_key, ak_v0 in ak_parts[0].items():
+                                    if isinstance(ak_v0, torch.Tensor):
+                                        aux_k[ak_key] = torch.cat([d_i[ak_key] for d_i in ak_parts], dim=0)
+                                    else:
+                                        aux_k[ak_key] = ak_v0
+                            else:
+                                aux_k = None
                         pred = preds_k.mean(dim=0)
                         log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
                         met, met_cnt = compute_metrics(

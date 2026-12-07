@@ -387,7 +387,8 @@ def _merge_bucket_metrics(bucket_metrics: dict, weights: dict):
 def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit,
                         batch_op, canonical_op, showcase_tuple=None, weights=None,
                         force_v3_loss: bool = False, fgn_val_k: int = 1,
-                        lambda_crps: float = 0.0, crps_sup_scale: float = 0.50):
+                        lambda_crps: float = 0.0, crps_sup_scale: float = 0.50,
+                        member_target_scale: float = 0.25):
     """Evaluate all 4 stratified v6 buckets cleanly and return composite loss/metrics & monitor tensors."""
     eval_model.eval()
     w_map = dict(V6_BUCKET_WEIGHTS if weights is None else weights)
@@ -411,14 +412,39 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
                 batch_op.canonical_op = ch["op"]
                 n_c = ch["truth"].shape[0]
                 if use_fgn_val:
+                    k_val = int(fgn_val_k)
                     gen = torch.Generator(device="cpu").manual_seed(9024 + chunk_counter)
                     fgn_dim = int(getattr(eval_model, "fgn_dim", 32))
-                    z_val = torch.randn((n_c * int(fgn_val_k), fgn_dim), generator=gen).to(
+                    z_val = torch.randn((n_c * k_val, fgn_dim), generator=gen).to(
                         device=ch["x"].device, dtype=ch["x"].dtype,
                     )
-                    preds_k, a_k = eval_model.forward_ensemble(
-                        ch["x"], k=int(fgn_val_k), return_aux=True, z_noise=z_val,
-                    )
+                    # Micro-batch FGN validation so at most <=4 3D draws live on MPS at once
+                    v_bs = max(1, 4 // k_val)
+                    if n_c <= v_bs:
+                        preds_k, a_k = eval_model.forward_ensemble(
+                            ch["x"], k=k_val, return_aux=True, z_noise=z_val,
+                        )
+                    else:
+                        pk_parts, ak_parts = [], []
+                        for vi in range(0, n_c, v_bs):
+                            vj = min(n_c, vi + v_bs)
+                            pk_i, ak_i = eval_model.forward_ensemble(
+                                ch["x"][vi:vj], k=k_val, return_aux=True,
+                                z_noise=z_val[vi * k_val:vj * k_val],
+                            )
+                            pk_parts.append(pk_i)
+                            if ak_i is not None:
+                                ak_parts.append(ak_i)
+                        preds_k = torch.cat(pk_parts, dim=1)
+                        if ak_parts:
+                            a_k = {}
+                            for ak_key, ak_v0 in ak_parts[0].items():
+                                if isinstance(ak_v0, torch.Tensor):
+                                    a_k[ak_key] = torch.cat([d_i[ak_key] for d_i in ak_parts], dim=0)
+                                else:
+                                    a_k[ak_key] = ak_v0
+                        else:
+                            a_k = None
                     if force_v3_loss and a_k is not None:
                         a_k["use_v3_loss"] = True
                     p_c = preds_k.mean(dim=0)
@@ -427,6 +453,7 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
                         preds_k, ch["truth"], d_clean=ch["clean"], z_obs=ch["z_obs"],
                         aux_k=a_k, unit_id=ch["unit_id"],
                         lambda_crps=float(lambda_crps), pointwise_scale=float(crps_sup_scale),
+                        member_target_scale=float(member_target_scale),
                     )
                     log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
                     # Monitor per-member opposite-sign halo to guarantee sharp, halo-free draws
@@ -598,6 +625,10 @@ def parse_args():
                    help="v11 Phase-2 Fair CRPS loss weight (default: 1.0 when --fgn-k >= 2, else 0.0)")
     p.add_argument("--crps-sup-scale", type=float, default=0.50,
                    help="pointwise L1/L2 scale during Phase-2 CRPS fine-tuning so CRPS drives spread (default: 0.50)")
+    p.add_argument("--member-target-scale", type=float, default=0.25,
+                   help="per-member target-pinned geometry/class scale during Phase-2 CRPS fine-tuning (default: 0.25)")
+    p.add_argument("--fgn-lr-mult", type=float, default=1.0,
+                   help="LR multiplier for FGN noise heads (fgn_*) relative to backbone --lr during Phase-2 (default: 1.0)")
     p.add_argument("--grad-clip", type=float, default=None,
                    help="global L2 gradient clip norm (default: 1.5 for v11, 2.5 for v9.2, 1.0 otherwise)")
     p.add_argument("--depth-boost", type=float, default=0.5, help="depth sensitivity ramp in loss [0.0 = uniform]")
@@ -740,14 +771,27 @@ def main():
                 f"(checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
             )
         else:
+            l2_bp_changed = (
+                args.variant == "v11.1"
+                and args.use_l2_bp
+                and not bool(ck_arch.get("use_l2_bp", False))
+            )
             arch = dict(ck_arch)
             if args.dropout is not None and "dropout" in arch:
                 arch["dropout"] = float(args.dropout)
-            if "epoch" in ck_resumed:
-                start_epoch = ck_resumed["epoch"] + 1
-            if "val_loss" in ck_resumed:
-                best = ck_resumed["val_loss"]
-            print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
+            if l2_bp_changed:
+                arch["use_l2_bp"] = True
+                migrating = True
+                print(
+                    f"Warm-starting {args.variant} ({args.model_size}) with --use-l2-bp from {args.resume} "
+                    f"(checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
+                )
+            else:
+                if "epoch" in ck_resumed:
+                    start_epoch = ck_resumed["epoch"] + 1
+                if "val_loss" in ck_resumed:
+                    best = ck_resumed["val_loss"]
+                print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
     is_v11 = variant in ("v11", "v11.1")
@@ -870,8 +914,12 @@ def main():
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
     curr_tag = f" | Curriculum epochs: {args.curriculum_epochs}" if (use_v6_data or is_v5) and args.curriculum_epochs > 0 else ""
+    fgn_lr_mult = max(0.1, float(args.fgn_lr_mult))
     fgn_tag = (
-        f" | FGN Phase-2 (K={fgn_k}, valK={fgn_val_k}, crps={eff_lambda_crps:.2f}, supS={args.crps_sup_scale:.2f})"
+        f" | FGN Phase-2 (K={fgn_k}, valK={fgn_val_k}, crps={eff_lambda_crps:.2f}, "
+        f"supS={args.crps_sup_scale:.2f}, mtS={args.member_target_scale:.2f}"
+        + (f", fgnLR={fgn_lr_mult:.1f}x" if abs(fgn_lr_mult - 1.0) > 1e-6 else "")
+        + ")"
         if is_v11 and fgn_k >= 2 else (" | FGN Phase-1 (deterministic z=0)" if is_v11 else "")
     )
     print(f"Architecture: {variant}{size_tag} | "
@@ -893,12 +941,24 @@ def main():
     trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
     freeze_bb_epochs = max(0, int(args.freeze_backbone_epochs))
     bb_frozen_now = False
-    opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
+    if is_v11 and abs(fgn_lr_mult - 1.0) > 1e-6:
+        bb_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("fgn_")]
+        fgn_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("fgn_")]
+        if fgn_params:
+            opt_groups = [
+                {"params": bb_params, "lr": args.lr, "lr_mult": 1.0},
+                {"params": fgn_params, "lr": args.lr * fgn_lr_mult, "lr_mult": fgn_lr_mult},
+            ]
+            opt = torch.optim.AdamW(opt_groups, lr=args.lr, weight_decay=1e-4)
+        else:
+            opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
+    else:
+        opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
     if ck_resumed is not None and not args.warm_restart and not migrating and "optimizer_state_dict" in ck_resumed:
         try:
             opt.load_state_dict(ck_resumed["optimizer_state_dict"])
             for pg in opt.param_groups:
-                pg["initial_lr"] = args.lr
+                pg["initial_lr"] = args.lr * float(pg.get("lr_mult", 1.0))
         except Exception:
             pass
     if is_v6:
@@ -967,6 +1027,7 @@ def main():
                 eval_model, model, forward_with_aux, v6_buckets, crit,
                 batch_op, op, showcase_tuple=show_tuple, force_v3_loss=args.v3_loss,
                 fgn_val_k=fgn_val_k, lambda_crps=eff_lambda_crps, crps_sup_scale=float(args.crps_sup_scale),
+                member_target_scale=float(args.member_target_scale),
             )
             _mps_empty_cache()
             return res
@@ -1136,6 +1197,7 @@ def main():
                 loss, m = crit.forward_fgn_ensemble(
                     preds_k, rho, d_clean=clean, z_obs=z_obs, aux_k=aux_k, unit_id=uid,
                     lambda_crps=eff_lambda_crps, pointwise_scale=float(args.crps_sup_scale),
+                    member_target_scale=float(args.member_target_scale),
                     max_unit_id=max_uid_step, stats_as_tensors=True,
                 )
             else:
