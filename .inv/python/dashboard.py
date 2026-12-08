@@ -1130,6 +1130,10 @@ __VOL3D_EP_HTML__
       <span style="font-weight:600;" title="Predicted relief surface: show predicted forward gravity field or difference (residual error)">Pred Relief:</span>
       <button type="button" class="vol3d-btn active" data-pred-relief-mode="inv" data-field-mode="inv" title="Drape Forward Inversion Bouguer anomaly on Predicted relief">Predicted</button>
       <button type="button" class="vol3d-btn" data-pred-relief-mode="diff" data-field-mode="diff" title="Drape Gravity Residual (Inversion minus Truth) on Predicted relief">Difference</button>
+      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+      <span style="font-weight:600;" title="Predicted 3D volume: show predicted density contrast or signed difference voxels (Pred minus Truth)">Pred Vol:</span>
+      <button type="button" class="vol3d-btn active" data-pred-vol-mode="pred" title="Render Predicted 3D density contrast volume">Predicted</button>
+      <button type="button" class="vol3d-btn" data-pred-vol-mode="diff" title="Render 3D Difference voxels (Pred minus Truth) in a distinct Teal/Cyan to Amber/Magenta min-to-max scale">Difference</button>
       <span class="vol3d-val" id="vol3dFieldScale" style="min-width:68px;" title="Active surface relief color scale"></span>
       <span id="vol3dStatusPill" class="hover-pill" style="display:none;cursor:pointer;" title="Click to jump to nearest available 3D snapshot"></span>
     </div>
@@ -1173,6 +1177,12 @@ __VOL3D_EP_HTML__
     <canvas id="cvsBouguerBar" width="260" height="10" style="border-radius:3px;border:1px solid var(--border);"></canvas>
     <span id="bbarMax">Max</span>
     <span style="margin-left:6px;color:var(--text-secondary);">mGal (Mod3D Bouguer g<sub>z</sub> draped on Predicted relief)</span>
+  </div>
+  <div class="colorbar-row" id="diffVolBarRow" style="display:none;">
+    <span id="dbarMin">-0.50</span>
+    <canvas id="cvsDiffVolBar" width="260" height="10" style="border-radius:3px;border:1px solid var(--border);"></canvas>
+    <span id="dbarMax">+0.50</span>
+    <span id="dbarCaption" style="margin-left:6px;color:var(--text-secondary);">g/cm&sup3; (Pred &minus; Truth 3D Difference: Teal/Cyan = Min [&minus;] &bull; Neutral = 0 &bull; Amber/Magenta = Max [+])</span>
   </div>
 </div>
 
@@ -1251,7 +1261,8 @@ __DATA_SCRIPTS_HTML__
 
   // Shared 3D camera & transfer-function state (guarantees identical transforms for Truth, Pred, Diff)
   const cam3d = { yaw: -0.62, pitch: -0.22, dist: 4.0 };
-  const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', fieldMode: 'inv', epMode: IS_DEMO_MODE ? 'best' : 'match' };
+  const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', predVolMode: 'pred', fieldMode: 'inv', epMode: IS_DEMO_MODE ? 'best' : 'match' };
+  const vol3dDiffRangeCache = new Map();
   let slice2dSource = IS_DEMO_MODE ? '3d' : 'fixed';
   const vol3dCache = new Map();
   const terr3dCache = new Map();
@@ -1351,6 +1362,11 @@ __DATA_SCRIPTS_HTML__
   const cvsBouguerBar = document.getElementById('cvsBouguerBar');
   const bbarMin = document.getElementById('bbarMin');
   const bbarMax = document.getElementById('bbarMax');
+  const diffVolBarRow = document.getElementById('diffVolBarRow');
+  const cvsDiffVolBar = document.getElementById('cvsDiffVolBar');
+  const dbarMin = document.getElementById('dbarMin');
+  const dbarMax = document.getElementById('dbarMax');
+  const dbarCaption = document.getElementById('dbarCaption');
 
   function isDarkTheme() {
     return document.documentElement.getAttribute('data-theme') === 'dark';
@@ -1831,6 +1847,18 @@ __DATA_SCRIPTS_HTML__
       });
     });
 
+    document.querySelectorAll('[data-pred-vol-mode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.predVolMode === 'diff' ? 'diff' : 'pred';
+        vol3dOpts.predVolMode = mode;
+        try { localStorage.setItem('mod3d_dashboard_pred_vol_mode', mode); } catch (_) {}
+        document.querySelectorAll('[data-pred-vol-mode]').forEach(b => {
+          b.classList.toggle('active', b.dataset.predVolMode === mode);
+        });
+        scheduleVol3dRender();
+      });
+    });
+
     try {
       const savedTruthMode = localStorage.getItem('mod3d_dashboard_truth_relief_mode');
       if (savedTruthMode === 'field' || savedTruthMode === 'topo') {
@@ -1845,6 +1873,13 @@ __DATA_SCRIPTS_HTML__
         vol3dOpts.fieldMode = savedPredMode;
         document.querySelectorAll('[data-pred-relief-mode]').forEach(b => {
           b.classList.toggle('active', b.dataset.predReliefMode === savedPredMode);
+        });
+      }
+      const savedPredVolMode = localStorage.getItem('mod3d_dashboard_pred_vol_mode');
+      if (savedPredVolMode === 'pred' || savedPredVolMode === 'diff') {
+        vol3dOpts.predVolMode = savedPredVolMode;
+        document.querySelectorAll('[data-pred-vol-mode]').forEach(b => {
+          b.classList.toggle('active', b.dataset.predVolMode === savedPredVolMode);
         });
       }
     } catch (_) {}
@@ -3281,7 +3316,7 @@ vec3 worldToTex(vec3 p) {
 
 float readVal(vec3 uvw) {
   float a = (texture(uVol, uvw).r * 255.0 - 128.0) / 127.0;
-  if (uIsDiff == 1) {
+  if (uIsDiff >= 1) {
     float b = (texture(uVolRef, uvw).r * 255.0 - 128.0) / 127.0;
     return clamp((a * uVmaxA - b * uVmaxB) / max(1e-4, uVmaxDisplay), -1.0, 1.0);
   }
@@ -3296,6 +3331,22 @@ vec3 coolwarmColor(float u) {
   }
   vec3 posC = vec3(165.0 / 255.0, 0.0, 38.0 / 255.0);
   return mix(zeroC, posC, clamp(u, 0.0, 1.0));
+}
+
+// Distinct min-to-max diverging palette for 3D Predicted-minus-Truth difference voxels:
+// Deep Teal (-1) -> Bright Cyan (-0.5) -> Neutral (0) -> Warm Amber (+0.5) -> Vivid Magenta (+1)
+vec3 diffVolColor(float u) {
+  vec3 zeroC = vec3(0.95, 0.95, 0.95);
+  if (u < 0.0) {
+    float t = clamp(-u, 0.0, 1.0);
+    vec3 midNeg = vec3(0.05, 0.80, 0.82);
+    vec3 maxNeg = vec3(0.00, 0.36, 0.48);
+    return (t < 0.5) ? mix(zeroC, midNeg, t * 2.0) : mix(midNeg, maxNeg, (t - 0.5) * 2.0);
+  }
+  float t = clamp(u, 0.0, 1.0);
+  vec3 midPos = vec3(0.98, 0.65, 0.10);
+  vec3 maxPos = vec3(0.85, 0.08, 0.62);
+  return (t < 0.5) ? mix(zeroC, midPos, t * 2.0) : mix(midPos, maxPos, (t - 0.5) * 2.0);
 }
 
 vec3 lithologyColor(float valPhys) {
@@ -3546,9 +3597,11 @@ void main() {
     float baseA = clamp(pow(normS, 1.15) * uOpacity * 0.48, 0.0, 0.96);
     float stepA = 1.0 - pow(1.0 - baseA, dt * 34.0);
 
-    vec3 col = (uColormapMode == 1 && uIsDiff == 0)
-      ? lithologyColor(val * uVmaxDisplay)
-      : coolwarmColor(val);
+    vec3 col = (uIsDiff == 2)
+      ? diffVolColor(val)
+      : ((uColormapMode == 1 && uIsDiff == 0)
+        ? lithologyColor(val * uVmaxDisplay)
+        : coolwarmColor(val));
     // Gradient shading along |val|
     float gx = abs(readVal(uvw + vec3(uTexelStep.x, 0.0, 0.0))) - abs(readVal(uvw - vec3(uTexelStep.x, 0.0, 0.0)));
     float gy = abs(readVal(uvw + vec3(0.0, uTexelStep.y, 0.0))) - abs(readVal(uvw - vec3(0.0, uTexelStep.y, 0.0)));
@@ -3572,9 +3625,11 @@ void main() {
     float sM = clamp((mipMaxAbs - uThresh) / max(0.05, 1.0 - uThresh), 0.0, 1.0);
     float aM = clamp(pow(sM, 0.85) * min(1.0, uOpacity * 0.85), 0.0, 0.98);
     float wM = aM * (1.0 - accumAlpha);
-    vec3 cM = (uColormapMode == 1 && uIsDiff == 0)
-      ? lithologyColor(mipVal * uVmaxDisplay)
-      : coolwarmColor(mipVal);
+    vec3 cM = (uIsDiff == 2)
+      ? diffVolColor(mipVal)
+      : ((uColormapMode == 1 && uIsDiff == 0)
+        ? lithologyColor(mipVal * uVmaxDisplay)
+        : coolwarmColor(mipVal));
     accumCol += cM * wM;
     accumAlpha += wM;
   }
@@ -3768,7 +3823,8 @@ void main() {
       gl.bindTexture(gl.TEXTURE_3D, r.texVolA);
     }
 
-    if (isDiff && volBBytes && (dimChanged || r.lastRefB !== volBBytes)) {
+    const diffMode = (typeof isDiff === 'number') ? isDiff : (isDiff ? 1 : 0);
+    if (diffMode >= 1 && volBBytes && (dimChanged || r.lastRefB !== volBBytes)) {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_3D, r.texVolB);
       gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, nx, ny, nz, 0, gl.RED, gl.UNSIGNED_BYTE, volBBytes);
@@ -3827,7 +3883,7 @@ void main() {
     gl.uniform1f(L.uThresh, vol3dOpts.thresh);
     gl.uniform1f(L.uOpacity, vol3dOpts.opacity);
     gl.uniform1f(L.uSliceY, ((iySlice || 0) / Math.max(1, ny - 1)) * 2.0 - 1.0);
-    gl.uniform1i(L.uIsDiff, isDiff ? 1 : 0);
+    gl.uniform1i(L.uIsDiff, diffMode);
     gl.uniform1i(L.uIsMip, vol3dOpts.style === 'mip' ? 1 : 0);
     gl.uniform1i(L.uShowTerrain, (vol3dOpts.showTerrain && terrBytes) ? 1 : 0);
     gl.uniform1i(L.uShowSlice, vol3dOpts.showSlice ? 1 : 0);
@@ -4009,6 +4065,54 @@ void main() {
     return prepareFieldSurface(`${ep}:${sampleIdx}:${mode}`, obsObj, invObj, mode, nx, ny);
   }
 
+  function computeVolDiffRangeCached(cacheKey, pBytes, tBytes, vmaxP, vmaxT) {
+    if (!pBytes || !tBytes) return null;
+    if (vol3dDiffRangeCache.has(cacheKey)) return vol3dDiffRangeCache.get(cacheKey);
+    const n = Math.min(pBytes.length, tBytes.length);
+    const sP = (vmaxP || 1.0) / 127.0;
+    const sT = (vmaxT || 1.0) / 127.0;
+    let mn = 0.0, mx = 0.0;
+    for (let i = 0; i < n; ++i) {
+      const d = (pBytes[i] - 128) * sP - (tBytes[i] - 128) * sT;
+      if (d < mn) mn = d;
+      if (d > mx) mx = d;
+    }
+    const vmax = Math.max(0.05, Math.abs(mn), Math.abs(mx));
+    const res = { min: mn, max: mx, vmax };
+    if (vol3dDiffRangeCache.size > 256) vol3dDiffRangeCache.clear();
+    vol3dDiffRangeCache.set(cacheKey, res);
+    return res;
+  }
+
+  function drawDiffVolBar() {
+    if (!cvsDiffVolBar) return;
+    const ctx = cvsDiffVolBar.getContext('2d');
+    const w = cvsDiffVolBar.width, h = cvsDiffVolBar.height;
+    const grad = ctx.createLinearGradient(0, 0, w, 0);
+    grad.addColorStop(0.00, 'rgb(0, 92, 122)');     // Deep Teal (-1.0)
+    grad.addColorStop(0.25, 'rgb(13, 204, 209)');   // Vivid Cyan (-0.5)
+    grad.addColorStop(0.50, 'rgb(242, 242, 242)');  // Neutral (0.0)
+    grad.addColorStop(0.75, 'rgb(250, 166, 26)');   // Warm Amber (+0.5)
+    grad.addColorStop(1.00, 'rgb(217, 20, 158)');   // Vivid Magenta (+1.0)
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  function updateDiffVolBar(diffRange) {
+    if (!diffVolBarRow) return;
+    const show = (renderMode === '3d' && vol3dOpts.predVolMode === 'diff' && Boolean(diffRange));
+    diffVolBarRow.style.display = show ? 'flex' : 'none';
+    if (!show) return;
+    drawDiffVolBar();
+    if (dbarMin) dbarMin.textContent = (-diffRange.vmax).toFixed(2);
+    if (dbarMax) dbarMax.textContent = `+${diffRange.vmax.toFixed(2)}`;
+    if (dbarCaption) {
+      const sMin = diffRange.min.toFixed(2);
+      const sMax = `${diffRange.max >= 0 ? '+' : ''}${diffRange.max.toFixed(2)}`;
+      dbarCaption.innerHTML = `g/cm&sup3; (Pred &minus; Truth 3D Difference, range [${sMin}, ${sMax}]: Teal/Cyan = Min [&minus;] &bull; Neutral = 0 &bull; Amber/Magenta = Max [+])`;
+    }
+  }
+
   function updateFieldScaleBadge(surf) {
     if (bouguerBarRow) {
       const showBouguerBar = (renderMode === '3d' && vol3dOpts.showTerrain && surf && (surf.mode === 1 || surf.mode === 2));
@@ -4080,11 +4184,21 @@ void main() {
       }
 
       if (pBytes) {
-        drawVolume3D(cvsPred, pBytes, null, terrBytes, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, 112, true, predSurf);
+        const usePredDiff = (vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
+        const diffRange = usePredDiff
+          ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${currentSampleIndex}`, pBytes, tBytes, vmaxP, vmaxT)
+          : null;
+        updateDiffVolBar(diffRange);
+        if (usePredDiff && diffRange) {
+          drawVolume3D(cvsPred, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, 112, true, predSurf);
+        } else {
+          drawVolume3D(cvsPred, pBytes, null, terrBytes, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, 112, true, predSurf);
+        }
         if (chkShowDiff.checked && tBytes) {
-          drawVolume3D(cvsDiff, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, vmaxT * 0.7, iySlice, true, 112, true, diffSurf);
+          drawVolume3D(cvsDiff, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, vmaxT * 0.7, iySlice, 2, 112, true, diffSurf);
         }
       } else {
+        updateDiffVolBar(null);
         const msg3d = !vMeta
           ? "No 3D volume sidecars (vol3d_meta.js) found for this run"
           : `No 3D snapshot recorded for Epoch ${ep}`;
@@ -4096,6 +4210,7 @@ void main() {
 
     const epCur = entry.epoch || (currentIndex + 1);
     updateFieldScaleBadge(null);
+    updateDiffVolBar(null);
     const sd = getSample2DSliceData(currentSampleIndex, entry);
     updatePredEpochBadge(epCur, sd.from3d ? sd.ep3dKey : null, sd.from3d ? sd.hasPred3d : true);
     updateVol3dStatusPill(epCur, sd.from3d ? sd.ep3dKey : null, sd.from3d ? sd.hasPred3d : true);
@@ -4264,10 +4379,24 @@ void main() {
           else drawPlaceholder(cvsT, "No 3D");
         }
         if (cvsP) {
-          if (pBytes) drawVolume3D(cvsP, pBytes, null, terrBytes, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, stepsMini, false, predSurf);
-          else drawPlaceholder(cvsP, "No 3D");
+          if (pBytes) {
+            const usePredDiff = (vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
+            const diffRange = usePredDiff
+              ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${i}`, pBytes, tBytes, vmaxP, vmaxT)
+              : null;
+            if (i === currentSampleIndex) updateDiffVolBar(diffRange);
+            if (usePredDiff && diffRange) {
+              drawVolume3D(cvsP, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, stepsMini, false, predSurf);
+            } else {
+              drawVolume3D(cvsP, pBytes, null, terrBytes, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, stepsMini, false, predSurf);
+            }
+          } else {
+            if (i === currentSampleIndex) updateDiffVolBar(null);
+            drawPlaceholder(cvsP, "No 3D");
+          }
         }
       }
+      if (vol3dOpts.predVolMode !== 'diff') updateDiffVolBar(null);
       updatePredEpochBadge(ep, ep3dKey, anyPred);
       updateVol3dStatusPill(ep, ep3dKey, anyPred);
       return;
@@ -4279,6 +4408,7 @@ void main() {
     updatePredEpochBadge(epCur, ep3d2d, ep3d2d != null ? has3d2d : true);
     updateVol3dStatusPill(epCur, ep3d2d, ep3d2d != null ? has3d2d : true);
     updateFieldScaleBadge(null);
+    updateDiffVolBar(null);
     // Paint each visible sample's truth and predicted cross-sections
     for (let i = start; i < end; ++i) {
       const sd = getSample2DSliceData(i, entry);
