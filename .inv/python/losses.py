@@ -681,15 +681,27 @@ class CompoundInversionLoss(nn.Module):
 
     def _unit_and_instance_iou_loss_v6(self, pn, tn, fg_mask, d3, w_z, sub_mask,
                                        u_masks, u_d3, t_dil3, unit_id=None,
-                                       symmetric: bool = False, pre_unit_masks=None, pre_unit_d3=None):
-        """Unit_id-aware Tversky / symmetric Dice + smooth unit support IoU (fast contiguous bmm)."""
+                                       symmetric: bool = False, pre_unit_masks=None, pre_unit_d3=None,
+                                       extent_norm_v12: bool = False):
+        """Unit_id-aware Tversky / symmetric Dice + smooth unit support IoU (fast contiguous bmm).
+
+        When ``extent_norm_v12=True``, every geological unit ``u`` is normalized strictly by its
+        own voxel extent ``|T_u|`` (including a proportional share of far background FP) so a
+        10-voxel error on a 100-voxel body costs ~9x more than a 10-voxel error on a 1000-voxel
+        body, and large bodies produce cleanly normalized ``[0, 1]`` IoU regardless of volume.
+        """
         _, _, D, H, W = tn.shape
         kd = 9 if D >= 9 else (D if D % 2 == 1 else max(1, D - 1))
         kh = 9 if H >= 9 else (H if H % 2 == 1 else max(1, H - 1))
         kw = 9 if W >= 9 else (W if W % 2 == 1 else max(1, W - 1))
-        alpha, beta = (0.5, 0.5) if symmetric else (self.tversky_alpha, self.tversky_beta)
-        iso_alpha, iso_beta = (1.0, 1.0) if symmetric else (alpha, beta)
-        sig_slope = 8.0 if symmetric else 6.0
+        if extent_norm_v12:
+            alpha, beta = 0.42, 0.58  # gentle FN-aware Tversky for thin sheets / multi-aspect
+            iso_alpha, iso_beta = 1.0, 1.0  # exact Jaccard IoU (TP / (TP + FP + FN))
+            sig_slope = 8.0
+        else:
+            alpha, beta = (0.5, 0.5) if symmetric else (self.tversky_alpha, self.tversky_beta)
+            iso_alpha, iso_beta = (1.0, 1.0) if symmetric else (alpha, beta)
+            sig_slope = 8.0 if symmetric else 6.0
         with torch.no_grad():
             bg_ref = (
                 (tn.abs() * fg_mask).flatten(1).sum(1) / fg_mask.flatten(1).sum(1).clamp_min(1.0)
@@ -729,6 +741,9 @@ class CompoundInversionLoss(nn.Module):
                 grp_d3 = u_d3
             grp_zone = grp_d3 * (1.0 - (fg_mask - grp_masks)).clamp_min(0.0) * sub_mask
             present_u = (grp_masks.flatten(2).sum(2) > 0).to(pn.dtype)
+            if extent_norm_v12:
+                from v12.losses import augment_unit_zones_with_far_bg
+                grp_zone = augment_unit_zones_with_far_bg(grp_zone, d3, sub_mask, present_u)
             gm_w = (grp_masks * w_z).flatten(2)
             gz_w = (grp_zone * w_z).flatten(2)
 
@@ -771,6 +786,9 @@ class CompoundInversionLoss(nn.Module):
         u_tver = (1.0 - (u_tp + 1e-6) / (u_tp + alpha * u_fp + beta * u_fn + 1e-6)).clamp_min(0.0)
         u_iso = (1.0 - (iso_tp + 1e-6) / (iso_tp + iso_alpha * iso_fp + iso_beta * iso_fn + 1e-6)).clamp_min(0.0)
 
+        if extent_norm_v12:
+            from v12.losses import combine_extent_normalized_unit_iou
+            return combine_extent_normalized_unit_iou(u_tver, u_iso, present_u)
         u_comb = (0.5 * u_tver + 0.5 * u_iso) * present_u
         l_unit_iou = (u_comb.sum(1) / present_u.sum(1).clamp_min(1.0)).mean()
         return 0.45 * l_inst_tversky + 0.55 * l_unit_iou
@@ -779,7 +797,8 @@ class CompoundInversionLoss(nn.Module):
                 pointwise_scale: float = 1.0, member_target_scale: float = 1.0,
                 max_unit_id: int | None = None, stats_as_tensors: bool = False):
         force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
-        is_v11 = bool(aux is not None and aux.get("is_v11", False))
+        is_v12 = bool(aux is not None and aux.get("is_v12", False))
+        is_v11 = bool(aux is not None and (aux.get("is_v11", False) or is_v12))
         is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
         is_v9 = bool(aux is not None and aux.get("is_v9", False))
         is_v7 = bool(aux is not None and aux.get("is_v7", False))
@@ -933,12 +952,13 @@ class CompoundInversionLoss(nn.Module):
                 pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, band_d3, t_dil3,
                 unit_id=unit_id, symmetric=use_unit_id_v9_2,
                 pre_unit_masks=u_id_masks, pre_unit_d3=u_id_d3,
+                extent_norm_v12=is_v12,
             )
         else:
             l_unit_inst_iou = self._unit_and_instance_iou_loss(
                 pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, band_d3, t_dil3
             )
-        l_iou_comb = 0.45 * l_dice + 0.55 * l_unit_inst_iou
+        l_iou_comb = (0.20 * l_dice + 0.80 * l_unit_inst_iou) if is_v12 else (0.45 * l_dice + 0.55 * l_unit_inst_iou)
 
         # Fixed-denominator 3D face-jump loss + local-contrast contact sharpness + interior body flatness
         dp, dt = _grad3d(pn), _grad3d(tn)
@@ -1062,12 +1082,23 @@ class CompoundInversionLoss(nn.Module):
             mgs_t = self.zhdanov.minimum_gradient_support(tn, self.e_rel)
             l_mgs = self.lambda_ms * (mgs_p - mgs_t).abs()
 
-        eff_lambda_amp = max(float(self.lambda_amp), 0.20) if is_v6 and self.lambda_amp > 0 else float(self.lambda_amp)
+        eff_lambda_amp = (
+            max(float(self.lambda_amp), 0.32 if is_v12 else 0.20)
+            if is_v6 and self.lambda_amp > 0
+            else float(self.lambda_amp)
+        )
         pw_s = float(pointwise_scale)
         mt_s = float(member_target_scale)
-        l_sup = (mt_s * (0.23 * (pw_s * (l_fg + l_rel_l1) + l_iou_comb + l_grad) + 0.12 * l_band
-                         + eff_lambda_amp * l_amp_cons)
-                 + l_halo + l_mgs)
+        if is_v12:
+            from v12.losses import combine_v12_supervision_loss
+            l_sup = combine_v12_supervision_loss(
+                l_fg, l_rel_l1, l_iou_comb, l_grad, l_band, l_amp_cons,
+                l_halo, l_mgs, eff_lambda_amp, pw_s, mt_s,
+            )
+        else:
+            l_sup = (mt_s * (0.23 * (pw_s * (l_fg + l_rel_l1) + l_iou_comb + l_grad) + 0.12 * l_band
+                             + eff_lambda_amp * l_amp_cons)
+                     + l_halo + l_mgs)
 
         l_cls = torch.zeros((), device=m_pred.device)
         if aux is not None and "logits" in aux and self.lambda_cls > 0:
@@ -1292,8 +1323,11 @@ class CompoundInversionLoss(nn.Module):
                 contact_vox=contact_vox, unit_id=unit_id, is_v6=is_v6, pre_unit_masks=u_id_masks,
             )
 
-        # v9.2/v11: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
-        eff_lambda_keel = ((0.07 if is_v11 else 0.12) if is_v9_2 else 0.0) if self.lambda_keel is None else self.lambda_keel
+        # v9.2/v11/v12: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
+        eff_lambda_keel = (
+            ((0.10 if is_v12 else (0.07 if is_v11 else 0.12)) if is_v9_2 else 0.0)
+            if self.lambda_keel is None else self.lambda_keel
+        )
         l_keel = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
         if eff_lambda_keel > 0.0:
             l_keel = self._compute_keel_centroid_loss(
@@ -1623,6 +1657,7 @@ class CompoundInversionLoss(nn.Module):
                 "is_v9_1": bool(aux_k.get("is_v9_1", False)) if aux_k is not None else False,
                 "is_v9_2": bool(aux_k.get("is_v9_2", False)) if aux_k is not None else False,
                 "is_v11": bool(aux_k.get("is_v11", False)) if aux_k is not None else False,
+                "is_v12": bool(aux_k.get("is_v12", False)) if aux_k is not None else False,
             }
             if aux_k is not None and aux_k.get("use_v3_loss", False):
                 aux_mean["use_v3_loss"] = True

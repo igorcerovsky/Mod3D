@@ -549,6 +549,7 @@ def make_v6_val_buckets(
     chunk_size: int = 8,
     in_channels: int = 5,
     v10_physics: bool = False,
+    v12_physics: bool = False,
 ):
     """Build 4 stratified v6/v7 validation buckets matching primary ground + large + airborne + multi-aspect:
 
@@ -593,9 +594,11 @@ def make_v6_val_buckets(
     for name, s_off, r_tuple, o_map, c_map, f_idx, d_kw, s_kw in specs:
         d_kw_eff = dict(d_kw)
         s_kw_eff = dict(s_kw)
-        if v10_physics:
+        if v10_physics or v12_physics:
             d_kw_eff["v10_physics"] = True
             s_kw_eff["v10_physics"] = True
+        if v12_physics:
+            d_kw_eff["v12_physics"] = True
         out[name] = _build_v6_bucket_chunks(
             n_per_bucket, seed + s_off, device, grid, o_map, c_map,
             r_tuple, f_idx, d_kw_eff, s_kw_eff, chunk_size=chunk_size,
@@ -739,11 +742,12 @@ def _infer_eval_model_cfg(model, clearance_clamp=None):
     model_variant = str(getattr(model, "variant", "") or "").lower()
     model_in_ch = getattr(model, "in_channels", None)
     is_v7 = (
-        model_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+        model_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
         or "V7" in type(model).__name__
         or "V8" in type(model).__name__
         or "V9" in type(model).__name__
         or "V11" in type(model).__name__
+        or "V12" in type(model).__name__
         or (model_in_ch is not None and int(model_in_ch) >= 6)
     )
     is_v6 = (
@@ -953,6 +957,8 @@ def main():
     ap.add_argument("--v6-buckets", action="store_true", help="evaluate all 4 v6 stratified validation buckets")
     ap.add_argument("--v10-physics", action="store_true",
                     help="enable v10/v11 physics (salt_dome, correlated noise, quadratic bowl drift) in 4-bucket eval")
+    ap.add_argument("--v12-physics", action="store_true",
+                    help="enable v12 physical resolvability filtering (R_eq/d_obs >= 0.30) + v10 physics in 4-bucket eval")
     ap.add_argument("--export-examples", type=str, default="", help="save 16-sample dashboard Truth/Pred X-Z figure to PNG")
     ap.add_argument("--export-vol3d", type=str, default="", help="write 3D volume sidecar files (.json/.js) to directory for dashboard 3D mode")
     ap.add_argument("--samples-per-category", type=int, default=1, help="samples per category in showcase (default 1, e.g. 8 for full web demo)")
@@ -972,8 +978,8 @@ def main():
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
     model.load_state_dict(ck["model_state_dict"])
     model.to(args.device).eval()
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
-    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
     h_min = -220.0 if is_v6_family else -85.0
     op = TerrainGravityOperator(*grid, h_min=h_min).to(args.device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_family else 4.0
@@ -1003,7 +1009,8 @@ def main():
         }
         buckets = make_v6_val_buckets(
             n_pb, args.seed, op, op_bank, args.device, grid,
-            subvox_cap_bank=cap_bank, in_channels=in_ch, v10_physics=bool(args.v10_physics),
+            subvox_cap_bank=cap_bank, in_channels=in_ch,
+            v10_physics=bool(args.v10_physics), v12_physics=bool(args.v12_physics),
         )
         use_fgn_eval = int(args.fgn_k) >= 2 and hasattr(model, "forward_ensemble")
         fgn_crit = None

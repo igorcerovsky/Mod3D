@@ -1551,7 +1551,7 @@ def _assign_unit_ids_from_piecewise(rho):
 
 def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
                      large_prob=LARGE_BODY_PROB_V6, scene_type=None, return_meta=False,
-                     v10_physics: bool = False):
+                     v10_physics: bool = False, v12_physics: bool = False):
     """Generate v6 geological model returning ``(rho, unit_id[, meta])`` below terrain ``t``.
 
     Covers primary waste-disposal/landfill/basin/pluton large footprints (~22%), 3D structural geology
@@ -1628,7 +1628,7 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
         unit_id = np.zeros((nz, nx, ny), dtype=np.int32)
         n_b = 1 if rng.random() < 0.35 else int(rng.integers(2, 5))
         bm = 0 if rng.random() < 0.25 else 3
-        min_gr = 0.05 if rng.random() < 0.40 else 0.14
+        min_gr = (0.10 if v12_physics else 0.05) if rng.random() < 0.40 else 0.14
         blocked = np.zeros((nz, nx, ny), dtype=bool)
         max_g = 0.0
         next_uid = 1
@@ -1654,6 +1654,11 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
                 rz = rng.uniform(1.0, 5.2) * vs
                 dip = float(rng.uniform(-0.45, 0.45)) if rng.random() < 0.38 else 0.0
                 is_box = rng.random() >= 0.52
+            if v12_physics:
+                from v12.physics import max_resolvable_gap_cells
+                max_gap_cells = max_resolvable_gap_cells(rx, ry, rz, dx, dz)
+                if gap > max_gap_cells:
+                    gap = float(rng.uniform(0.5, max(0.6, max_gap_cells)))
             th = rng.uniform(0.0, math.pi)
             reach_x, reach_y, z_ext = _primitive_reaches(rx, ry, rz, th, dip, is_box)
             mx = bm + (0.3 * reach_x if bm == 0 else reach_x)
@@ -1780,18 +1785,49 @@ def _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=GROUND_PROB_V6, ma
     return _guard_airborne_snr_v6(rng, rho, t, clr_map, dx, dz, keep_blurred_prob=0.10)
 
 
+def _enforce_physical_resolvability_v12(
+    rho, unit_id, t, clr_map, dz, dx,
+    min_r_over_d: float = 0.30,
+    min_rel_g: float = 0.08,
+    min_voxels: int = 27,
+):
+    """Delegate v12 physical resolvability pruning to the decoupled ``v12.physics`` module."""
+    from v12.physics import enforce_physical_resolvability_v12
+    return enforce_physical_resolvability_v12(
+        rho, unit_id, t, clr_map, dz, dx,
+        min_r_over_d=min_r_over_d,
+        min_rel_g=min_rel_g,
+        min_voxels=min_voxels,
+        finalize_fn=_finalize_units_v6,
+    )
+
+
 def sample_geometry_v6(rng, nx=NX, ny=NY, nz=NZ, dx=CELL, dy=CELL, dz=CELL,
                        hard_prob=0.50, fault_prob=0.40, large_prob=LARGE_BODY_PROB_V6,
                        ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
-                       scene_type=None, v10_physics: bool = False):
-    """Draw one v6 geometry + 2D spatial clearance sample ``(rho, unit_id, t, clearance_map, noise_frac)``."""
-    t = random_terrain(rng, nx, ny, nz * dz)
-    rho, unit_id, _ = random_bodies_v6(
-        rng, t, nz, dz, dx,
-        hard_prob=hard_prob, fault_prob=fault_prob, large_prob=large_prob,
-        scene_type=scene_type, return_meta=True, v10_physics=v10_physics,
-    )
-    clr_map = _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=ground_prob, max_airborne=max_airborne)
+                       scene_type=None, v10_physics: bool = False, v12_physics: bool = False):
+    """Draw one v6/v10/v12 geometry + 2D spatial clearance sample ``(rho, unit_id, t, clearance_map, noise_frac)``."""
+    max_tries = 5 if v12_physics else 1
+    best_fallback = None
+    for _ in range(max_tries):
+        t = random_terrain(rng, nx, ny, nz * dz)
+        rho, unit_id, _ = random_bodies_v6(
+            rng, t, nz, dz, dx,
+            hard_prob=hard_prob, fault_prob=fault_prob, large_prob=large_prob,
+            scene_type=scene_type, return_meta=True,
+            v10_physics=(v10_physics or v12_physics),
+            v12_physics=v12_physics,
+        )
+        clr_map = _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=ground_prob, max_airborne=max_airborne)
+        if not v12_physics:
+            noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
+            return rho, unit_id, t, clr_map, noise_frac
+        rho_f, uid_f, ok = _enforce_physical_resolvability_v12(rho, unit_id, t, clr_map, dz, dx)
+        if ok:
+            noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
+            return rho_f, uid_f, t, clr_map, noise_frac
+        best_fallback = (rho, unit_id, t, clr_map)
+    rho, unit_id, t, clr_map = best_fallback
     noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
     return rho, unit_id, t, clr_map, noise_frac
 
@@ -1887,13 +1923,14 @@ class BodyTerrainDataset(Dataset):
                  seed=None, hard_prob=0.50, fault_prob=0.0, clearance_range=CLEARANCE,
                  aspect_ratios=None, v6_mode=False, large_prob=LARGE_BODY_PROB_V6,
                  ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
-                 v10_physics: bool = False):
+                 v10_physics: bool = False, v12_physics: bool = False):
         self.n, self.seed, self.hard_prob = n_samples, seed, float(hard_prob)
         self.fault_prob = float(fault_prob)
         self.clearance_range = tuple(clearance_range)
         self.aspect_ratios = tuple(float(a) for a in aspect_ratios) if aspect_ratios else None
         self.v6_mode = bool(v6_mode)
-        self.v10_physics = bool(v10_physics)
+        self.v10_physics = bool(v10_physics or v12_physics)
+        self.v12_physics = bool(v12_physics)
         self.large_prob = float(large_prob)
         self.ground_prob = float(ground_prob)
         self.max_airborne = float(max_airborne)
@@ -1954,6 +1991,7 @@ class BodyTerrainDataset(Dataset):
                 hard_prob=cur_hard, fault_prob=cur_fault,
                 large_prob=cur_large, ground_prob=cur_ground,
                 max_airborne=cur_air_max, v10_physics=self.v10_physics,
+                v12_physics=self.v12_physics,
             )
             noise_seed = int(rng.integers(0, 2**31 - 1))
             items = (

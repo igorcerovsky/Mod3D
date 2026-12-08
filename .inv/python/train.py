@@ -614,7 +614,7 @@ def parse_args():
     p.add_argument("--lambda-coherence", type=float, default=None,
                    help="composite-safe body-lithology coherence weight (default: 0.12 for v9.1/v9.2, 0.0 otherwise)")
     p.add_argument("--lambda-keel", type=float, default=None,
-                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.07 for v11, 0.12 for v9.2, 0.0 otherwise)")
+                   help="sign/unit gentle-asymmetric centroid + deep-keel loss weight (default: 0.10 for v12, 0.07 for v11, 0.12 for v9.2, 0.0 otherwise)")
     p.add_argument("--lambda-denoise", type=float, default=None,
                    help="affine-detrend-invariant dual 2D denoiser loss weight (default: 0.18 for v9.2/v11, 0.0 otherwise)")
     p.add_argument("--fgn-k", type=int, default=1,
@@ -641,10 +641,13 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+    p.add_argument("--variant", type=str, default="v5", choices=["v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
                    help="model architecture variant (default: v5)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
-                   help="v5/v6/v7/v9/v11/v11.1 capacity tier: slim, base, heavy")
+                   help="v5/v6/v7/v9/v11/v11.1/v12 capacity tier: slim, base, heavy")
+    p.add_argument("--no-deriv-stem", action="store_true", help="v12 ablation: disable 1VD/THDR/sin(TDR) derivative stem")
+    p.add_argument("--no-stage2-pd2", action="store_true", help="v12 ablation: disable 2nd full-res Stage-2 primal-dual step")
+    p.add_argument("--no-amp-proj", action="store_true", help="v12 ablation: disable 2x2 polarity-separated physics amplitude projection")
     p.add_argument("--no-pre-denoiser", action="store_true", help="v11/v11.1 ablation: disable front-end pre-denoiser before enc0")
     p.add_argument("--no-dct-stem", action="store_true", help="v11/v11.1 ablation: disable static 2D-DCT harmonic continuation branch")
     p.add_argument("--no-perceiver-lift", action="store_true", help="v11/v11.1 ablation: disable Perceiver 2D->3D cross-attention lifter")
@@ -695,7 +698,23 @@ def main():
     depth_total = NZ * CELL
 
     eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
-    if args.variant in ("v11", "v11.1"):
+    if args.variant == "v12":
+        from v12.model import V12_SIZE_PRESETS
+        arch = dict(V12_SIZE_PRESETS[args.model_size])
+        arch["dropout"] = eff_dropout
+        if args.no_eq_denoiser:
+            arch["use_eq_denoiser"] = False
+        if args.no_deriv_stem:
+            arch["use_deriv_stem"] = False
+        if args.no_stage2_pd2:
+            arch["use_stage2_pd2"] = False
+        if args.no_amp_proj:
+            arch["use_amp_proj"] = False
+        if args.no_stage1_xy_attn:
+            arch["use_stage1_xy_attn"] = False
+        if args.no_spatial_fgn:
+            arch["use_spatial_fgn"] = False
+    elif args.variant in ("v11", "v11.1"):
         presets_v11 = V11_1_SIZE_PRESETS if args.variant == "v11.1" else V11_SIZE_PRESETS
         if presets_v11 is None:
             raise RuntimeError(f"--variant {args.variant} requires V11/V11.1 presets in model_swin3d.py / model_v11.py")
@@ -764,7 +783,7 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1") and ck_variant != args.variant:
+        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12") and ck_variant != args.variant:
             migrating = True
             print(
                 f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
@@ -794,14 +813,15 @@ def main():
                 print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
-    is_v11 = variant in ("v11", "v11.1")
-    is_v9_2 = variant in ("v9.2", "v11", "v11.1")
-    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1")
+    is_v12 = variant == "v12"
+    is_v11 = variant in ("v11", "v11.1", "v12")
+    is_v9_2 = variant in ("v9.2", "v11", "v11.1", "v12")
+    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    is_v5_or_v6 = variant in ("v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
     fgn_k = max(1, int(args.fgn_k)) if is_v11 else 1
     fgn_val_k = (fgn_k if args.fgn_val_k is None else max(1, int(args.fgn_val_k))) if is_v11 else 1
     eff_lambda_crps = (1.0 if fgn_k >= 2 else 0.0) if args.lambda_crps is None else float(args.lambda_crps)
@@ -851,7 +871,7 @@ def main():
         args.steps * args.batch_size, *grid, hard_prob=hard_prob,
         fault_prob=fault_prob, clearance_range=clear_rng, aspect_ratios=asp_list,
         v6_mode=use_v6_data, large_prob=large_prob, ground_prob=ground_prob,
-        v10_physics=is_v9_2,
+        v10_physics=is_v9_2, v12_physics=is_v12,
     )
     loader = _build_train_loader(train_ds, args.batch_size, num_workers)
 
@@ -909,7 +929,7 @@ def main():
     if ck_resumed is not None and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=not migrating)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""

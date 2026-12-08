@@ -162,11 +162,19 @@ Auditing `v11` across potential-field inverse theory, live `v11_heavy` telemetry
    * Add a zero-init low-rank spatial noise basis mapped from `z_noise` (keeping the exact `(1, 32)` 2nd ONNX input contract) injected at the `(8, 16, 16)` 3D bottleneck before `blocks` during Phase-2 Fair-CRPS fine-tuning.
    * **Warm-Start Path**: Inactive during Phase 1 (`z_noise = None`); zero-init residual on Phase-2 launch.
 
-#### Tier B — `v12` (From-Scratch Architecture & Multi-Physics Horizon)
+#### Tier B — `v12` (IoU-Maximizing Architecture, Decoupled in [`.inv/python/v12/`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/README.md))
 
-* **Wider Stage-2 Decoder, Higher-Res Lifting, Stage-2 PD2 & Normalized Spatial FGN**: Widen `ch_vox` (`36 → 48`), lift Perceiver cross-attention to `32×32`, evaluate a 2nd full-resolution `g_64` primal-dual step (`Stage-2 PD2`), and replace the unnormalized additive `s_z * s_xy` spatial FGN term (`0.25%` of `v` RMS in `v11.1`) with normalized spatial `AdaGN`/FiLM modulation for multi-body posterior independence (benchmark MPS RAM/speed carefully on 32 GB Apple Silicon first).
-* **Multi-Physics & Hard-Constraint Conditioning (ClimaX-Style Tokenization)**: Extend the 6-channel input contract to jointly invert gravity $\Delta g_z$, vertical gravity gradient $g_{zz}$ / FTG, total magnetic intensity $\Delta T$, and optional borehole/drillhole hard-constraint masks (paired with C++ `NeuralPriorInference` updates).
-* **Auxiliary `v10_physics` 5th Validation Suite**: Log an independent `v10_physics=True` validation score (`salt_dome`, quadratic bowl drift, correlated noise) alongside the legacy 4-bucket `val_loss` so cross-version comparisons remain unbroken while `v10_physics` robustness is tracked every epoch.
+Implemented as a self-contained package ([`v12/blocks.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/blocks.py), [`v12/model.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/model.py), [`v12/physics.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/physics.py), [`v12/losses.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/losses.py), [`v12/test_v12.py`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/test_v12.py); `2.14 M` `slim`, `4.25 M` `base`, `10.65 M` `heavy`) while preserving the **6-channel `(1, 6, 64, 64)` C++ ONNX drop-in contract** (zero borehole inputs) and **CoreML MLProgram ANE compatibility (`97.6%`, MPS FP16 `NaN=0`)**:
+
+* **5 Architecture Pillars (`v12/blocks.py` & `v12/model.py`)**:
+  1. `PolarityAmplitudeProjector`: closed-form FP16-safe (`.mean()`) $2 \times 2$ Cramer's-rule polarity-separated gravity fit directly targeting `v11.1`'s `#1` `+0.037–0.044` under-amplitude IoU leak.
+  2. `PotentialFieldDerivativeStem2D`: internal `[1VD, THDR, sin(TDR)]` computed via static 2D-DCT + Butterworth roll-off + 4-cell cosine taper from post-Option-C denoised gravity.
+  3. **Stage-2 PD2 + Wider Full-Res Decoder (`ch_vox: 32 / 40 / 48`)**: 2nd full-resolution `(32, 64, 64)` `g_64` primal-dual step (`--no-stage2-pd2`).
+  4. `MetricVerticalBiasMLP`: physical metric depth $z \cdot \text{aspect}$ and sensor clearance attention bias in `MetricAxialV2Block3D` and `MetricVerticalCLABlock3D`.
+  5. **Normalized Spatial FGN (`fgn_spatial_adagn`)**: `LayerNorm(4)` + zero-init spatial `AdaGN` (`scale + shift`) at the `(8, 16, 16)` bottleneck for multi-body posterior independence.
+* **Physical Resolvability Filtering (`v12/physics.py`, `v12_physics=True`)**: Couples primitive burial depth to $R_{\text{eq}}$ and prunes unresolvable units ($N_{\text{vox}} < 27$, $R_{\text{eq}}/d_{\text{obs}} < 0.30$, or $g_{\text{est}} < 0.08 \max_u g_{\text{est}}$).
+* **Extent-Normalized Per-Unit IoU Loss (`v12/losses.py`, `is_v12=True`)**: Normalizes each unit strictly by its own voxel extent $|T_u|$ (with $1/U_{\text{present}}$ far-background FP attribution and IoU-first `0.36` weight), verified at **`8.88×`** higher loss for a 10-voxel error on a 100-voxel body vs. a 1000-voxel body and exact **`1.00×`** invariance across large vs. small bodies at equal fractional error.
+* Supports one-flag ablations: `--no-deriv-stem`, `--no-stage2-pd2`, `--no-amp-proj` (plus inherited `--no-eq-denoiser`, `--no-stage1-xy-attn`, `--no-spatial-fgn`). See [`v12/README.md`](file:///Users/igorcerovsky/Documents/Mod3D/.inv/python/v12/README.md) for full details and benchmarks.
 
 #### Recommended Execution Plan (`v11` → `v11.1` → Phase 2)
 
@@ -405,6 +413,16 @@ caffeinate -i .venv/bin/python -u train.py \
   --warmup-epochs 10 --curriculum-epochs 25 --dropout 0.05 \
   --lambda-keel 0.07 --grad-clip 1.5 --hard-prob 0.60 \
   --vol3d-stride 10 --save-dir ./checkpoints_v11_heavy
+
+# v12 heavy Phase 1 (from scratch: decoupled v12/ package, physical resolvability + extent-normalized IoU)
+# M4 32 GB MPS benchmark: B=2 x grad-accum 4 -> eff B=8 (~1.33 s/step, 6.27 GB driver RAM; base B=4 -> 8.58 GB).
+# Ablations: --no-deriv-stem, --no-stage2-pd2, --no-amp-proj (see .inv/python/v12/README.md).
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v12 --model-size heavy \
+  --epochs 200 --steps 400 --batch-size 2 --grad-accum 4 --lr 2.5e-4 \
+  --warmup-epochs 10 --curriculum-epochs 20 --dropout 0.05 \
+  --lambda-keel 0.10 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v12_heavy
 
 # v11.1 heavy Phase 1 (warm-start from finished v11_heavy best: Option C EqLayer + Tier A upgrades)
 # First 4 epochs freeze the backbone to warm up EquivalentLayerDenoiser2D cleanly before full fine-tuning.

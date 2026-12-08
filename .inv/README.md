@@ -159,10 +159,11 @@ Building on Igor Cerovský's original `Inv3D` research (voxelization, kernel pre
     ├── dataset.py              # Stratified/deformed bodies, cavities, bimodal landfills, faults, C++ detrend parity & clearance
     ├── forward.py              # Multi-channel draped Nagy-prism (level_stride, fused bmm, h_min elevated drape) & SubvoxelCapOperator
     ├── denoiser_eq.py          # v11.1 Option C EquivalentLayerDenoiser2D (4-step FISTA multigrid Nagy-prism + conservative prox)
-    ├── model_swin3d.py         # v1–v9.2 Swin3D architectures + create_model factory (v1–v11.1 presets)
+    ├── model_swin3d.py         # v1–v9.2 Swin3D architectures + create_model factory (v1–v12 presets)
     ├── model_v11.py            # v11/v11.1 Weather/Physics Transformer: EqLayer denoiser, Swin-V2/DCT/Perceiver/CLA/XY-Attn, 2-step PD & FGN
-    ├── losses.py               # CompoundInversionLoss: per-unit misfit, wide-dynamic-range l_data, coherence, keel, decoupled denoiser & Fair CRPS
-    ├── train.py                # On-the-fly training loop (v1–v11.1, Phase-1 & Phase-2 --fgn-k/--fgn-lr-mult, --grad-accum, pure FP32, ModelEMA)
+    ├── v12/                    # Decoupled v12 IoU-maximizing package (README.md, blocks.py, model.py, physics.py, losses.py, test_v12.py)
+    ├── losses.py               # CompoundInversionLoss: per-unit misfit, v12 extent-normalized IoU, wide-dynamic-range l_data, coherence, keel & Fair CRPS
+    ├── train.py                # On-the-fly training loop (v1–v12, Phase-1 & Phase-2 --fgn-k/--fgn-lr-mult, --grad-accum, pure FP32, ModelEMA)
     ├── dashboard.py            # Decoupled GUI/matplotlib TrainingMonitor & HTML5/WebGL2 dashboard (expandable charts, CRPS & weighted losses)
     ├── export_demo.py          # Exports multi-model best-epoch 2D/3D static viewer bundles into .inv/demo/
     ├── evaluate.py             # Multi-body vertical-cylinder centroid dz, smooth IoU, 4-bucket & --v10-physics eval, --fgn-k CRPS & calibration
