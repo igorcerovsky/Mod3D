@@ -2331,7 +2331,9 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
                    bouguer_err_prob: float = 0.0,
                    anisotropic_clutter: bool = False,
                    return_detrend_modes: bool = False,
-                   v10_physics: bool = False):
+                   v10_physics: bool = False,
+                   max_nuisance_rel_rms: float = 0.0,
+                   return_clean_aligned: bool = False):
     """Batched forward on ``op``'s device. Returns ``(obs_noisy, obs_clean, z_obs[, valid_mask][, detrend_modes])``.
 
     ``obs_clean`` is always the exact un-detrended gravity field of clean ``rho`` (for ``l_data``).
@@ -2504,6 +2506,7 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
         noisy = infill_missing_obs(noisy, valid_mask)
 
     detrend_modes = ["raw"] * b
+    exec_modes = ["raw"] * b
     if v6_physics:
         if pregrid_blur_prob > 0.0:
             grid_k = torch.arange(-2, 3, device=rho.device, dtype=rho.dtype)
@@ -2526,7 +2529,6 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
         mode_names = ("border_planar", "planar", "constant", "raw")
         xs_n = torch.linspace(-1.0, 1.0, nx, device=rho.device, dtype=rho.dtype)[:, None]
         ys_n = torch.linspace(-1.0, 1.0, ny, device=rho.device, dtype=rho.dtype)[None, :]
-        exec_modes = ["raw"] * b
         for i in range(b):
             rng_i = rng_np if rng_list is None else rng_list[i]
             u_m = float(_rand_uniform(rng_i, 0.0, 0.999999, (1,), rho.device, rho.dtype).item())
@@ -2551,6 +2553,40 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
                     quad = (quad - quad.mean()) * float(peak[i].item())
                     noisy[i, 0].add_(quad)
         noisy = apply_mod3d_detrend(noisy, exec_modes)
+
+    clean_aligned = None
+    clean_vm = None
+    if float(max_nuisance_rel_rms) > 0.0 or return_clean_aligned:
+        clean_aligned = apply_mod3d_detrend(clean.clone(), exec_modes) if v6_physics else clean.clone()
+        if float(max_nuisance_rel_rms) > 0.0:
+            from v12.physics import cap_stacked_nuisance_rms
+            noisy = cap_stacked_nuisance_rms(noisy, clean_aligned, valid_mask, max_rel_rms=float(max_nuisance_rel_rms))
+        if return_clean_aligned:
+            # Avoid any valid_mask shortcut: mirror dropout mask on ~50% of dropped clean twins
+            # while keeping every valid station (clean_vm == 1) strictly noise-free.
+            clean_vm = torch.ones_like(valid_mask)
+            any_masked = False
+            for i in range(b):
+                if did_dropout[i]:
+                    rng_i = rng_np if rng_list is None else rng_list[i]
+                    if float(_rand_uniform(rng_i, 0.0, 1.0, (1,), rho.device, rho.dtype).item()) < 0.50:
+                        clean_vm[i] = valid_mask[i]
+                        any_masked = True
+            if any_masked:
+                # Infill only void holes on the clean signal, then apply exact same Mod3D detrending
+                clean_infilled = infill_missing_obs(clean.clone(), clean_vm)
+                clean_det_masked = apply_mod3d_detrend(clean_infilled, exec_modes) if v6_physics else clean_infilled
+                use_m = (clean_vm.amin(dim=(1, 2, 3), keepdim=True) < 0.5).to(clean_aligned.dtype)
+                clean_aligned = use_m * clean_det_masked + (1.0 - use_m) * clean_aligned
+
+    if return_clean_aligned:
+        if return_mask and return_detrend_modes:
+            return noisy, clean, z_obs, valid_mask, detrend_modes, clean_aligned, clean_vm
+        if return_mask:
+            return noisy, clean, z_obs, valid_mask, clean_aligned, clean_vm
+        if return_detrend_modes:
+            return noisy, clean, z_obs, detrend_modes, clean_aligned, clean_vm
+        return noisy, clean, z_obs, clean_aligned, clean_vm
 
     if return_mask and return_detrend_modes:
         return noisy, clean, z_obs, valid_mask, detrend_modes

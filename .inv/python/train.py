@@ -298,9 +298,21 @@ def _call_crit(crit, pred, truth, clean, z_obs, aux=None, unit_id=None,
 def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
                      dropout_prob: float, sim_kwargs: dict | None = None,
                      use_v7_input: bool = False, in_channels: int = 5,
-                     v10_physics: bool = False):
-    """Simulate v6/v7/v9.2 physics + D4 augment (with 2D clearance & unit_id) + build 5-ch or 6-ch input."""
+                     v10_physics: bool = False, clean_pair_frac: float = 0.0,
+                     step_idx: int = 1, max_nuisance_rel_rms: float = 0.0):
+    """Simulate v6/v7/v9.2/v12 physics + optional Option-B clean/noisy pairing + D4 augment + 5/6-ch input."""
     rho, uid, t, clr, nf, _, asp_idx = batch
+    b_full = int(rho.shape[0])
+    n_pairs, replace_single = (0, False)
+    if float(clean_pair_frac) > 0.0:
+        from v12.physics import compute_clean_pair_count
+        n_pairs, replace_single = compute_clean_pair_count(b_full, step_idx, float(clean_pair_frac))
+    n_u = b_full - n_pairs
+    need_clean_obs = (n_pairs > 0) or replace_single
+    if n_pairs > 0:
+        rho, uid, t, clr, nf, asp_idx = (
+            rho[:n_u], uid[:n_u], t[:n_u], clr[:n_u], nf[:n_u], asp_idx[:n_u],
+        )
     # Compute integer aspect list and max unit_id on CPU BEFORE .to(dev) -> zero MPS->CPU sync stalls!
     asp_idx_list = [int(i) for i in asp_idx.detach().cpu().tolist()]
     batch_op.last_max_unit_id = min(16, int(uid.detach().cpu().amax().item()))
@@ -314,6 +326,8 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
     clean = torch.empty((b, 1, nx, ny), device=dev, dtype=rho.dtype)
     z_obs = torch.empty((b, nx, ny), device=dev, dtype=rho.dtype)
     vm = torch.ones((b, 1, nx, ny), device=dev, dtype=rho.dtype)
+    clean_obs = torch.empty_like(obs) if need_clean_obs else None
+    clean_vm = torch.ones_like(vm) if need_clean_obs else None
     want_v7 = bool(use_v7_input or int(in_channels) >= 6)
     dmodes = ["raw"] * b if want_v7 else None
     kw = dict(sim_kwargs or {})
@@ -323,20 +337,50 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
             sel = torch.tensor(pos, device=dev, dtype=torch.long)
             cap_i = None if subvox_cap_bank is None else subvox_cap_bank[ai]
             if want_v7:
-                o_a, c_a, z_a, v_a, dm_a = simulate_batch(
+                sim_out = simulate_batch(
                     op_i, rho[sel], t[sel], clr[sel], nf[sel],
                     dropout_prob=dropout_prob, return_mask=True, v6_physics=True,
-                    subvox_cap_op=cap_i, return_detrend_modes=True, v10_physics=v10_physics, **kw,
+                    subvox_cap_op=cap_i, return_detrend_modes=True, v10_physics=v10_physics,
+                    max_nuisance_rel_rms=float(max_nuisance_rel_rms),
+                    return_clean_aligned=need_clean_obs, **kw,
                 )
+                if need_clean_obs:
+                    o_a, c_a, z_a, v_a, dm_a, co_a, cvm_a = sim_out
+                    clean_obs[sel], clean_vm[sel] = co_a, cvm_a
+                else:
+                    o_a, c_a, z_a, v_a, dm_a = sim_out
                 for src_idx, dst_idx in enumerate(pos):
                     dmodes[dst_idx] = dm_a[src_idx]
             else:
-                o_a, c_a, z_a, v_a = simulate_batch(
+                sim_out = simulate_batch(
                     op_i, rho[sel], t[sel], clr[sel], nf[sel],
                     dropout_prob=dropout_prob, return_mask=True, v6_physics=True,
-                    subvox_cap_op=cap_i, **kw,
+                    subvox_cap_op=cap_i, max_nuisance_rel_rms=float(max_nuisance_rel_rms),
+                    return_clean_aligned=need_clean_obs, **kw,
                 )
+                if need_clean_obs:
+                    o_a, c_a, z_a, v_a, co_a, cvm_a = sim_out
+                    clean_obs[sel], clean_vm[sel] = co_a, cvm_a
+                else:
+                    o_a, c_a, z_a, v_a = sim_out
             obs[sel], clean[sel], z_obs[sel], vm[sel] = o_a, c_a, z_a, v_a
+    if n_pairs > 0:
+        # Option B: append clean twins of scenes 0..n_pairs-1 with identical geology, terrain,
+        # clearance, aspect, detrend_mode, and shared D4 augmentation below.
+        rho = torch.cat([rho, rho[:n_pairs]], dim=0)
+        uid = torch.cat([uid, uid[:n_pairs]], dim=0)
+        t = torch.cat([t, t[:n_pairs]], dim=0)
+        clr = torch.cat([clr, clr[:n_pairs]], dim=0)
+        obs = torch.cat([obs, clean_obs[:n_pairs]], dim=0)
+        clean = torch.cat([clean, clean[:n_pairs]], dim=0)
+        z_obs = torch.cat([z_obs, z_obs[:n_pairs]], dim=0)
+        vm = torch.cat([vm, clean_vm[:n_pairs]], dim=0)
+        asp_idx_list = asp_idx_list + asp_idx_list[:n_pairs]
+        if dmodes is not None:
+            dmodes = dmodes + dmodes[:n_pairs]
+        b = b_full
+    elif replace_single:
+        obs, vm = clean_obs, clean_vm
     rho, t, obs, clean, z_obs, vm, clr, uid = augment_d4(
         rho, t, obs, clean, z_obs, valid_mask=vm, clearance=clr, unit_id=uid,
     )
@@ -648,6 +692,10 @@ def parse_args():
     p.add_argument("--no-deriv-stem", action="store_true", help="v12 ablation: disable 1VD/THDR/sin(TDR) derivative stem")
     p.add_argument("--no-stage2-pd2", action="store_true", help="v12 ablation: disable 2nd full-res Stage-2 primal-dual step")
     p.add_argument("--no-amp-proj", action="store_true", help="v12 ablation: disable 2x2 polarity-separated physics amplitude projection")
+    p.add_argument("--clean-pair-frac", type=float, default=None,
+                   help="v12 Option-B paired clean/noisy sample fraction [0.0-0.5] (default: 0.25 for v12 Phase-1, 0.0 for Phase-2 FGN & v1-v11.1)")
+    p.add_argument("--max-nuisance-rms", type=float, default=None,
+                   help="soft-cap per-sample stacked nuisance RMS / aligned clean RMS (default: 0.22 for v12, 0.0 disabled for v1-v11.1)")
     p.add_argument("--no-pre-denoiser", action="store_true", help="v11/v11.1 ablation: disable front-end pre-denoiser before enc0")
     p.add_argument("--no-dct-stem", action="store_true", help="v11/v11.1 ablation: disable static 2D-DCT harmonic continuation branch")
     p.add_argument("--no-perceiver-lift", action="store_true", help="v11/v11.1 ablation: disable Perceiver 2D->3D cross-attention lifter")
@@ -829,6 +877,14 @@ def main():
     use_v6_data = is_v6 and (not args.v3_data)
     num_workers = (4 if use_v6_data else 0) if args.num_workers is None else int(args.num_workers)
     ema_decay = (0.997 if is_v6 else 0.995) if args.ema_decay is None else float(args.ema_decay)
+    clean_pair_frac = (
+        (0.25 if (is_v12 and fgn_k == 1) else 0.0)
+        if args.clean_pair_frac is None else max(0.0, min(0.5, float(args.clean_pair_frac)))
+    )
+    max_nuisance_rms = (
+        (0.22 if is_v12 else 0.0)
+        if args.max_nuisance_rms is None else max(0.0, float(args.max_nuisance_rms))
+    )
 
     fault_prob = float(args.fault_prob) if (use_v6_data or is_v5) else 0.0
     do_prob = float(args.dropout_prob) if (use_v6_data or is_v5) else 0.0
@@ -839,6 +895,8 @@ def main():
 
     clr_desc = (
         f"{variant} primary ground {ground_prob:.0%} (0.3-2m) + relief drape, large {large_prob:.0%}, workers {num_workers}, ema {ema_decay:.3f}"
+        + (f", clean_pair {clean_pair_frac:.0%}" if clean_pair_frac > 0.0 else "")
+        + (f", nuis_cap {max_nuisance_rms:.2f}" if max_nuisance_rms > 0.0 else "")
         if use_v6_data else (
             "clearance 0.30-80m, multi-aspect"
             if is_v5 else (f"{variant} ground clearance 0.30-0.40 m (v3 data)" if is_v6 else "ground clearance 0.30-0.40 m")
@@ -1167,7 +1225,8 @@ def main():
                 x, rho, uid, clean, z_obs = prepare_v6_batch(
                     batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op, cur_do,
                     sim_kwargs=sim_kw, use_v7_input=is_v7, in_channels=val_ch,
-                    v10_physics=is_v9_2,
+                    v10_physics=is_v9_2, clean_pair_frac=clean_pair_frac,
+                    step_idx=step_idx, max_nuisance_rel_rms=max_nuisance_rms,
                 )
             elif is_v5:
                 rho, t, c, nf, _, asp_idx = batch

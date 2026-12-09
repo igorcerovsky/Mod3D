@@ -69,3 +69,53 @@ def enforce_physical_resolvability_v12(
         unit_id = np.where(keep_mask, unit_id, 0).astype(np.int32)
         rho, unit_id = finalize_fn(rho, unit_id, t, dz)
     return rho, unit_id, True
+
+
+def cap_stacked_nuisance_rms(
+    noisy: "torch.Tensor",
+    clean_aligned: "torch.Tensor",
+    valid_mask: "torch.Tensor",
+    max_rel_rms: float = 0.22,
+) -> "torch.Tensor":
+    """Soft-cap per-sample stacked nuisance RMS on valid stations relative to aligned clean signal RMS.
+
+    Leaves normal scenes (``err_rms <= max_rel_rms * sig_rms``) bit-identical while taming extreme
+    stacked-nuisance outliers (e.g. simultaneous correlated blobs + bowl + drift + clutter) so
+    deep-body difference fields are never drowned by 40-60% RMS corruption.
+    """
+    if float(max_rel_rms) <= 0.0:
+        return noisy
+    err = noisy - clean_aligned
+    vm = valid_mask
+    vm_sum = vm.sum(dim=(1, 2, 3), keepdim=True).clamp_min(1.0)
+    sig_rms = ((clean_aligned * clean_aligned * vm).sum(dim=(1, 2, 3), keepdim=True) / vm_sum).sqrt().clamp_min(1e-5)
+    err_rms = ((err * err * vm).sum(dim=(1, 2, 3), keepdim=True) / vm_sum).sqrt().clamp_min(1e-8)
+    cap = float(max_rel_rms) * sig_rms
+    scale = (cap / err_rms).clamp(max=1.0)
+    return clean_aligned + scale * err
+
+
+def compute_clean_pair_count(
+    batch_size: int,
+    step_idx: int,
+    clean_pair_frac: float,
+) -> tuple[int, bool]:
+    """Deterministic Option-B schedule for paired ``(noisy_i, clean_i)`` slots in a micro-batch.
+
+    Returns ``(n_pairs, replace_single)`` so the exact target ``clean_pair_frac`` (default ``0.25``)
+    is achieved across optimizer steps for any ``batch_size``:
+      * ``B=2, frac=0.25`` -> alternates 0 and 1 pair/micro-batch (2 clean + 6 noisy = 6 unique / 8 slots).
+      * ``B=4, frac=0.25`` -> 1 pair every micro-batch (1 clean + 3 noisy = 3 unique / 4 slots).
+      * ``B=1, frac=0.25`` -> unpaired clean fallback every 4th micro-batch.
+    """
+    frac = max(0.0, min(0.5, float(clean_pair_frac)))
+    if frac <= 0.0 or batch_size <= 0:
+        return 0, False
+    idx = max(1, int(step_idx))
+    if batch_size == 1:
+        hit = math.floor(idx * frac + 1e-9) - math.floor((idx - 1) * frac + 1e-9)
+        return 0, (hit > 0)
+    rate = min(float(batch_size // 2), float(batch_size) * frac)
+    n_pairs = int(math.floor(idx * rate + 1e-9) - math.floor((idx - 1) * rate + 1e-9))
+    n_pairs = max(0, min(batch_size // 2, n_pairs))
+    return n_pairs, False

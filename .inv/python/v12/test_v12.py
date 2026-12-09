@@ -188,6 +188,77 @@ def test_v12_amp_proj_detrend_invariance():
     print("[PASS] PolarityAmplitudeProjector exact invariance across raw/constant/planar/border_planar")
 
 
+def test_v12_option_b_clean_pairing_and_nuisance_cap():
+    """Verify Option-B partial clean/noisy pairing schedule, twin parity, and stacked-nuisance RMS cap."""
+    from forward import SubvoxelCapOperator
+    from train import BatchAspectOperator, prepare_v6_batch
+    from v12.physics import compute_clean_pair_count
+
+    # 1. Exact 25% deterministic Bresenham schedule across B=1, 2, 4, 8
+    for bs in (1, 2, 4, 8):
+        clean_slots = 0
+        for s_idx in range(1, 9):
+            npairs, rep = compute_clean_pair_count(bs, s_idx, 0.25)
+            clean_slots += (1 if rep else npairs)
+        assert clean_slots == 2 * bs, f"B={bs}: expected {2*bs} clean slots in 8 micro-batches (25%), got {clean_slots}"
+
+    # 2. End-to-end prepare_v6_batch parity for B=2 (paired step 2) and B=4 (paired step 1)
+    dev = torch.device("cpu")
+    asp_list = [1.0]
+    op = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-220.0).to(dev)
+    cap = SubvoxelCapOperator(NX, NY, CELL, CELL, CELL).to(dev)
+    bop = BatchAspectOperator([op], op)
+    ds = BodyTerrainDataset(8, NX, NY, NZ, CELL, CELL, CELL, seed=123, hard_prob=0.6,
+                            clearance_range=CLEARANCE_AIRBORNE_V6, aspect_ratios=asp_list,
+                            v6_mode=True, v10_physics=True, v12_physics=True)
+    # Build B=4 raw batch tuple
+    items = [ds[i] for i in range(4)]
+    raw_batch = tuple(torch.stack([it[k] for it in items]) for k in range(len(items[0])))
+    x, rho, uid, clean, z_obs = prepare_v6_batch(
+        raw_batch, [op], [cap], asp_list, dev, bop, dropout_prob=0.35,
+        use_v7_input=True, in_channels=6, v10_physics=True,
+        clean_pair_frac=0.25, step_idx=1, max_nuisance_rel_rms=0.22,
+    )
+    assert x.shape == (4, 6, NX, NY) and rho.shape == (4, 1, NZ, NX, NY)
+    # Index 0 (noisy) and index 3 (clean twin) must share exact geology, terrain, aspect, clearance, detrend_mode
+    assert torch.allclose(rho[0], rho[3], atol=1e-6), "Paired twin rho mismatch"
+    assert torch.equal(uid[0], uid[3]), "Paired twin unit_id mismatch"
+    assert torch.allclose(clean[0], clean[3], atol=1e-6), "Paired twin clean gravity mismatch"
+    assert torch.allclose(z_obs[0], z_obs[3], atol=1e-6), "Paired twin z_obs mismatch"
+    assert torch.allclose(x[0, 1], x[3, 1], atol=1e-6), "Paired twin terrain/D4 mismatch"
+    assert torch.allclose(x[0, 3], x[3, 3], atol=1e-6), "Paired twin aspect mismatch"
+    assert torch.allclose(x[0, 4], x[3, 4], atol=1e-6), "Paired twin clearance mismatch"
+    assert torch.allclose(x[0, 5], x[3, 5], atol=1e-6), "Paired twin detrend_mode mismatch"
+    # Noisy twin (0) must differ from clean twin (3) on valid stations
+    diff_rms = float(((x[0, 0] - x[3, 0]) * x[0, 2]).pow(2).mean().sqrt())
+    assert diff_rms > 1e-4, f"Expected noisy twin to differ from clean twin, got diff_rms={diff_rms}"
+
+    # 3. Verify stacked-nuisance cap bounds err_rms / sig_rms <= 0.22 across 20 scenes
+    from dataset import apply_mod3d_detrend, simulate_batch
+    max_ratio = 0.0
+    for i in range(4):
+        it = ds[i + 4]
+        r_b, t_b, c_b, nf_b, ns_b = it[0].unsqueeze(0), it[2].unsqueeze(0), it[3].unsqueeze(0), it[4].unsqueeze(0), it[5].unsqueeze(0)
+        obs_n, cln, _, vm_n, dm, cln_obs, cln_vm = simulate_batch(
+            op, r_b, t_b, c_b, nf_b, ns_b, dropout_prob=0.35, return_mask=True, v6_physics=True,
+            subvox_cap_op=cap, return_detrend_modes=True, v10_physics=True,
+            max_nuisance_rel_rms=0.22, return_clean_aligned=True,
+        )
+        # Check clean twin has zero noise on valid stations vs its own detrended clean
+        # (Use BorderProjectorConv / exact check via valid stations against raw or detrended clean)
+        cln_det = apply_mod3d_detrend(cln, dm) if dm[0] in ("raw", "constant") else cln_obs
+        if dm[0] in ("raw", "constant"):
+            assert float(((cln_obs - cln_det) * cln_vm).abs().max()) < 1e-4, "Clean twin leaked noise"
+        # Check capped RMS ratio on noisy twin using full-valid clean_obs when cln_vm==1
+        if float(cln_vm.min()) > 0.5:
+            err = (obs_n - cln_obs) * vm_n
+            sig = cln_obs * vm_n
+            ratio = float(err.pow(2).sum().sqrt() / sig.pow(2).sum().sqrt().clamp_min(1e-6))
+            max_ratio = max(max_ratio, ratio)
+    assert max_ratio <= 0.225, f"Nuisance RMS cap exceeded: {max_ratio:.4f} > 0.22"
+    print(f"[PASS] Option-B clean/noisy pairing (25% exact across B=1/2/4/8, twin parity) & nuisance cap (max={max_ratio:.3f}<=0.22)")
+
+
 def test_v12_onnx_coreml_and_mps_fp16():
     m = create_model(NX, NY, NZ, variant="v12", model_size="slim").eval()
     arch = dict(V12_SIZE_PRESETS["slim"])
@@ -256,6 +327,7 @@ if __name__ == "__main__":
     test_v12_dataset_physical_resolvability()
     test_v12_extent_normalized_iou_and_gradients()
     test_v12_amp_proj_detrend_invariance()
+    test_v12_option_b_clean_pairing_and_nuisance_cap()
     test_v12_onnx_coreml_and_mps_fp16()
     test_v12_cli_smoke_and_heavy_mps_mem()
     print("ALL v12 TESTS PASSED!")

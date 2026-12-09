@@ -31,7 +31,8 @@ All `v12`-specific architecture blocks, model assembly, physical resolvability f
 │                 #   PotentialFieldDerivativeStem2D, MetricVerticalBiasMLP,
 │                 #   MetricAxialV2Block3D, MetricVerticalCLABlock3D, PolarityAmplitudeProjector
 ├── model.py      # V12_SIZE_PRESETS, PotentialFieldTransformer3DV12, create_v12_model
-├── physics.py    # max_resolvable_gap_cells, enforce_physical_resolvability_v12
+├── physics.py    # max_resolvable_gap_cells, enforce_physical_resolvability_v12,
+│                 #   cap_stacked_nuisance_rms, compute_clean_pair_count (Option-B pairing)
 ├── losses.py     # augment_unit_zones_with_far_bg, combine_extent_normalized_unit_iou,
 │                 #   combine_v12_supervision_loss
 ├── test_v12.py   # End-to-end v12 verification (presets, resolvability, IoU math, ONNX/CoreML, MPS)
@@ -72,6 +73,10 @@ When `v12_physics=True` (enabled automatically for `--variant v12`), synthetic s
      * **Geometric resolution ratio:** $R_{\text{eq}} / d_{\text{obs}} \ge 0.30$ (where $R_{\text{eq}} = (3V / 4\pi)^{1/3}$ and $d_{\text{obs}}$ is mean vertical distance from unit voxels to $z_{\text{obs}}$),
      * **Secondary anomaly visibility:** Bouguer proxy $g_{\text{est}} = |\bar{\rho}| V / d_{\text{obs}}^2 \ge 0.08 \cdot \max_u g_{\text{est}}$.
    * Scenes with zero resolvable units are redrawn (up to 5 attempts). Verified over 60 random `v12` scenes (`107` units): **`0` unresolvable units** (`min R_eq/d_obs = 0.324 >= 0.30`).
+3. **Option-B Partial Clean/Noisy Pairing & Stacked-Nuisance Guard (`compute_clean_pair_count`, `cap_stacked_nuisance_rms`):**
+   * By default in `v12` Phase 1 (`--clean-pair-frac 0.25`, auto-disabled in Phase-2 FGN `--fgn-k >= 2`), **25% of training slots** are paired clean twins (`[noisy_i, clean_i]`) of the exact same 3D geology, terrain, clearance, aspect, detrending mode, and D4 augmentation (with `50%` matching station-dropout masks on voids so no `raw`/`valid_mask` shortcut can form, and **zero** extra forward-gravity cost).
+   * Gives `6` unique scenes per 8-sample optimizer step (`2` paired clean/noisy + `4` independent noisy = exact `25%` clean / `75%` noisy) for control-variate gradient stabilization and identity-on-clean denoiser supervision.
+   * Simultaneously soft-caps stacked multi-source nuisance RMS (`--max-nuisance-rms 0.22`) relative to aligned clean signal RMS on valid stations so deep-body difference fields (`~4–10%` RMS) are never drowned by `40–60%` stacked outlier corruption.
 
 ---
 
@@ -148,3 +153,4 @@ caffeinate -i .venv/bin/python -u train.py \
 * `--no-stage2-pd2` — disable 2nd full-resolution Stage-2 primal-dual refinement pass
 * `--no-amp-proj` — disable closed-form $2 \times 2$ polarity-separated physics amplitude projection
 * `--no-eq-denoiser`, `--no-stage1-xy-attn`, `--no-spatial-fgn` — inherited `v11.1` module ablations
+* `--clean-pair-frac 0.25` (`0.0` disables) & `--max-nuisance-rms 0.22` (`0.0` disables) — Option-B clean/noisy pairing and stacked-nuisance RMS cap
