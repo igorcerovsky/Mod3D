@@ -47,6 +47,77 @@ int main() {
 | `PROFILING_NODE_POOL_BLOCK_SIZE` | `256` | Nodes per chunk in each thread's node pool. |
 | `PROFILING_USE_PRETTY_FUNCTION` | *undefined* | Uses `__PRETTY_FUNCTION__` / `__FUNCSIG__` instead of `__func__` in `PROFILE_FUNCTION()`. |
 
+## Profiling Loops & Branches
+
+`PROFILE_SCOPE("name")` is RAII-scoped to its enclosing `{ ... }` block (and closes cleanly on `break`, `continue`, `return`, or exceptions):
+
+```cpp
+// While loop: measures iteration count (Calls) and per-iteration Avg/Min/Max
+while (condition()) {
+    PROFILE_SCOPE("loop_iteration");
+    {
+        PROFILE_SCOPE("step_a");
+        do_step_a();
+    }
+    {
+        PROFILE_SCOPE("step_b");
+        do_step_b();
+    }
+}
+
+// Branches: always use braces { ... } around PROFILE_SCOPE
+if (use_fast_path) {
+    PROFILE_SCOPE("fast_path");
+    run_fast();
+} else {
+    PROFILE_SCOPE("fallback_path");
+    run_fallback();
+}
+```
+
+## Saving Output to a File
+
+```cpp
+// 1. Explicit dump at any point (optional pure-ASCII mode for log files)
+profiler::ReportOptions opts;
+opts.use_unicode = false;
+profiler::dump_to_file("profile_report.txt", opts);
+
+// 2. Automatic RAII dump on exit (place first in main(); compiles out when disabled)
+PROFILE_DUMP_ON_EXIT("profile_report.txt");
+// or with options: PROFILE_DUMP_ON_EXIT("profile_report.txt", opts);
+
+// 3. Automatic process-exit dump via std::atexit
+profiler::enable_atexit_dump("profile_report.txt");
+
+// 4. Markdown or CSV export
+std::ofstream("profile.md")  << profiler::report_markdown();
+std::ofstream("profile.csv") << profiler::report_csv();
+```
+
+## Perfetto / Chrome Trace JSON Export
+
+Define `PROFILING_ENABLED` and `PROFILING_TRACE_ENABLED` consistently across all translation units in your target (e.g., via CMake):
+
+```cmake
+target_link_libraries(my_app PRIVATE profiler::profiler)
+target_compile_definitions(my_app PRIVATE
+    PROFILING_ENABLED
+    PROFILING_TRACE_ENABLED
+    PROFILING_TRACE_BUFFER_SIZE=65536 # optional (default: 16384 events/thread)
+)
+```
+
+Export after the profiled work (and worker threads) finish:
+
+```cpp
+if (profiler::is_trace_compile_time_enabled()) {
+    profiler::export_chrome_trace("trace.json");
+}
+```
+
+Open the generated `.json` file at [https://ui.perfetto.dev](https://ui.perfetto.dev) (drag & drop or **Open trace file**) or `chrome://tracing` (**Load**).
+
 ## Building Standalone (Example & Tests)
 
 ```bash

@@ -1,14 +1,8 @@
-# Plan Naming Convention Rule
+---
+trigger: model_decision
+description: "Workspace convention for where to store and how to name plan documents (.plan/)."
+---
 
-Whenever creating or updating plan documents for this workspace:
-1. Always store them inside the `.plan/` directory.
-2. Strictly format the file name according to:
-   ```text
-   YYMMDD-[utc time]-[plan name].md
-   ```
-   - `YYMMDD`: 2-digit year, month, day (e.g., `261001`).
-   - `[utc time]`: UTC time in `HHMM` (e.g., `1242`).
-   - `[plan name]`: Descriptive name (e.g., `migration_plan`).
+# Plan Storage Convention
 
-Example:
-`.plan/261001-1242-migration_plan.md`
+Store workspace plans and design proposals in `.plan/` named `YYMMDD-HHMM-plan_name.md` (using UTC date and 24-hour `HHMM`, e.g., `.plan/261001-1242-migration_plan.md`).
