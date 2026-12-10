@@ -1923,7 +1923,8 @@ class BodyTerrainDataset(Dataset):
                  seed=None, hard_prob=0.50, fault_prob=0.0, clearance_range=CLEARANCE,
                  aspect_ratios=None, v6_mode=False, large_prob=LARGE_BODY_PROB_V6,
                  ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
-                 v10_physics: bool = False, v12_physics: bool = False):
+                 v10_physics: bool = False, v12_physics: bool = False,
+                 v12_physics_prob: float | None = None):
         self.n, self.seed, self.hard_prob = n_samples, seed, float(hard_prob)
         self.fault_prob = float(fault_prob)
         self.clearance_range = tuple(clearance_range)
@@ -1931,6 +1932,11 @@ class BodyTerrainDataset(Dataset):
         self.v6_mode = bool(v6_mode)
         self.v10_physics = bool(v10_physics or v12_physics)
         self.v12_physics = bool(v12_physics)
+        self.v12_physics_prob = (
+            (1.0 if self.v12_physics else 0.0)
+            if v12_physics_prob is None
+            else max(0.0, min(1.0, float(v12_physics_prob)))
+        )
         self.large_prob = float(large_prob)
         self.ground_prob = float(ground_prob)
         self.max_airborne = float(max_airborne)
@@ -1986,12 +1992,16 @@ class BodyTerrainDataset(Dataset):
             aspect_idx = int(rng.integers(0, len(self.aspect_ratios)))
             dz_cur = dx * self.aspect_ratios[aspect_idx]
         if self.v6_mode:
+            use_v12_phys = bool(
+                self.v12_physics
+                and (self.v12_physics_prob >= 1.0 or rng.random() < self.v12_physics_prob)
+            )
             rho, unit_id, t, clr_map, nf = sample_geometry_v6(
                 rng, nx, ny, nz, dx, dy, dz_cur,
                 hard_prob=cur_hard, fault_prob=cur_fault,
                 large_prob=cur_large, ground_prob=cur_ground,
                 max_airborne=cur_air_max, v10_physics=self.v10_physics,
-                v12_physics=self.v12_physics,
+                v12_physics=use_v12_phys,
             )
             noise_seed = int(rng.integers(0, 2**31 - 1))
             items = (

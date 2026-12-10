@@ -322,12 +322,59 @@ def test_v12_cli_smoke_and_heavy_mps_mem():
             torch.mps.empty_cache()
 
 
+def test_v12_warmstart_from_v11_no_dead_channels():
+    """Verify v11.1->v12 warm-start preserves block-triangular isolation and eliminates 0*0 dead channels."""
+    from v12 import load_v11_to_v12_warmstart
+
+    torch.manual_seed(7)
+    m11 = create_model(NX, NY, NZ, variant="v11.1", model_size="slim").eval()
+    m12 = create_model(NX, NY, NZ, variant="v12", model_size="slim").train()
+    exact_keys, stats = load_v11_to_v12_warmstart(m12, m11.state_dict())
+    assert stats["exact_params"] > 1_000_000 and len(exact_keys) > 100
+
+    c0 = m11.ch_vox  # 24 in slim v11.1 -> 32 in slim v12 (check actual m11.ch_vox dynamically)
+    # Verify cross-coupling upper-right block [:c0, c0:] is strictly zero on internal widened convs
+    assert float(m12.dec_vox1.c_xy.weight[:c0, c0:].abs().max().item()) == 0.0
+    # Verify new output channels [c0:] and LayerScale are non-zero (preventing 0*0 saddle deadlock)
+    assert float(m12.dec_vox1.c_xy.weight[c0:, :].abs().max().item()) > 0.0
+    assert float(m12.dec_vox1.ls[:, c0:].abs().min().item()) > 0.0
+
+    # Freeze exact backbone keys (simulating --freeze-backbone-epochs) and run 2 steps to verify
+    # Step 1 wakes reader heads [:, 24:32] and Step 2 propagates non-zero gradients through dec_vox[24:32].
+    for pname, p in m12.named_parameters():
+        p.requires_grad_(pname not in exact_keys)
+    opt = torch.optim.AdamW([p for p in m12.parameters() if p.requires_grad], lr=5e-4)
+    op = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-220.0)
+    crit = CompoundInversionLoss(lambda_data=0.50, forward_op=op, use_v6_losses=False)
+    x = _make_dummy_v7_input(b=2, seed=3)
+    y = torch.zeros(2, 1, NZ, NX, NY)
+    y[:, :, 4:10, 18:34, 18:34] = -1.2
+    uid = (y != 0).long()
+    z_obs = x[:, 1] * (NZ * CELL) - x[:, 4] * CELL
+    d_clean = op(y, z_obs)
+
+    for step in range(2):
+        opt.zero_grad(set_to_none=True)
+        pred, aux = m12(x, return_aux=True)
+        loss, _ = crit(pred, y, d_clean=d_clean, z_obs=z_obs, aux=aux, unit_id=uid)
+        assert torch.isfinite(loss), "Non-finite warm-start loss"
+        loss.backward()
+        if step == 1:
+            assert float(m12.enc0[0].weight.grad[:, 20:23].abs().max().item()) > 0.0, "Dead enc0 deriv channels"
+            assert float(m12.proto_head.weight.grad[:, c0:].abs().max().item()) > 0.0, "Dead proto_head widened tail"
+            assert float(m12.dec_vox1.c_xy.weight.grad[c0:].abs().max().item()) > 0.0, "Dead dec_vox1 widened channels"
+            assert float(m12.dec_vox_pd2.c_xy.weight.grad.abs().max().item()) > 0.0, "Dead dec_vox_pd2 block"
+        opt.step()
+    print("[PASS] v11.1->v12 warm-start block-triangular isolation & zero-dead-channel gradient flow verified")
+
+
 if __name__ == "__main__":
     test_v12_presets_and_ablations()
     test_v12_dataset_physical_resolvability()
     test_v12_extent_normalized_iou_and_gradients()
     test_v12_amp_proj_detrend_invariance()
     test_v12_option_b_clean_pairing_and_nuisance_cap()
+    test_v12_warmstart_from_v11_no_dead_channels()
     test_v12_onnx_coreml_and_mps_fp16()
     test_v12_cli_smoke_and_heavy_mps_mem()
     print("ALL v12 TESTS PASSED!")

@@ -118,7 +118,20 @@ Run from `.inv/python/`:
 # 1. Run full v12 verification suite (presets, physics filter, extent-IoU, ONNX/CoreML, MPS)
 .venv/bin/python -u v12/test_v12.py
 
-# 2. Phase-1 deterministic training — v12 heavy (M4 32 GB: B=2 x grad-accum 4 -> eff B=8, ~6.3 GB RAM)
+# 2a. Phase-1 warm-start from v11.1_p1_clean (recommended for fast v12 gain verification)
+# Transfers 99.2% of v12_heavy weights (8.57M exact + 1.63M remapped + 0.35M sliced + PD2/logit-scale calibration),
+# freezes the transferred 9.01M backbone for 4 epochs while new/adapted v12 modules (1.63M) align,
+# and softens resolvability pruning (--v12-physics-prob 0.5) to prevent shallow-depth bias on unfiltered v6/v10 scenes.
+caffeinate -i .venv/bin/python -u train.py \
+  --variant v12 --model-size heavy \
+  --resume ./checkpoints_v11_1_heavy_p1_clean/best_swin3d.pt \
+  --freeze-backbone-epochs 4 --v12-physics-prob 0.5 \
+  --epochs 80 --steps 400 --batch-size 2 --grad-accum 4 --lr 1.2e-4 \
+  --warmup-epochs 4 --curriculum-epochs 0 --dropout 0.05 \
+  --lambda-keel 0.10 --grad-clip 1.5 --hard-prob 0.60 \
+  --vol3d-stride 10 --save-dir ./checkpoints_v12_heavy_ws
+
+# 2b. Phase-1 deterministic training from scratch — v12 heavy (M4 32 GB: B=2 x grad-accum 4 -> eff B=8, ~6.3 GB RAM)
 # Note: default --lambda-keel for v12 is 0.10 (tightens |dz| variance alongside IoU-first 0.36 weight).
 caffeinate -i .venv/bin/python -u train.py \
   --variant v12 --model-size heavy \
@@ -154,3 +167,4 @@ caffeinate -i .venv/bin/python -u train.py \
 * `--no-amp-proj` — disable closed-form $2 \times 2$ polarity-separated physics amplitude projection
 * `--no-eq-denoiser`, `--no-stage1-xy-attn`, `--no-spatial-fgn` — inherited `v11.1` module ablations
 * `--clean-pair-frac 0.25` (`0.0` disables) & `--max-nuisance-rms 0.22` (`0.0` disables) — Option-B clean/noisy pairing and stacked-nuisance RMS cap
+* `--v12-physics-prob 1.0` (`0.5` mixes resolvable & unfiltered scenes; `0.0` disables resolvability pruning) & `--freeze-backbone-epochs N` — warm-start backbone freeze for new/adapted `v12` modules

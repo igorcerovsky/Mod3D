@@ -615,11 +615,28 @@ def _build_train_loader(train_ds, batch_size: int, num_workers: int):
     return DataLoader(train_ds, batch_size=batch_size, num_workers=0, drop_last=True)
 
 
-def _load_ckpt_weights_compat(target_model: torch.nn.Module, state_dict: dict, strict: bool = True) -> None:
-    """Load checkpoint weights, permitting partial/5->6ch warm-start migration when ``strict=False``."""
+def _load_ckpt_weights_compat(target_model: torch.nn.Module, state_dict: dict, strict: bool = True) -> set[str]:
+    """Load checkpoint weights, permitting partial/warm-start migration when ``strict=False``.
+
+    Returns the set of verbatim-transferred backbone keys (populated for v11->v12 warm-starts).
+    """
     if strict:
         target_model.load_state_dict(state_dict, strict=True)
-        return
+        return set()
+    if type(target_model).__name__ == "PotentialFieldTransformer3DV12":
+        from v12.model import load_v11_to_v12_warmstart
+        exact_keys, stats = load_v11_to_v12_warmstart(target_model, state_dict)
+        tot = max(1, stats["total_params"])
+        print(
+            f"v12 warm-start transfer: exact={stats['exact_params']/1e6:.2f}M "
+            f"({100.0*stats['exact_params']/tot:.1f}%), "
+            f"remapped={stats['remapped_params']/1e6:.2f}M, "
+            f"sliced={stats['sliced_params']/1e6:.2f}M, "
+            f"pd2_init={stats['pd2_init_params']/1e3:.1f}K, "
+            f"new={stats['new_params']/1e6:.2f}M",
+            flush=True,
+        )
+        return exact_keys
     try:
         missing, unexpected = target_model.load_state_dict(state_dict, strict=False)
     except RuntimeError:
@@ -635,6 +652,7 @@ def _load_ckpt_weights_compat(target_model: torch.nn.Module, state_dict: dict, s
             f"{len(unexpected)} unexpected keys",
             flush=True,
         )
+    return set()
 
 
 def parse_args():
@@ -696,6 +714,8 @@ def parse_args():
                    help="v12 Option-B paired clean/noisy sample fraction [0.0-0.5] (default: 0.25 for v12 Phase-1, 0.0 for Phase-2 FGN & v1-v11.1)")
     p.add_argument("--max-nuisance-rms", type=float, default=None,
                    help="soft-cap per-sample stacked nuisance RMS / aligned clean RMS (default: 0.22 for v12, 0.0 disabled for v1-v11.1)")
+    p.add_argument("--v12-physics-prob", type=float, default=None,
+                   help="probability of applying v12 physical resolvability pruning per training sample [0.0-1.0] (default: 1.0 for v12)")
     p.add_argument("--no-pre-denoiser", action="store_true", help="v11/v11.1 ablation: disable front-end pre-denoiser before enc0")
     p.add_argument("--no-dct-stem", action="store_true", help="v11/v11.1 ablation: disable static 2D-DCT harmonic continuation branch")
     p.add_argument("--no-perceiver-lift", action="store_true", help="v11/v11.1 ablation: disable Perceiver 2D->3D cross-attention lifter")
@@ -708,7 +728,7 @@ def parse_args():
     p.add_argument("--no-stage1-xy-attn", action="store_true", help="v11.1 ablation: disable Stage-1 32x32 local XY window attention")
     p.add_argument("--no-spatial-fgn", action="store_true", help="v11.1 ablation: disable low-rank spatial FGN noise basis in Phase 2")
     p.add_argument("--freeze-backbone-epochs", type=int, default=0,
-                   help="v11.1 warm-start: freeze backbone for first N epochs to warm up pre_denoiser cleanly")
+                   help="warm-start: freeze transferred backbone for first N epochs (pre_denoiser in v11.1, new/adapted modules in v12)")
     p.add_argument("--curriculum-epochs", type=int, default=25,
                    help="number of initial epochs to ramp difficulty & max clearance (0 disables)")
     p.add_argument("--dropout", type=float, default=None,
@@ -885,6 +905,10 @@ def main():
         (0.22 if is_v12 else 0.0)
         if args.max_nuisance_rms is None else max(0.0, float(args.max_nuisance_rms))
     )
+    v12_physics_prob = (
+        (1.0 if is_v12 else 0.0)
+        if args.v12_physics_prob is None else max(0.0, min(1.0, float(args.v12_physics_prob)))
+    )
 
     fault_prob = float(args.fault_prob) if (use_v6_data or is_v5) else 0.0
     do_prob = float(args.dropout_prob) if (use_v6_data or is_v5) else 0.0
@@ -929,7 +953,8 @@ def main():
         args.steps * args.batch_size, *grid, hard_prob=hard_prob,
         fault_prob=fault_prob, clearance_range=clear_rng, aspect_ratios=asp_list,
         v6_mode=use_v6_data, large_prob=large_prob, ground_prob=ground_prob,
-        v10_physics=is_v9_2, v12_physics=is_v12,
+        v10_physics=is_v9_2, v12_physics=(is_v12 and v12_physics_prob > 0.0),
+        v12_physics_prob=v12_physics_prob,
     )
     loader = _build_train_loader(train_ds, args.batch_size, num_workers)
 
@@ -977,15 +1002,18 @@ def main():
             mon_labels = ("Std",) * min(8, len(vx)) + show_labels
 
     model = create_model(NX, NY, NZ, **arch).to(dev)
+    warmstart_exact_keys: set[str] = set()
     if ck_resumed is not None:
-        _load_ckpt_weights_compat(
-            model, ck_resumed.get("raw_model_state_dict", ck_resumed["model_state_dict"]),
-            strict=not migrating,
+        src_sd = (
+            ck_resumed["model_state_dict"]
+            if migrating
+            else ck_resumed.get("raw_model_state_dict", ck_resumed["model_state_dict"])
         )
+        warmstart_exact_keys = _load_ckpt_weights_compat(model, src_sd, strict=not migrating)
     init_updates = 0 if (migrating or not args.resume) else (start_epoch - 1) * args.steps
     ema = ModelEMA(model, ema_decay, lambda: create_model(NX, NY, NZ, **arch).to(dev), initial_updates=init_updates)
-    if ck_resumed is not None and ema.ema is not None and "ema_state_dict" in ck_resumed:
-        _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=not migrating)
+    if ck_resumed is not None and not migrating and ema.ema is not None and "ema_state_dict" in ck_resumed:
+        _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=True)
     eval_model = ema.ema if ema.ema is not None else model
     forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
                         else (lambda m, inp: (m(inp), None)))
@@ -1176,21 +1204,37 @@ def main():
         want_bb_freeze = (
             freeze_bb_epochs > 0
             and epoch < start_epoch + freeze_bb_epochs
-            and hasattr(model, "pre_denoiser")
+            and ((migrating and is_v12 and bool(warmstart_exact_keys)) or hasattr(model, "pre_denoiser"))
             and fgn_k == 1
         )
         if want_bb_freeze and not bb_frozen_now:
-            for pname, p in model.named_parameters():
-                if pname in trainable_names:
-                    p.requires_grad_(pname.startswith("pre_denoiser."))
+            if migrating and is_v12 and warmstart_exact_keys:
+                n_frz = n_trn = 0
+                for pname, p in model.named_parameters():
+                    if pname in trainable_names:
+                        trn = pname not in warmstart_exact_keys
+                        p.requires_grad_(trn)
+                        if trn:
+                            n_trn += p.numel()
+                        else:
+                            n_frz += p.numel()
+                print(
+                    f"Epoch {epoch}: frozen transferred v11.1 backbone ({n_frz/1e6:.2f}M) — "
+                    f"warming up new/adapted v12 modules ({n_trn/1e6:.2f}M) for {freeze_bb_epochs} ep",
+                    flush=True,
+                )
+            else:
+                for pname, p in model.named_parameters():
+                    if pname in trainable_names:
+                        p.requires_grad_(pname.startswith("pre_denoiser."))
+                print(f"Epoch {epoch}: backbone frozen for pre_denoiser warmup ({freeze_bb_epochs} ep)", flush=True)
             bb_frozen_now = True
-            print(f"Epoch {epoch}: backbone frozen for pre_denoiser warmup ({freeze_bb_epochs} ep)", flush=True)
         elif not want_bb_freeze and bb_frozen_now:
             for pname, p in model.named_parameters():
                 if pname in trainable_names:
                     p.requires_grad_(True)
             bb_frozen_now = False
-            print(f"Epoch {epoch}: unfroze full backbone after pre_denoiser warmup", flush=True)
+            print(f"Epoch {epoch}: unfroze full backbone after warmup", flush=True)
         sim_kw = {}
         if use_v6_data:
             c_cfg = compute_v6_curriculum(

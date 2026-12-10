@@ -16,6 +16,7 @@ from v12.model import (
     PotentialFieldTransformer3DV12,
     V12_SIZE_PRESETS,
     create_v12_model,
+    load_v11_to_v12_warmstart,
 )
 from v12.physics import (
     cap_stacked_nuisance_rms,
@@ -39,5 +40,6 @@ __all__ = [
     "compute_clean_pair_count",
     "create_v12_model",
     "enforce_physical_resolvability_v12",
+    "load_v11_to_v12_warmstart",
     "max_resolvable_gap_cells",
 ]

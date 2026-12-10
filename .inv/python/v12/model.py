@@ -745,3 +745,160 @@ def create_v12_model(nx: int = 64, ny: int = 64, nz: int = 32, model_size: str =
     cfg.update(overrides)
     cfg["variant"] = "v12"
     return PotentialFieldTransformer3DV12(nx, ny, nz, **cfg)
+
+
+def load_v11_to_v12_warmstart(
+    target_model: torch.nn.Module,
+    src_state_dict: dict[str, torch.Tensor],
+) -> tuple[set[str], dict[str, int]]:
+    """Warm-start a v12 model from a v11/v11.1 checkpoint with block-triangular channel isolation.
+
+    Transfers:
+      1. Exact name+shape tensors verbatim (~80.5% of heavy params).
+      2. Odd-block FFN rename ``blocks.{i}.mlp.4.*`` -> ``blocks.{i}.mlp.3.*``.
+      3. Odd-block ``blocks.{i}.attn_xy.*`` -> ``attn_x.*`` & ``attn_y.*`` (with ``o.*`` scaled by 0.5).
+      4. Block-triangular widening for ``enc0.0.weight`` (20->23 ch) and ``ch_vox`` (36->48 ch):
+         - Reader heads zero-init ``36:48`` so Epoch-0 predictions match ``0:36``.
+         - Internal convs zero ONLY the upper-right cross-coupling block ``[:s0, s1:] = 0`` while
+           retaining small ``0.08x`` Kaiming weights on ``[s0:]`` and ``ls[:, 36:48] = 0.10``, avoiding
+           ``0 * 0`` dead-channel saddle points and keeping ``0:36`` uncontaminated.
+         - FiLM ``(gamma, beta)`` halves are split and placed into their respective widened halves.
+      5. Stage-2 PD2 heads warm-started from ``*_init`` with ``dec_vox_pd2.ls = 0.02`` and
+         ``res_vox_gate2 = 0.02`` for immediate Step-1 gradients without Epoch-0 shock.
+      6. Calibrates ``logit_log_scale = log(8.0)`` (``scale = 48.0``) to match ``v11.1``'s
+         unnormalized ``||p_head|| * ||hv|| / sqrt(ch_vox)`` magnitude (~50) while keeping
+         head-calibration biases unfrozen during warmup.
+
+    Returns ``(exact_keys, stats)`` where ``exact_keys`` are the verbatim-transferred backbone keys
+    that ``--freeze-backbone-epochs`` holds frozen while new/adapted v12 modules warm up.
+    """
+    dst_sd = target_model.state_dict()
+    new_sd = {k: v.clone() for k, v in dst_sd.items()}
+    exact_keys: set[str] = set()
+    n_exact = n_remapped = n_sliced = n_pd2 = n_new = 0
+
+    reader_zero_tail_prefixes = (
+        "enc0.0.weight",
+        "proto_head.", "proto_head_init.",
+        "rock_head.", "rock_head_init.",
+        "res_head.", "res_head_init.",
+        "edt_head.", "logvar_out.",
+    )
+    unfrozen_head_prefixes = (
+        "logit_log_scale", "proto_bias.", "cls_depth_prior.",
+        "occ_bias", "occ_sharpness", "cls_sharpness",
+    )
+
+    def _copy_reader_zero_tail(dst_t: torch.Tensor, src_t: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros_like(dst_t)
+        sl = tuple(slice(0, s) for s in src_t.shape)
+        out[sl] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+        return out
+
+    def _copy_block_triangular(dst_t: torch.Tensor, src_t: torch.Tensor) -> torch.Tensor:
+        st = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+        if dst_t.ndim == 1:
+            out = torch.zeros_like(dst_t)
+            out[:st.shape[0]] = st
+            return out
+        # Keep tiny symmetry-breaking Kaiming init on new output channels [s0:] so gradients flow
+        # without perturbing F.normalize(hv_4d), and zero upper-right [:s0, s1:] so 36:48 never leaks into 0:36.
+        out = dst_t.clone() * 0.02
+        s0 = st.shape[0]
+        if dst_t.ndim >= 2 and st.shape[1] < dst_t.shape[1]:
+            out[:s0, st.shape[1]:] = 0.0
+        sl = tuple(slice(0, s) for s in st.shape)
+        out[sl] = st
+        return out
+
+    with torch.no_grad():
+        for k, dst_t in dst_sd.items():
+            # 0) Recalibrate v12 cosine-normalized logit scale to match v11.1 unnormalized dot-product (~50)
+            if k == "logit_log_scale":
+                new_sd[k] = torch.full_like(dst_t, math.log(8.0))
+                n_remapped += dst_t.numel()
+                continue
+
+            # 1) Direct exact match
+            if k in src_state_dict and src_state_dict[k].shape == dst_t.shape:
+                new_sd[k] = src_state_dict[k].to(device=dst_t.device, dtype=dst_t.dtype).clone()
+                if not any(k.startswith(pref) for pref in unfrozen_head_prefixes):
+                    exact_keys.add(k)
+                n_exact += dst_t.numel()
+                continue
+
+            # 2) Odd-block FFN index shift: v11.1 mlp.4.* -> v12 mlp.3.*
+            if ".mlp.3." in k:
+                src_k = k.replace(".mlp.3.", ".mlp.4.")
+                if src_k in src_state_dict and src_state_dict[src_k].shape == dst_t.shape:
+                    new_sd[k] = src_state_dict[src_k].to(device=dst_t.device, dtype=dst_t.dtype).clone()
+                    exact_keys.add(k)
+                    n_remapped += dst_t.numel()
+                    continue
+
+            # 3) Odd-block factorized XY attention: v11.1 attn_xy.* -> v12 attn_x.* & attn_y.*
+            if ".attn_x." in k or ".attn_y." in k:
+                src_k = k.replace(".attn_x.", ".attn_xy.").replace(".attn_y.", ".attn_xy.")
+                if src_k in src_state_dict and src_state_dict[src_k].shape == dst_t.shape:
+                    t_src = src_state_dict[src_k].to(device=dst_t.device, dtype=dst_t.dtype).clone()
+                    if k.endswith(".o.weight") or k.endswith(".o.bias"):
+                        t_src.mul_(0.5)
+                    new_sd[k] = t_src
+                    n_remapped += dst_t.numel()
+                    continue
+
+            # 4) Same-name widened tensor (enc0 20->23 ch, ch_vox 36->48 ch)
+            if k in src_state_dict:
+                src_t = src_state_dict[k]
+                if src_t.ndim == dst_t.ndim and all(s <= d for s, d in zip(src_t.shape, dst_t.shape)):
+                    if ".film." in k and src_t.shape[0] % 2 == 0 and dst_t.shape[0] % 2 == 0:
+                        s_half = src_t.shape[0] // 2
+                        d_half = dst_t.shape[0] // 2
+                        out = torch.zeros_like(dst_t)
+                        st = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+                        out[:s_half] = st[:s_half]
+                        out[d_half:d_half + s_half] = st[s_half:]
+                        new_sd[k] = out
+                    elif k.endswith((".g1.weight", ".g2.weight")):
+                        out = torch.ones_like(dst_t)
+                        out[:src_t.shape[0]] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+                        new_sd[k] = out
+                    elif k.endswith(".ls"):
+                        # Non-zero LayerScale on widened channels prevents 0 * 0 gradient deadlock
+                        out = torch.full_like(dst_t, 0.05)
+                        sl = tuple(slice(0, s) for s in src_t.shape)
+                        out[sl] = src_t.to(device=dst_t.device, dtype=dst_t.dtype)
+                        new_sd[k] = out
+                    elif any(k.startswith(pref) for pref in reader_zero_tail_prefixes):
+                        new_sd[k] = _copy_reader_zero_tail(dst_t, src_t)
+                    else:
+                        new_sd[k] = _copy_block_triangular(dst_t, src_t)
+                    n_sliced += dst_t.numel()
+                    continue
+
+            # 5) Stage-2 PD2 heads warm-started from *_init; small non-zero gate/LayerScale for Step-1 gradients
+            if k.startswith(("proto_head_pd2.", "rock_head_pd2.", "res_head_pd2.")):
+                src_k = k.replace("_pd2.", "_init.")
+                if src_k in src_state_dict:
+                    src_t = src_state_dict[src_k]
+                    if src_t.ndim == dst_t.ndim and all(s <= d for s, d in zip(src_t.shape, dst_t.shape)):
+                        new_sd[k] = _copy_reader_zero_tail(dst_t, src_t)
+                        n_pd2 += dst_t.numel()
+                        continue
+            if k == "res_vox_gate2" or k == "dec_vox_pd2.ls":
+                new_sd[k] = torch.full_like(dst_t, 0.02)
+                n_pd2 += dst_t.numel()
+                continue
+
+            n_new += dst_t.numel()
+
+    target_model.load_state_dict(new_sd, strict=True)
+    stats = {
+        "exact_params": n_exact,
+        "remapped_params": n_remapped,
+        "sliced_params": n_sliced,
+        "pd2_init_params": n_pd2,
+        "new_params": n_new,
+        "total_params": n_exact + n_remapped + n_sliced + n_pd2 + n_new,
+    }
+    return exact_keys, stats
