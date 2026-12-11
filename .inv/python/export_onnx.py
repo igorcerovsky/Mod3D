@@ -15,6 +15,7 @@ The export is verified against PyTorch with onnxruntime (CPU and CoreML MLProgra
 """
 
 import argparse
+import hashlib
 import os
 import tempfile
 
@@ -52,6 +53,82 @@ class _V11FgnUncertaintyExportWrapper(nn.Module):
 
     def forward(self, x: torch.Tensor, z_noise: torch.Tensor):
         return self.core.forward_uncertainty(x, z_noise=z_noise)
+
+
+def deduplicate_onnx_constants(model_path: str, min_bytes: int = 1024) -> tuple[int, int]:
+    """Share identical large ``Constant`` tensors across repeated ops (e.g. ``OddPyramidGravity``).
+
+    PyTorch's legacy ONNX exporter emits a fresh inline ``Constant`` node on every call to a module
+    holding non-persistent buffers (such as ``g_64`` / ``g_mid`` kernels across primal-dual steps
+    and ``amp_proj``). Rewiring later duplicates to the first canonical ``Constant`` output preserves
+    topological order and exact numerical outputs while removing megabytes of redundant weights.
+    Returns ``(removed_nodes, saved_bytes)``.
+    """
+    try:
+        import onnx
+    except ImportError:
+        return 0, 0
+
+    om = onnx.load(model_path)
+    graph = om.graph
+    protected_outputs = {o.name for o in graph.output}
+    seen: dict[tuple, str] = {}
+    remap: dict[str, str] = {}
+    new_nodes = []
+    removed_nodes = 0
+    saved_bytes = 0
+
+    for nd in graph.node:
+        if (
+            nd.op_type == "Constant"
+            and len(nd.output) == 1
+            and nd.output[0] not in protected_outputs
+            and len(nd.attribute) == 1
+            and nd.attribute[0].name == "value"
+            and nd.attribute[0].type == onnx.AttributeProto.TENSOR
+        ):
+            t = nd.attribute[0].t
+            if t.raw_data:
+                raw = t.raw_data
+            else:
+                t_norm = onnx.TensorProto()
+                t_norm.CopyFrom(t)
+                t_norm.name = ""
+                raw = t_norm.SerializeToString()
+            if len(raw) >= min_bytes:
+                key = (int(t.data_type), tuple(int(d) for d in t.dims), hashlib.sha256(raw).digest())
+                if key in seen:
+                    remap[nd.output[0]] = seen[key]
+                    removed_nodes += 1
+                    saved_bytes += len(raw)
+                    continue
+                seen[key] = nd.output[0]
+        new_nodes.append(nd)
+
+    if not remap:
+        return 0, 0
+
+    def _rewrite_graph(g):
+        for nd in g.node:
+            for idx, inp in enumerate(nd.input):
+                if inp in remap:
+                    nd.input[idx] = remap[inp]
+            for attr in nd.attribute:
+                if attr.type == onnx.AttributeProto.GRAPH and attr.g is not None:
+                    _rewrite_graph(attr.g)
+                elif attr.type == onnx.AttributeProto.GRAPHS:
+                    for sg in attr.graphs:
+                        _rewrite_graph(sg)
+
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    kept_vi = [vi for vi in graph.value_info if vi.name not in remap]
+    if len(kept_vi) != len(graph.value_info):
+        del graph.value_info[:]
+        graph.value_info.extend(kept_vi)
+    _rewrite_graph(graph)
+    onnx.save(om, model_path)
+    return removed_nodes, saved_bytes
 
 
 def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, verify: bool = True,
@@ -111,7 +188,9 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
         do_constant_folding=True, input_names=input_names,
         output_names=output_names, dynamo=False,
     )
-    print(f"Exported {output} ({os.path.getsize(output) / 2**20:.1f} MB, in_ch={in_ch}, inputs={input_names}, outputs={output_names})")
+    n_dedup, saved_b = deduplicate_onnx_constants(output)
+    dedup_msg = f", deduped {n_dedup} constants (-{saved_b / 2**20:.1f} MiB)" if n_dedup > 0 else ""
+    print(f"Exported {output} ({os.path.getsize(output) / 2**20:.1f} MB{dedup_msg}, in_ch={in_ch}, inputs={input_names}, outputs={output_names})")
 
     if not verify:
         return

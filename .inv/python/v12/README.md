@@ -140,10 +140,12 @@ caffeinate -i .venv/bin/python -u train.py \
   --lambda-keel 0.10 --grad-clip 1.5 --hard-prob 0.60 \
   --vol3d-stride 10 --save-dir ./checkpoints_v12_heavy
 
-# 3. Phase-2 calibrated FGN Fair-CRPS fine-tune (warm-started from Phase-1 best)
+# 3. Phase-2 calibrated FGN Fair-CRPS fine-tune (warm-started from Phase-1; optional surgical pruning of deriv_stem & Stage-2 PD2)
 caffeinate -i .venv/bin/python -u train.py \
   --variant v12 --model-size heavy \
-  --resume ./checkpoints_v12_heavy/best_swin3d.pt --warm-restart --reset-best \
+  --resume ./checkpoints_v12_heavy_ws/last_swin3d.pt \
+  --no-deriv-stem --no-stage2-pd2 --warm-restart --reset-best \
+  --v12-physics-prob 0.5 \
   --fgn-k 4 --fgn-val-k 4 --lambda-crps 2.2 --crps-sup-scale 0.35 --member-target-scale 0.15 \
   --fgn-lr-mult 5.0 --ema-decay 0.993 --epochs 40 --steps 400 --batch-size 1 --grad-accum 8 \
   --lr 6.0e-5 --warmup-epochs 2 --curriculum-epochs 0 --dropout 0.04 \
@@ -151,13 +153,13 @@ caffeinate -i .venv/bin/python -u train.py \
   --vol3d-stride 10 --save-dir ./checkpoints_v12_heavy_fgn
 
 # 4. Evaluate (legacy v6 buckets for v11.1 parity, plus --v12-physics for physically resolvable buckets)
-.venv/bin/python evaluate.py --checkpoint checkpoints_v12_heavy/best_swin3d.pt --v6-buckets --samples 128 --fgn-k 1
-.venv/bin/python evaluate.py --checkpoint checkpoints_v12_heavy/best_swin3d.pt --v6-buckets --v12-physics --samples 128 --fgn-k 1
+.venv/bin/python evaluate.py --checkpoint checkpoints_v12_heavy_ws/last_swin3d.pt --v6-buckets --samples 128 --fgn-k 1
+.venv/bin/python evaluate.py --checkpoint checkpoints_v12_heavy_ws/last_swin3d.pt --v6-buckets --v12-physics --samples 128 --fgn-k 1
 .venv/bin/python evaluate.py --checkpoint checkpoints_v12_heavy_fgn/best_swin3d.pt --v6-buckets --samples 128 --fgn-k 8
 
-# 5. Export 1-input C++ drop-in & 2-input FGN ONNX models
-.venv/bin/python export_onnx.py --checkpoint checkpoints_v12_heavy/best_swin3d.pt --output models/inv_v12_heavy.onnx --verify --verify-mps
-.venv/bin/python export_onnx.py --checkpoint checkpoints_v12_heavy_fgn/best_swin3d.pt --output models/inv_v12_heavy_fgn.onnx --fgn-input --verify --verify-mps
+# 5. Export 1-input C++ drop-in & 2-input FGN ONNX models (runs ORT CPU, CoreML MLProgram, and MPS FP16 checks by default)
+.venv/bin/python export_onnx.py --checkpoint checkpoints_v12_heavy_ws/last_swin3d.pt --output models/inv_v12_heavy.onnx
+.venv/bin/python export_onnx.py --checkpoint checkpoints_v12_heavy_fgn/best_swin3d.pt --output models/inv_v12_heavy_fgn.onnx --fgn-input
 ```
 
 ### Ablation Flags (`train.py`)

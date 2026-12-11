@@ -902,3 +902,58 @@ def load_v11_to_v12_warmstart(
         "total_params": n_exact + n_remapped + n_sliced + n_pd2 + n_new,
     }
     return exact_keys, stats
+
+
+def load_v12_pruned_warmstart(
+    target_model: torch.nn.Module,
+    src_state_dict: dict[str, torch.Tensor],
+) -> tuple[set[str], dict[str, int]]:
+    """Surgically transfer weights from a full v12 checkpoint into a pruned v12 model.
+
+    Preserves all trained parameters verbatim (including calibrated ``logit_log_scale``,
+    head biases, ``amp_proj``, and ``fgn_*`` modules), slices ``enc0.0.weight`` along
+    input channels (e.g. 23 -> 20 when ``use_deriv_stem=False``), and drops disabled
+    submodules (e.g. Stage-2 PD2 when ``use_stage2_pd2=False``). Raises if any target
+    parameter cannot be populated cleanly from ``src_state_dict``.
+    """
+    dst_sd = target_model.state_dict()
+    new_sd: dict[str, torch.Tensor] = {}
+    exact_keys: set[str] = set()
+    n_exact = n_sliced = 0
+
+    with torch.no_grad():
+        for k, dst_t in dst_sd.items():
+            if k not in src_state_dict:
+                raise RuntimeError(
+                    f"load_v12_pruned_warmstart: target key '{k}' missing from source v12 checkpoint"
+                )
+            src_t = src_state_dict[k]
+            if src_t.shape == dst_t.shape:
+                new_sd[k] = src_t.to(device=dst_t.device, dtype=dst_t.dtype).clone()
+                exact_keys.add(k)
+                n_exact += dst_t.numel()
+            elif (
+                k == "enc0.0.weight"
+                and src_t.ndim == dst_t.ndim == 4
+                and src_t.shape[0] == dst_t.shape[0]
+                and src_t.shape[2:] == dst_t.shape[2:]
+                and src_t.shape[1] > dst_t.shape[1]
+            ):
+                new_sd[k] = src_t[:, :dst_t.shape[1]].to(device=dst_t.device, dtype=dst_t.dtype).clone()
+                n_sliced += dst_t.numel()
+            else:
+                raise RuntimeError(
+                    f"load_v12_pruned_warmstart: incompatible shape for '{k}': "
+                    f"src={tuple(src_t.shape)} vs dst={tuple(dst_t.shape)}"
+                )
+
+    target_model.load_state_dict(new_sd, strict=True)
+    src_total = sum(int(v.numel()) for v in src_state_dict.values())
+    dst_total = n_exact + n_sliced
+    stats = {
+        "exact_params": n_exact,
+        "sliced_params": n_sliced,
+        "dropped_params": max(0, src_total - dst_total),
+        "total_params": dst_total,
+    }
+    return exact_keys, stats

@@ -615,15 +615,33 @@ def _build_train_loader(train_ds, batch_size: int, num_workers: int):
     return DataLoader(train_ds, batch_size=batch_size, num_workers=0, drop_last=True)
 
 
-def _load_ckpt_weights_compat(target_model: torch.nn.Module, state_dict: dict, strict: bool = True) -> set[str]:
+def _load_ckpt_weights_compat(
+    target_model: torch.nn.Module,
+    state_dict: dict,
+    strict: bool = True,
+    src_variant: str | None = None,
+) -> set[str]:
     """Load checkpoint weights, permitting partial/warm-start migration when ``strict=False``.
 
-    Returns the set of verbatim-transferred backbone keys (populated for v11->v12 warm-starts).
+    Returns the set of verbatim-transferred backbone keys (populated for v11->v12 and
+    v12->pruned-v12 warm-starts).
     """
     if strict:
         target_model.load_state_dict(state_dict, strict=True)
         return set()
     if type(target_model).__name__ == "PotentialFieldTransformer3DV12":
+        if src_variant == "v12":
+            from v12.model import load_v12_pruned_warmstart
+            exact_keys, stats = load_v12_pruned_warmstart(target_model, state_dict)
+            tot = max(1, stats["total_params"])
+            print(
+                f"v12 pruned transfer: exact={stats['exact_params']/1e6:.2f}M "
+                f"({100.0*stats['exact_params']/tot:.2f}%), "
+                f"sliced={stats['sliced_params']/1e3:.1f}K, "
+                f"dropped={stats['dropped_params']/1e3:.1f}K",
+                flush=True,
+            )
+            return exact_keys
         from v12.model import load_v11_to_v12_warmstart
         exact_keys, stats = load_v11_to_v12_warmstart(target_model, state_dict)
         tot = max(1, stats["total_params"])
@@ -846,7 +864,7 @@ def main():
         arch["dropout"] = eff_dropout
     else:
         arch = dict(ARCH_BY_VARIANT[args.variant])
-    start_epoch, best, ck_resumed, migrating = 1, float("inf"), None, False
+    start_epoch, best, ck_resumed, migrating, ck_variant = 1, float("inf"), None, False, None
     if args.resume:
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
@@ -863,6 +881,17 @@ def main():
                 and args.use_l2_bp
                 and not bool(ck_arch.get("use_l2_bp", False))
             )
+            v12_pruned_flags = []
+            if args.variant == "v12" and ck_variant == "v12":
+                for flag_name, no_flag in (
+                    ("use_deriv_stem", args.no_deriv_stem),
+                    ("use_stage2_pd2", args.no_stage2_pd2),
+                    ("use_amp_proj", args.no_amp_proj),
+                    ("use_stage1_xy_attn", args.no_stage1_xy_attn),
+                    ("use_spatial_fgn", args.no_spatial_fgn),
+                ):
+                    if no_flag and bool(ck_arch.get(flag_name, True)):
+                        v12_pruned_flags.append(flag_name)
             arch = dict(ck_arch)
             if args.dropout is not None and "dropout" in arch:
                 arch["dropout"] = float(args.dropout)
@@ -872,6 +901,14 @@ def main():
                 print(
                     f"Warm-starting {args.variant} ({args.model_size}) with --use-l2-bp from {args.resume} "
                     f"(checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
+                )
+            elif v12_pruned_flags:
+                for flag_name in v12_pruned_flags:
+                    arch[flag_name] = False
+                migrating = True
+                print(
+                    f"Pruning v12 ({arch.get('model_size', args.model_size)}) disabling {v12_pruned_flags} "
+                    f"from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
                 )
             else:
                 if "epoch" in ck_resumed:
@@ -1009,7 +1046,9 @@ def main():
             if migrating
             else ck_resumed.get("raw_model_state_dict", ck_resumed["model_state_dict"])
         )
-        warmstart_exact_keys = _load_ckpt_weights_compat(model, src_sd, strict=not migrating)
+        warmstart_exact_keys = _load_ckpt_weights_compat(
+            model, src_sd, strict=not migrating, src_variant=ck_variant,
+        )
     init_updates = 0 if (migrating or not args.resume) else (start_epoch - 1) * args.steps
     ema = ModelEMA(model, ema_decay, lambda: create_model(NX, NY, NZ, **arch).to(dev), initial_updates=init_updates)
     if ck_resumed is not None and not migrating and ema.ema is not None and "ema_state_dict" in ck_resumed:

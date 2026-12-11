@@ -368,6 +368,87 @@ def test_v12_warmstart_from_v11_no_dead_channels():
     print("[PASS] v11.1->v12 warm-start block-triangular isolation & zero-dead-channel gradient flow verified")
 
 
+def test_v12_pruned_warmstart_and_onnx_dedup():
+    """Verify surgical v12->pruned-v12 transfer, CLI prune+resume, and ONNX constant dedup."""
+    import onnx
+    from v12 import load_v12_pruned_warmstart
+
+    torch.manual_seed(19)
+    m_full = create_model(NX, NY, NZ, variant="v12", model_size="slim").eval()
+    with torch.no_grad():
+        m_full.logit_log_scale.fill_(2.0813)
+        m_full.enc0[0].weight[:, 20:23].zero_()
+        # Make Stage-2 PD2 an exact identity (including r_64/d_nuis_64/bp_64_norm fed to amp_proj & log_var)
+        m_full.res_vox_gate.zero_()
+        m_full.dec_vox2.ls.zero_()
+        m_full.res_vox_gate2.zero_()
+        m_full.dec_vox_pd2.ls.zero_()
+        m_full.proto_head_pd2.load_state_dict(m_full.proto_head_init.state_dict())
+        m_full.rock_head_pd2.load_state_dict(m_full.rock_head_init.state_dict())
+        m_full.res_head_pd2.load_state_dict(m_full.res_head_init.state_dict())
+
+    m_pruned = create_model(
+        NX, NY, NZ, variant="v12", model_size="slim",
+        use_deriv_stem=False, use_stage2_pd2=False,
+    ).eval()
+    exact_keys, stats = load_v12_pruned_warmstart(m_pruned, m_full.state_dict())
+    assert stats["dropped_params"] > 20_000 and stats["sliced_params"] > 0 and len(exact_keys) > 100
+    assert abs(float(m_pruned.logit_log_scale.item()) - 2.0813) < 1e-6, "logit_log_scale was overwritten"
+    assert torch.equal(m_pruned.enc0[0].weight, m_full.enc0[0].weight[:, :20]), "enc0.0.weight slice mismatch"
+
+    x = _make_dummy_v7_input(b=1, seed=11)
+    with torch.no_grad():
+        p_full, lv_full = m_full.forward_uncertainty(x)
+        p_pr, lv_pr = m_pruned.forward_uncertainty(x)
+    assert float((p_full - p_pr).abs().max().item()) < 1e-5, "Pruned forward diverged when PD2/deriv were zeroed"
+    assert float((lv_full - lv_pr).abs().max().item()) < 1e-5, "Pruned log_var diverged when PD2/deriv were zeroed"
+
+    with tempfile.TemporaryDirectory(prefix="v12_prune_") as tmp:
+        full_ck = os.path.join(tmp, "full.pt")
+        torch.save({
+            "epoch": 120,
+            "val_loss": 1.06,
+            "model_state_dict": m_full.state_dict(),
+            "grid": {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL},
+            "arch": dict(V12_SIZE_PRESETS["slim"]),
+        }, full_ck)
+
+        # 1. CLI surgical prune into Phase-2 style run
+        out_dir = os.path.join(tmp, "pruned_run")
+        cmd_prune = [
+            sys.executable, "train.py", "--variant", "v12", "--model-size", "slim",
+            "--resume", full_ck, "--no-deriv-stem", "--no-stage2-pd2",
+            "--warm-restart", "--reset-best",
+            "--epochs", "1", "--steps", "2", "--batch-size", "1", "--n-val", "8",
+            "--vol3d-stride", "0", "--save-dir", out_dir, "--device", "cpu",
+        ]
+        res1 = subprocess.run(cmd_prune, cwd=_PYTHON_DIR, capture_output=True, text=True, check=True)
+        assert "Pruning v12" in res1.stdout and "v12 pruned transfer:" in res1.stdout, res1.stdout + res1.stderr
+        last_ck = os.path.join(out_dir, "last_swin3d.pt")
+        ck_p = torch.load(last_ck, map_location="cpu")
+        assert ck_p["arch"]["use_deriv_stem"] is False and ck_p["arch"]["use_stage2_pd2"] is False
+
+        # 2. Power-outage resume of the already-pruned checkpoint must resume normally (not re-prune)
+        cmd_resume = [
+            sys.executable, "train.py", "--variant", "v12", "--model-size", "slim",
+            "--resume", last_ck, "--no-deriv-stem", "--no-stage2-pd2",
+            "--epochs", "1", "--steps", "1", "--batch-size", "1", "--n-val", "8",
+            "--vol3d-stride", "0", "--save-dir", out_dir, "--device", "cpu",
+        ]
+        res2 = subprocess.run(cmd_resume, cwd=_PYTHON_DIR, capture_output=True, text=True, check=True)
+        assert "Resumed weights from" in res2.stdout and "Pruning v12" not in res2.stdout, res2.stdout + res2.stderr
+
+        # 3. Export pruned ONNX (1-input & 2-input FGN) and verify constant dedup + onnx.checker + CoreML
+        onnx_1 = os.path.join(tmp, "v12_pruned.onnx")
+        onnx_2 = os.path.join(tmp, "v12_pruned_fgn.onnx")
+        export_checkpoint_to_onnx(last_ck, onnx_1, opset=17, verify=True, verify_mps=True, fgn_input=False)
+        export_checkpoint_to_onnx(last_ck, onnx_2, opset=17, verify=True, verify_mps=True, fgn_input=True)
+        onnx.checker.check_model(onnx_1)
+        onnx.checker.check_model(onnx_2)
+        assert os.path.getsize(onnx_1) / (2**20) < 18.0, f"Unexpectedly large deduped slim ONNX: {os.path.getsize(onnx_1)/2**20:.1f} MiB"
+    print("[PASS] v12 surgical pruning transfer, CLI prune+resume, and deduped ONNX/CoreML export verified")
+
+
 if __name__ == "__main__":
     test_v12_presets_and_ablations()
     test_v12_dataset_physical_resolvability()
@@ -375,6 +456,7 @@ if __name__ == "__main__":
     test_v12_amp_proj_detrend_invariance()
     test_v12_option_b_clean_pairing_and_nuisance_cap()
     test_v12_warmstart_from_v11_no_dead_channels()
+    test_v12_pruned_warmstart_and_onnx_dedup()
     test_v12_onnx_coreml_and_mps_fp16()
     test_v12_cli_smoke_and_heavy_mps_mem()
     print("ALL v12 TESTS PASSED!")

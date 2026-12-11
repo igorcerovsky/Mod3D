@@ -17,6 +17,7 @@ from v12.model import (
     V12_SIZE_PRESETS,
     create_v12_model,
     load_v11_to_v12_warmstart,
+    load_v12_pruned_warmstart,
 )
 from v12.physics import (
     cap_stacked_nuisance_rms,
@@ -41,5 +42,6 @@ __all__ = [
     "create_v12_model",
     "enforce_physical_resolvability_v12",
     "load_v11_to_v12_warmstart",
+    "load_v12_pruned_warmstart",
     "max_resolvable_gap_cells",
 ]
