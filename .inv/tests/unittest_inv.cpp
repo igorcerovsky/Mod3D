@@ -776,6 +776,85 @@ TEST(NeuralPriorTest, BuildInputTensor6ChDetrendMode) {
     EXPECT_NEAR(buf[5 * plane_n], 1.0f, 1e-6f);
 }
 
+TEST(NeuralPriorTest, BuildInputTensor13ChV13FTG) {
+    const std::size_t nx = 64, ny = 64, nz = 32;
+    const std::size_t kC = 13, kNx = 64, kNy = 64, kNz = 32;
+    const std::size_t plane_n = kNx * kNy;
+    const std::vector<double> obs(nx * ny, 2.0);
+    const std::vector<double> surf(nx * ny, 160.0); // 160 / (32 * 50) = 0.10
+    std::vector<float> buf6, buf13;
+    std::string err;
+
+    // 1. gz-only on kC=13: channels 0..5 match kC=6 bit-for-bit, channels 6..12 strictly zero
+    ASSERT_TRUE(inv::NeuralPriorInference::build_input_tensor(
+        obs, nx, ny, nz, 50.0, 50.0, 50.0, 6, kNx, kNy, kNz, buf6, err, surf, 0.35, {}, {}, 3));
+    ASSERT_TRUE(inv::NeuralPriorInference::build_input_tensor(
+        obs, nx, ny, nz, 50.0, 50.0, 50.0, kC, kNx, kNy, kNz, buf13, err, surf, 0.35, {}, {}, 3));
+    ASSERT_EQ(buf13.size(), kC * plane_n);
+    for (std::size_t i = 0; i < 6 * plane_n; ++i) {
+        EXPECT_FLOAT_EQ(buf13[i], buf6[i]);
+    }
+    for (std::size_t i = 6 * plane_n; i < kC * plane_n; ++i) {
+        EXPECT_FLOAT_EQ(buf13[i], 0.0f);
+    }
+
+    // 2. FTG-only (obs_cols empty) at non-canonical 200 m spacing:
+    //    FTG Eötvös channels 6..10 MUST stay unscaled (length-scale invariant G*rho ~ L^0),
+    //    gz channels (0, 2, 4, 5) MUST be zero, terrain (1) & log_aspect (3) MUST be active.
+    inv::NeuralPriorInference::FtgInputCols ftg;
+    ftg.g_zz.assign(nx * ny, 45.0);
+    ftg.g_xz.assign(nx * ny, -18.0);
+    ftg.g_yz.assign(nx * ny, 12.5);
+    ftg.g_uv.assign(nx * ny, -7.25);
+    ftg.g_xy.assign(nx * ny, 9.75);
+    ftg.valid_cols.assign(nx * ny, 1);
+    ftg.valid_cols[0] = 0; // test station void masking
+    ftg.height_m = 100.0;  // 100 / 200 = 0.50 canonical clearance
+
+    ASSERT_TRUE(inv::NeuralPriorInference::build_input_tensor(
+        {}, nx, ny, nz, 200.0, 200.0, 100.0, kC, kNx, kNy, kNz, buf13, err, surf, 0.35, {}, {}, 3, ftg));
+    EXPECT_FLOAT_EQ(buf13[0 * plane_n + 1], 0.0f);
+    EXPECT_NEAR(buf13[1 * plane_n + 1], 0.05f, 1e-6f); // 160 / (32 * 100) = 0.05
+    EXPECT_FLOAT_EQ(buf13[2 * plane_n + 1], 0.0f);
+    EXPECT_NEAR(buf13[3 * plane_n + 1], std::log(0.5f), 1e-5f); // log(100 / 200)
+    EXPECT_FLOAT_EQ(buf13[4 * plane_n + 1], 0.0f);
+    EXPECT_FLOAT_EQ(buf13[5 * plane_n + 1], 0.0f);
+    // Station 0 masked out -> 0.0; station 1 unscaled Eötvös
+    EXPECT_FLOAT_EQ(buf13[6 * plane_n + 0], 0.0f);
+    EXPECT_FLOAT_EQ(buf13[11 * plane_n + 0], 0.0f);
+    EXPECT_NEAR(buf13[6 * plane_n + 1], 45.0f, 1e-6f);
+    EXPECT_NEAR(buf13[7 * plane_n + 1], -18.0f, 1e-6f);
+    EXPECT_NEAR(buf13[8 * plane_n + 1], 12.5f, 1e-6f);
+    EXPECT_NEAR(buf13[9 * plane_n + 1], -7.25f, 1e-6f);
+    EXPECT_NEAR(buf13[10 * plane_n + 1], 9.75f, 1e-6f);
+    EXPECT_FLOAT_EQ(buf13[11 * plane_n + 1], 1.0f);
+    EXPECT_NEAR(buf13[12 * plane_n + 1], 0.5f, 1e-6f);
+
+    // 3. Joint gz + FTG at 100 m spacing with independent 2D FTG clearance:
+    //    gz scaled by 50 / 100 = 0.5x -> 1.0 mGal, FTG unscaled -> 45.0 E, clearances independent.
+    ftg.valid_cols.clear();
+    ftg.clearance_cols.assign(nx * ny, 120.0); // 120 / 100 = 1.2
+    ASSERT_TRUE(inv::NeuralPriorInference::build_input_tensor(
+        obs, nx, ny, nz, 100.0, 100.0, 50.0, kC, kNx, kNy, kNz, buf13, err, surf, 0.35, {}, {}, 2, ftg));
+    EXPECT_NEAR(buf13[0 * plane_n], 1.0f, 1e-6f);        // 2.0 * (50 / 100)
+    EXPECT_FLOAT_EQ(buf13[2 * plane_n], 1.0f);           // gz valid
+    EXPECT_NEAR(buf13[4 * plane_n], 0.0035f, 1e-6f);     // 0.35 / 100
+    EXPECT_NEAR(buf13[5 * plane_n], 0.67f, 1e-6f);       // planar_ramp
+    EXPECT_NEAR(buf13[6 * plane_n], 45.0f, 1e-6f);       // unscaled Eötvös
+    EXPECT_FLOAT_EQ(buf13[11 * plane_n], 1.0f);          // FTG valid
+    EXPECT_NEAR(buf13[12 * plane_n], 1.2f, 1e-6f);       // 120 / 100
+
+    // 4. Error validation: neither modality provided, or mismatched FTG grid size
+    EXPECT_FALSE(inv::NeuralPriorInference::build_input_tensor(
+        {}, nx, ny, nz, 50.0, 50.0, 50.0, kC, kNx, kNy, kNz, buf13, err));
+    EXPECT_FALSE(err.empty());
+    inv::NeuralPriorInference::FtgInputCols bad_ftg;
+    bad_ftg.g_zz = {1.0, 2.0};
+    EXPECT_FALSE(inv::NeuralPriorInference::build_input_tensor(
+        obs, nx, ny, nz, 50.0, 50.0, 50.0, kC, kNx, kNy, kNz, buf13, err, {}, 0.35, {}, {}, 3, bad_ftg));
+    EXPECT_FALSE(err.empty());
+}
+
 TEST(NeuralPriorTest, DecodeLogVarMatchesCalibratedGaussianSigma) {
     const std::size_t kNx = 4, kNy = 4, kNz = 4;
     const std::vector<float> rho_raw(kNz * kNx * kNy, 0.25f);

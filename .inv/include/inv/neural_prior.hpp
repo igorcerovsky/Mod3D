@@ -22,8 +22,31 @@
 
 namespace inv {
 
+/**
+ * @brief Optional airborne gravity gradiometry (FTG / AGG) input channels for v13 (kC >= 13).
+ *
+ * All 5 traceless Marussi tensor components are in Eötvös (1 E = 1e-9 s^-2 = 1e-4 mGal/m),
+ * which is length-scale invariant (G * rho ~ L^0) and requires no domain-size rescaling.
+ * Leave empty for standard gz-only inference on a v13 model (channels 6..12 stay zero).
+ */
+struct FtgInputCols {
+    std::vector<double> g_zz;            ///< Vertical gradient [E]
+    std::vector<double> g_xz;            ///< x-gradient of gz [E]
+    std::vector<double> g_yz;            ///< y-gradient of gz [E]
+    std::vector<double> g_uv;            ///< Differential curvature 0.5 * (g_xx - g_yy) [E]
+    std::vector<double> g_xy;            ///< Cross curvature g_xy [E]
+    std::vector<char>   valid_cols;      ///< Optional 0/1 FTG station mask (empty -> all valid)
+    std::vector<double> clearance_cols;  ///< Optional 2D airborne FTG clearance [m]
+    double              height_m{80.0};  ///< Scalar fallback airborne FTG clearance [m]
+
+    [[nodiscard]] bool empty() const noexcept {
+        return g_zz.empty() && g_xz.empty() && g_yz.empty() && g_uv.empty() && g_xy.empty();
+    }
+};
+
 class NeuralPriorInference {
 public:
+    using FtgInputCols = inv::FtgInputCols;
     static bool is_available() noexcept {
 #if defined(MOD3D_HAS_ONNX) && MOD3D_HAS_ONNX
         return true;
@@ -107,14 +130,16 @@ public:
     /**
      * @brief Prepares the static-shape `(1, kC, kNx, kNy)` ONNX input tensor buffer.
      *
-     * Channels (v5/v6 `kC >= 5`, v7 `kC >= 6`):
+     * Channels (v5/v6 `kC >= 5`, v7..v12 `kC >= 6`, v13 `kC >= 13`):
      *   0: gravity anomaly scaled to canonical 50 m cell equivalent
      *   1: normalized terrain depth `clamp(surface_depth / depth_total, 0, kMaxReliefFrac)`
-     *   2: valid station mask `[0, 1]`
+     *   2: valid gz station mask `[0, 1]`
      *   3: `log(clamp(dz_canon / dxy_canon, 0.1, 10.0))`
-     *   4: normalized clearance `clamp(clearance / dxy_canon, 0.0, kMaxCanonicalClearance)` (2D when
-     *      @p obs_clearance_cols has size `nx * ny`, otherwise uniform scalar @p obs_height_m)
+     *   4: normalized gz clearance `clamp(clearance / dxy_canon, 0.0, kMaxCanonicalClearance)`
      *   5: detrend mode conditioning (`0.0` raw, `0.33` constant_shift, `0.67` planar_ramp, `1.0` border_planar)
+     *   6..10: traceless Marussi FTG tensor `[g_zz, g_xz, g_yz, g_uv, g_xy]` in scale-invariant Eötvös
+     *   11: valid FTG station mask `[0, 1]`
+     *   12: normalized FTG clearance `clamp(ftg_clearance / dxy_canon, 0.0, kMaxCanonicalClearance)`
      */
     static bool build_input_tensor(const std::vector<double>& obs_cols,
                                    std::size_t nx, std::size_t ny,
@@ -127,16 +152,36 @@ public:
                                    double obs_height_m = 0.35,
                                    const std::vector<char>& obs_valid_cols = {},
                                    const std::vector<double>& obs_clearance_cols = {},
-                                   int detrend_mode = 3)
+                                   int detrend_mode = 3,
+                                   const FtgInputCols& ftg_cols = {})
     {
-        if (obs_cols.size() != nx * ny || nx == 0 || ny == 0 || target_nz == 0 ||
-            kC == 0 || kNx == 0 || kNy == 0 || kNz == 0) {
+        const bool has_ftg = (kC >= 13) && !ftg_cols.empty();
+        const bool has_gz = !obs_cols.empty();
+        if (nx == 0 || ny == 0 || target_nz == 0 || kC == 0 || kNx == 0 || kNy == 0 || kNz == 0) {
+            err_msg = "Invalid grid dimensions for neural inference.";
+            return false;
+        }
+        if (has_gz && obs_cols.size() != nx * ny) {
             err_msg = "Invalid observation grid dimensions for neural inference.";
+            return false;
+        }
+        if (!has_gz && !has_ftg) {
+            err_msg = "Neither gravity nor FTG observations provided for neural inference.";
             return false;
         }
         if (!obs_clearance_cols.empty() && obs_clearance_cols.size() != nx * ny) {
             err_msg = "Invalid 2D clearance grid dimensions for neural inference.";
             return false;
+        }
+        if (has_ftg) {
+            const std::size_t n_xy = nx * ny;
+            auto bad_sz = [&](const auto& v) { return !v.empty() && v.size() != n_xy; };
+            if (bad_sz(ftg_cols.g_zz) || bad_sz(ftg_cols.g_xz) || bad_sz(ftg_cols.g_yz) ||
+                bad_sz(ftg_cols.g_uv) || bad_sz(ftg_cols.g_xy) || bad_sz(ftg_cols.valid_cols) ||
+                bad_sz(ftg_cols.clearance_cols)) {
+                err_msg = "Invalid FTG grid dimensions for v13 neural inference.";
+                return false;
+            }
         }
 
         const bool has_terrain = surface_depth_cols.size() == nx * ny;
@@ -177,11 +222,13 @@ public:
 
         const std::size_t plane_n = kNx * kNy;
         out_buf.assign(kC * plane_n, 0.0f);
-        resample2d(obs_cols, out_buf.data());
-        if (scale != 1.0) {
-            const float fscale = static_cast<float>(scale);
-            for (std::size_t i = 0; i < plane_n; ++i) {
-                out_buf[i] *= fscale;
+        if (has_gz) {
+            resample2d(obs_cols, out_buf.data());
+            if (scale != 1.0) {
+                const float fscale = static_cast<float>(scale);
+                for (std::size_t i = 0; i < plane_n; ++i) {
+                    out_buf[i] *= fscale;
+                }
             }
         }
         if (kC >= 2 && has_terrain) {
@@ -192,43 +239,96 @@ public:
             resample2d(t_norm, out_buf.data() + plane_n);
         }
         if (kC >= 5) {
-            if (has_valid) {
-                std::vector<double> vm_d(nx * ny);
-                for (std::size_t i = 0; i < nx * ny; ++i) vm_d[i] = obs_valid_cols[i] ? 1.0 : 0.0;
-                resample2d(vm_d, out_buf.data() + 2 * plane_n);
-                for (std::size_t i = 0; i < plane_n; ++i) {
-                    out_buf[2 * plane_n + i] = std::clamp(out_buf[2 * plane_n + i], 0.0f, 1.0f);
+            if (has_gz) {
+                if (has_valid) {
+                    std::vector<double> vm_d(nx * ny);
+                    for (std::size_t i = 0; i < nx * ny; ++i) vm_d[i] = obs_valid_cols[i] ? 1.0 : 0.0;
+                    resample2d(vm_d, out_buf.data() + 2 * plane_n);
+                    for (std::size_t i = 0; i < plane_n; ++i) {
+                        out_buf[2 * plane_n + i] = std::clamp(out_buf[2 * plane_n + i], 0.0f, 1.0f);
+                    }
+                } else {
+                    std::fill_n(out_buf.data() + 2 * plane_n, plane_n, 1.0f);
                 }
-            } else {
-                std::fill_n(out_buf.data() + 2 * plane_n, plane_n, 1.0f);
             }
             const float log_asp = static_cast<float>(
                 std::log(std::clamp(dz_canon / std::max(dxy_canon, 1e-6), 0.1, 10.0)));
             std::fill_n(out_buf.data() + 3 * plane_n, plane_n, log_asp);
 
             const double denom = std::max(dxy_canon, 1e-6);
-            const double safe_obs_h = (std::isfinite(obs_height_m) && obs_height_m > 0.0) ? obs_height_m : 0.0;
-            if (has_clearance_2d) {
-                std::vector<double> clr_d(nx * ny);
-                for (std::size_t i = 0; i < nx * ny; ++i) {
-                    const double c = std::isfinite(obs_clearance_cols[i])
-                                         ? std::max(0.0, obs_clearance_cols[i])
-                                         : safe_obs_h;
-                    clr_d[i] = std::clamp(c / denom, 0.0, kMaxCanonicalClearance);
+            if (has_gz) {
+                const double safe_obs_h = (std::isfinite(obs_height_m) && obs_height_m > 0.0) ? obs_height_m : 0.0;
+                if (has_clearance_2d) {
+                    std::vector<double> clr_d(nx * ny);
+                    for (std::size_t i = 0; i < nx * ny; ++i) {
+                        const double c = std::isfinite(obs_clearance_cols[i])
+                                             ? std::max(0.0, obs_clearance_cols[i])
+                                             : safe_obs_h;
+                        clr_d[i] = std::clamp(c / denom, 0.0, kMaxCanonicalClearance);
+                    }
+                    resample2d(clr_d, out_buf.data() + 4 * plane_n);
+                    for (std::size_t i = 0; i < plane_n; ++i) {
+                        out_buf[4 * plane_n + i] = std::clamp(
+                            out_buf[4 * plane_n + i], 0.0f, static_cast<float>(kMaxCanonicalClearance));
+                    }
+                } else {
+                    const float clr_norm = static_cast<float>(
+                        std::clamp(safe_obs_h / denom, 0.0, kMaxCanonicalClearance));
+                    std::fill_n(out_buf.data() + 4 * plane_n, plane_n, clr_norm);
                 }
-                resample2d(clr_d, out_buf.data() + 4 * plane_n);
-                for (std::size_t i = 0; i < plane_n; ++i) {
-                    out_buf[4 * plane_n + i] = std::clamp(
-                        out_buf[4 * plane_n + i], 0.0f, static_cast<float>(kMaxCanonicalClearance));
-                }
-            } else {
-                const float clr_norm = static_cast<float>(
-                    std::clamp(safe_obs_h / denom, 0.0, kMaxCanonicalClearance));
-                std::fill_n(out_buf.data() + 4 * plane_n, plane_n, clr_norm);
             }
         }
-        if (kC >= 6) {
+        if (kC >= 6 && has_gz) {
             std::fill_n(out_buf.data() + 5 * plane_n, plane_n, detrend_mode_code(detrend_mode));
+        }
+        if (has_ftg) {
+            // Channel 11: FTG valid mask
+            if (!ftg_cols.valid_cols.empty()) {
+                std::vector<double> vm_f(nx * ny);
+                for (std::size_t i = 0; i < nx * ny; ++i) vm_f[i] = ftg_cols.valid_cols[i] ? 1.0 : 0.0;
+                resample2d(vm_f, out_buf.data() + 11 * plane_n);
+                for (std::size_t i = 0; i < plane_n; ++i) {
+                    out_buf[11 * plane_n + i] = std::clamp(out_buf[11 * plane_n + i], 0.0f, 1.0f);
+                }
+            } else {
+                std::fill_n(out_buf.data() + 11 * plane_n, plane_n, 1.0f);
+            }
+            // Channels 6..10: scale-invariant Eötvös tensor components masked by valid_ftg
+            const std::vector<double>* comps[5] = {
+                &ftg_cols.g_zz, &ftg_cols.g_xz, &ftg_cols.g_yz, &ftg_cols.g_uv, &ftg_cols.g_xy,
+            };
+            for (std::size_t ci = 0; ci < 5; ++ci) {
+                if (!comps[ci]->empty()) {
+                    float* dst = out_buf.data() + (6 + ci) * plane_n;
+                    resample2d(*comps[ci], dst);
+                    for (std::size_t i = 0; i < plane_n; ++i) {
+                        dst[i] *= out_buf[11 * plane_n + i];
+                    }
+                }
+            }
+            // Channel 12: airborne FTG clearance / dxy_canon
+            const double denom = std::max(dxy_canon, 1e-6);
+            const double safe_fh = (std::isfinite(ftg_cols.height_m) && ftg_cols.height_m > 0.0)
+                                       ? ftg_cols.height_m
+                                       : 80.0;
+            if (!ftg_cols.clearance_cols.empty()) {
+                std::vector<double> fclr_d(nx * ny);
+                for (std::size_t i = 0; i < nx * ny; ++i) {
+                    const double c = std::isfinite(ftg_cols.clearance_cols[i])
+                                         ? std::max(0.0, ftg_cols.clearance_cols[i])
+                                         : safe_fh;
+                    fclr_d[i] = std::clamp(c / denom, 0.0, kMaxCanonicalClearance);
+                }
+                resample2d(fclr_d, out_buf.data() + 12 * plane_n);
+                for (std::size_t i = 0; i < plane_n; ++i) {
+                    out_buf[12 * plane_n + i] = std::clamp(
+                        out_buf[12 * plane_n + i], 0.0f, static_cast<float>(kMaxCanonicalClearance));
+                }
+            } else {
+                const float fclr_norm = static_cast<float>(
+                    std::clamp(safe_fh / denom, 0.0, kMaxCanonicalClearance));
+                std::fill_n(out_buf.data() + 12 * plane_n, plane_n, fclr_norm);
+            }
         }
         return true;
     }
@@ -340,14 +440,15 @@ public:
                         double obs_height_m = 0.35,
                         const std::vector<char>& obs_valid_cols = {},
                         const std::vector<double>& obs_clearance_cols = {},
-                        int detrend_mode = 3)
+                        int detrend_mode = 3,
+                        const FtgInputCols& ftg_cols = {})
     {
 #if !defined(MOD3D_HAS_ONNX) || !MOD3D_HAS_ONNX
         (void)obs_cols; (void)nx; (void)ny; (void)target_nz;
         (void)x0; (void)y0; (void)z0; (void)dx; (void)dy; (void)dz;
         (void)out_grid; (void)custom_model_path; (void)surface_depth_cols;
         (void)out_sigma_grid; (void)obs_height_m; (void)obs_valid_cols;
-        (void)obs_clearance_cols; (void)detrend_mode;
+        (void)obs_clearance_cols; (void)detrend_mode; (void)ftg_cols;
         err_msg = "ONNX Runtime support is not compiled into Mod3D.";
         return false;
 #else
@@ -356,7 +457,9 @@ public:
             err_msg = "ONNX model file not found: " + (model_path.empty() ? "inv_swin3d.onnx" : model_path);
             return false;
         }
-        if (obs_cols.size() != nx * ny || nx == 0 || ny == 0 || target_nz == 0) {
+        if (nx == 0 || ny == 0 || target_nz == 0 ||
+            (!obs_cols.empty() && obs_cols.size() != nx * ny) ||
+            (obs_cols.empty() && ftg_cols.empty())) {
             err_msg = "Invalid observation grid dimensions for neural inference.";
             return false;
         }
@@ -445,7 +548,7 @@ public:
             if (!build_input_tensor(obs_cols, nx, ny, target_nz, dx, dy, dz,
                                     kC, kNx, kNy, kNz, in_buf, err_msg,
                                     surface_depth_cols, obs_height_m, obs_valid_cols,
-                                    obs_clearance_cols, detrend_mode)) {
+                                    obs_clearance_cols, detrend_mode, ftg_cols)) {
                 return false;
             }
 

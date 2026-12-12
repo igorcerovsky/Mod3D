@@ -145,14 +145,16 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
     model.eval()
 
     resolved_variant = arch.get("variant")
-    is_v11 = isinstance(model, (PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v11", "v11.1", "v12")
-    is_v7 = isinstance(model, (PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    is_v13 = type(model).__name__ == "PotentialFieldTransformer3DV13" or resolved_variant == "v13"
+    is_v11 = isinstance(model, (PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v11", "v11.1", "v12", "v13") or is_v13
+    is_v7 = isinstance(model, (PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13") or is_v13
     is_v5_or_v6 = (
         isinstance(model, (PotentialFieldTransformer3DV5, PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12))
-        or resolved_variant in ("v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+        or resolved_variant in ("v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
+        or is_v13
     )
-    is_v6 = isinstance(model, (PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
-    in_ch = 6 if is_v7 else (5 if is_v5_or_v6 else 2)
+    is_v6 = isinstance(model, (PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13") or is_v13
+    in_ch = 13 if is_v13 else (6 if is_v7 else (5 if is_v5_or_v6 else 2))
     x = torch.zeros(1, in_ch, g["nx"], g["ny"])
     xx, yy = np.meshgrid(np.arange(g["nx"]) - 0.5 * g["nx"], np.arange(g["ny"]) - 0.5 * g["ny"], indexing="ij")
     x[0, 0] = torch.from_numpy(1.5 * np.exp(-(xx ** 2 + yy ** 2) / 60.0)).float()
@@ -163,6 +165,12 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
         x[0, 4] = 0.35 / g.get("cell", CELL)
     if is_v7:
         x[0, 5] = 1.0
+    if is_v13:
+        x[0, 6] = torch.from_numpy(35.0 * np.exp(-(xx ** 2 + yy ** 2) / 40.0)).float()
+        x[0, 7] = torch.from_numpy(-15.0 * (xx / 10.0) * np.exp(-(xx ** 2 + yy ** 2) / 40.0)).float()
+        x[0, 8] = torch.from_numpy(-15.0 * (yy / 10.0) * np.exp(-(xx ** 2 + yy ** 2) / 40.0)).float()
+        x[0, 11] = 1.0
+        x[0, 12] = 80.0 / g.get("cell", CELL)
 
     use_fgn_io = bool(fgn_input and is_v11)
     if use_fgn_io:
@@ -249,7 +257,25 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
                     assert torch.isfinite(d16).all() and torch.isfinite(lv16).all(), (
                         f"V6/V7/V11 FP16 produced NaN/Inf at clearance={clr_v}"
                     )
-            print("V6/V7/V11 FP16 NaN=0 check passed on MPS across clr=[0.007, 4.0, 8.0]")
+                if in_ch >= 13:
+                    for mod_name, zero_sl in (("gz_only", slice(6, 13)), ("ftg_only", slice(0, 6))):
+                        xm = x.clone().to("mps").half()
+                        if mod_name == "ftg_only":
+                            xm[:, 0] = 0.0
+                            xm[:, 2] = 0.0
+                            xm[:, 4] = 0.0
+                            xm[:, 5] = 0.0
+                        else:
+                            xm[:, zero_sl] = 0.0
+                        dm, lvm = (
+                            m16.forward_uncertainty(xm, z_noise=z16) if use_fgn_io
+                            else m16.forward_uncertainty(xm)
+                        )
+                        assert torch.isfinite(dm).all() and torch.isfinite(lvm).all(), (
+                            f"v13 FP16 produced NaN/Inf in modality={mod_name}"
+                        )
+            mod_msg = " + v13 modalities [gz_only, ftg_only, joint]" if in_ch >= 13 else ""
+            print(f"V6/V7/V11 FP16 NaN=0 check passed on MPS across clr=[0.007, 4.0, 8.0]{mod_msg}")
     except ImportError:
         print("onnxruntime not installed; skipped verification")
 
@@ -259,7 +285,7 @@ def main():
     ap.add_argument("--checkpoint", default="./checkpoints/best_swin3d.pt")
     ap.add_argument("--output", default="./models/inv_swin3d.onnx")
     ap.add_argument("--opset", type=int, default=17)
-    ap.add_argument("--variant", default=None, choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12"])
+    ap.add_argument("--variant", default=None, choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13"])
     ap.add_argument("--fgn-input", action="store_true",
                     help="v11 only: expose z_noise (1, fgn_dim) as a 2nd ONNX input for CoreML FGN ensembles")
     ap.add_argument("--no-verify", action="store_true")

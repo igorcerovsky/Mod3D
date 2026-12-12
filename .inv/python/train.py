@@ -275,7 +275,8 @@ def compute_v6_curriculum(epoch: int, curriculum_epochs: int, hard_prob: float, 
 
 
 def _call_crit(crit, pred, truth, clean, z_obs, aux=None, unit_id=None,
-               max_unit_id: int | None = None, stats_as_tensors: bool = False):
+               max_unit_id: int | None = None, stats_as_tensors: bool = False,
+               ftg_clean=None, z_obs_ftg=None):
     """Call ``CompoundInversionLoss`` passing optional zero-sync kwargs when supported."""
     params = getattr(crit, "_cached_fwd_params", None)
     if params is None:
@@ -291,6 +292,10 @@ def _call_crit(crit, pred, truth, clean, z_obs, aux=None, unit_id=None,
         kw["max_unit_id"] = max_unit_id
     if stats_as_tensors and "stats_as_tensors" in params:
         kw["stats_as_tensors"] = True
+    if ftg_clean is not None and "ftg_clean" in params:
+        kw["ftg_clean"] = ftg_clean
+    if z_obs_ftg is not None and "z_obs_ftg" in params:
+        kw["z_obs_ftg"] = z_obs_ftg
     return crit(pred, truth, clean, z_obs, **kw)
 
 
@@ -398,7 +403,7 @@ def prepare_v6_batch(batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op,
 
 
 _LOSS_COMP_NAMES = (
-    "sup", "data", "cls", "coherence", "keel", "denoise", "crps", "edt", "coarse",
+    "sup", "data", "ftg_data", "cls", "coherence", "keel", "denoise", "crps", "edt", "coarse",
     "tier", "rho_init", "nll", "peak_amp", "focus", "iter_data",
 )
 
@@ -438,6 +443,9 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
     w_map = dict(V6_BUCKET_WEIGHTS if weights is None else weights)
     orig_canon = batch_op.canonical_op
     orig_idx = batch_op.aspect_indices
+    ftg_op_ref = getattr(crit, "ftg_forward_op", None)
+    orig_ftg_canon = None if ftg_op_ref is None else ftg_op_ref.canonical_op
+    orig_ftg_idx = None if ftg_op_ref is None else ftg_op_ref.aspect_indices
     use_fgn_val = (int(fgn_val_k) >= 2) and hasattr(eval_model, "forward_ensemble")
     bucket_losses, bucket_metrics = {}, {}
     bucket_preds = {}
@@ -493,11 +501,15 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
                         a_k["use_v3_loss"] = True
                     p_c = preds_k.mean(dim=0)
                     b_preds.append(p_c)
+                    if getattr(crit, "ftg_forward_op", None) is not None and "ftg_op" in ch:
+                        crit.ftg_forward_op.aspect_indices = None
+                        crit.ftg_forward_op.canonical_op = ch["ftg_op"]
                     closs, cstats = crit.forward_fgn_ensemble(
                         preds_k, ch["truth"], d_clean=ch["clean"], z_obs=ch["z_obs"],
                         aux_k=a_k, unit_id=ch["unit_id"],
                         lambda_crps=float(lambda_crps), pointwise_scale=float(crps_sup_scale),
                         member_target_scale=float(member_target_scale),
+                        ftg_clean=ch.get("ftg_clean"), z_obs_ftg=ch.get("z_obs_ftg"),
                     )
                     log_var_eval = torch.log(preds_k.var(dim=0, unbiased=True).clamp_min(1e-6))
                     # Monitor per-member opposite-sign halo to guarantee sharp, halo-free draws
@@ -516,8 +528,12 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
                     if force_v3_loss and a_c is not None:
                         a_c["use_v3_loss"] = True
                     b_preds.append(p_c)
+                    if getattr(crit, "ftg_forward_op", None) is not None and "ftg_op" in ch:
+                        crit.ftg_forward_op.aspect_indices = None
+                        crit.ftg_forward_op.canonical_op = ch["ftg_op"]
                     closs, cstats = _call_crit(
                         crit, p_c, ch["truth"], ch["clean"], ch["z_obs"], aux=a_c, unit_id=ch["unit_id"],
+                        ftg_clean=ch.get("ftg_clean"), z_obs_ftg=ch.get("z_obs_ftg"),
                     )
                     log_var_eval = None if a_c is None else a_c.get("log_var")
                     mem_halos = None
@@ -583,6 +599,9 @@ def validate_v6_buckets(eval_model, model, forward_with_aux, buckets: dict, crit
     finally:
         batch_op.canonical_op = orig_canon
         batch_op.aspect_indices = orig_idx
+        if ftg_op_ref is not None:
+            ftg_op_ref.canonical_op = orig_ftg_canon
+            ftg_op_ref.aspect_indices = orig_ftg_idx
         if eval_model is model:
             model.train()
 
@@ -629,6 +648,18 @@ def _load_ckpt_weights_compat(
     if strict:
         target_model.load_state_dict(state_dict, strict=True)
         return set()
+    if type(target_model).__name__ == "PotentialFieldTransformer3DV13":
+        from v13.model import load_v12_to_v13_warmstart
+        exact_keys, stats = load_v12_to_v13_warmstart(target_model, state_dict)
+        tot = max(1, stats["total_params"])
+        print(
+            f"v13 warm-start transfer: exact={stats['exact_params']/1e6:.2f}M "
+            f"({100.0*stats['exact_params']/tot:.2f}%), "
+            f"widened={stats['widened_params']/1e3:.1f}K, "
+            f"new={stats['new_params']/1e3:.1f}K",
+            flush=True,
+        )
+        return exact_keys
     if type(target_model).__name__ == "PotentialFieldTransformer3DV12":
         if src_variant == "v12":
             from v12.model import load_v12_pruned_warmstart
@@ -721,10 +752,15 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+    p.add_argument("--variant", type=str, default="v5", choices=["v13", "v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
                    help="model architecture variant (default: v5)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
-                   help="v5/v6/v7/v9/v11/v11.1/v12 capacity tier: slim, base, heavy")
+                   help="v5/v6/v7/v9/v11/v11.1/v12/v13 capacity tier: slim, base, heavy")
+    p.add_argument("--no-ftg-physics", action="store_true", help="v13 ablation: disable in-network OddPyramidPohankaFTG feedback")
+    p.add_argument("--ftg-mode-probs", type=str, default="0.30,0.30,0.40",
+                   help="v13 modality sampling weights 'p_gz_only,p_ftg_only,p_joint' (default: 0.30,0.30,0.40)")
+    p.add_argument("--lambda-ftg-data", type=float, default=0.35,
+                   help="v13 Pohanka 5-component FTG data-misfit loss weight (default: 0.35)")
     p.add_argument("--no-deriv-stem", action="store_true", help="v12 ablation: disable 1VD/THDR/sin(TDR) derivative stem")
     p.add_argument("--no-stage2-pd2", action="store_true", help="v12 ablation: disable 2nd full-res Stage-2 primal-dual step")
     p.add_argument("--no-amp-proj", action="store_true", help="v12 ablation: disable 2x2 polarity-separated physics amplitude projection")
@@ -784,7 +820,21 @@ def main():
     depth_total = NZ * CELL
 
     eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
-    if args.variant == "v12":
+    if args.variant == "v13":
+        from v13.model import V13_SIZE_PRESETS
+        arch = dict(V13_SIZE_PRESETS[args.model_size])
+        arch["dropout"] = eff_dropout
+        if args.no_eq_denoiser:
+            arch["use_eq_denoiser"] = False
+        if args.no_ftg_physics:
+            arch["use_ftg_physics"] = False
+        if args.no_amp_proj:
+            arch["use_amp_proj"] = False
+        if args.no_stage1_xy_attn:
+            arch["use_stage1_xy_attn"] = False
+        if args.no_spatial_fgn:
+            arch["use_spatial_fgn"] = False
+    elif args.variant == "v12":
         from v12.model import V12_SIZE_PRESETS
         arch = dict(V12_SIZE_PRESETS[args.model_size])
         arch["dropout"] = eff_dropout
@@ -869,7 +919,7 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12") and ck_variant != args.variant:
+        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13") and ck_variant != args.variant:
             migrating = True
             print(
                 f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
@@ -918,15 +968,16 @@ def main():
                 print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
-    is_v12 = variant == "v12"
-    is_v11 = variant in ("v11", "v11.1", "v12")
-    is_v9_2 = variant in ("v9.2", "v11", "v11.1", "v12")
-    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    is_v13 = variant == "v13"
+    is_v12 = variant in ("v12", "v13")
+    is_v11 = variant in ("v11", "v11.1", "v12", "v13")
+    is_v9_2 = variant in ("v9.2", "v11", "v11.1", "v12", "v13")
+    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    is_v5_or_v6 = variant in ("v13", "v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
     fgn_k = max(1, int(args.fgn_k)) if is_v11 else 1
     fgn_val_k = (fgn_k if args.fgn_val_k is None else max(1, int(args.fgn_val_k))) if is_v11 else 1
     eff_lambda_crps = (1.0 if fgn_k >= 2 else 0.0) if args.lambda_crps is None else float(args.lambda_crps)
@@ -968,11 +1019,22 @@ def main():
     print(f"Monitor: {os.path.join(args.save_dir, 'training_monitor.png')} "
           f"| HTML: {os.path.join(args.save_dir, 'dashboard.html')} | GUI window: {'ON' if args.gui else 'OFF (pass --gui)'}")
 
+    ftg_op_bank = None
+    batch_ftg_op = None
+    ftg_mode_probs = tuple(float(x) for x in str(args.ftg_mode_probs).split(","))
+    if len(ftg_mode_probs) != 3:
+        ftg_mode_probs = (0.30, 0.30, 0.40)
     if use_v6_data:
         op_bank = [TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL * a, h_min=-220.0).to(dev) for a in asp_list]
         subvox_cap_bank = [SubvoxelCapOperator(NX, NY, CELL, CELL, CELL * a).to(dev) for a in asp_list]
         op = op_bank[asp_list.index(1.0)] if 1.0 in asp_list else TerrainGravityOperator(*grid, h_min=-220.0).to(dev)
         batch_op = BatchAspectOperator(op_bank, op)
+        if is_v13:
+            from v13.data import BatchAspectFTGOperator
+            from v13.pohanka import TerrainPohankaFTGOperator
+            ftg_op_bank = [TerrainPohankaFTGOperator(NX, NY, NZ, CELL, CELL, CELL * a, h_min=-220.0).to(dev) for a in asp_list]
+            ftg_canon = ftg_op_bank[asp_list.index(1.0)] if 1.0 in asp_list else ftg_op_bank[0]
+            batch_ftg_op = BatchAspectFTGOperator(ftg_op_bank, ftg_canon)
     elif is_v5:
         op_bank = [TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL * a, h_min=-85.0).to(dev) for a in asp_list]
         subvox_cap_bank = None
@@ -1015,6 +1077,10 @@ def main():
             n_per_bucket, 2024, op, op_bank_map, dev, grid,
             subvox_cap_bank=cap_bank_map, aspect_ratios=asp_list, chunk_size=val_chunk_sz, in_channels=val_ch,
         )
+        if is_v13 and ftg_op_bank is not None:
+            from v13.data import attach_v13_ftg_to_buckets
+            ftg_bank_map = {i: o for i, o in enumerate(ftg_op_bank)}
+            attach_v13_ftg_to_buckets(v6_buckets, ftg_bank_map, batch_ftg_op.canonical_op, mode="mixed")
         n_gc = min(4, v6_buckets["ground_clean"][0]["truth"].shape[0])
         n_hl = min(4, v6_buckets["ground_hard_large_detrend"][0]["truth"].shape[0])
         mon_labels = ("Ground",) * n_gc + ("HardLarge",) * n_hl + show_labels
@@ -1054,7 +1120,7 @@ def main():
     if ck_resumed is not None and not migrating and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=True)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
@@ -1076,7 +1142,9 @@ def main():
                                  lambda_coherence=args.lambda_coherence,
                                  lambda_keel=args.lambda_keel,
                                  lambda_denoise=args.lambda_denoise,
-                                 lambda_crps=eff_lambda_crps)
+                                 lambda_crps=eff_lambda_crps,
+                                 ftg_forward_op=batch_ftg_op,
+                                 lambda_ftg_data=(float(args.lambda_ftg_data) if is_v13 else 0.0))
 
     end_epoch = start_epoch + args.epochs - 1
     grad_accum = max(1, int(args.grad_accum))
@@ -1258,8 +1326,8 @@ def main():
                         else:
                             n_frz += p.numel()
                 print(
-                    f"Epoch {epoch}: frozen transferred v11.1 backbone ({n_frz/1e6:.2f}M) — "
-                    f"warming up new/adapted v12 modules ({n_trn/1e6:.2f}M) for {freeze_bb_epochs} ep",
+                    f"Epoch {epoch}: frozen transferred {ck_variant or 'parent'} backbone ({n_frz/1e6:.2f}M) — "
+                    f"warming up new/adapted {variant} modules ({n_trn/1e6:.2f}M) for {freeze_bb_epochs} ep",
                     flush=True,
                 )
             else:
@@ -1304,7 +1372,17 @@ def main():
         total_batches = len(loader)
         for step_idx, batch in enumerate(loader, start=1):
             uid = None
-            if use_v6_data:
+            ftg_clean = None
+            z_obs_ftg = None
+            if use_v6_data and is_v13 and ftg_op_bank is not None:
+                from v13.data import prepare_v13_batch
+                x, rho, uid, clean, z_obs, ftg_clean, z_obs_ftg = prepare_v13_batch(
+                    batch, op_bank, ftg_op_bank, subvox_cap_bank, asp_list, dev, batch_op, batch_ftg_op,
+                    cur_do, sim_kwargs=sim_kw, v10_physics=is_v9_2, clean_pair_frac=clean_pair_frac,
+                    step_idx=step_idx, max_nuisance_rel_rms=max_nuisance_rms,
+                    ftg_mode_probs=ftg_mode_probs,
+                )
+            elif use_v6_data:
                 x, rho, uid, clean, z_obs = prepare_v6_batch(
                     batch, op_bank, subvox_cap_bank, asp_list, dev, batch_op, cur_do,
                     sim_kwargs=sim_kw, use_v7_input=is_v7, in_channels=val_ch,
@@ -1361,6 +1439,7 @@ def main():
                     lambda_crps=eff_lambda_crps, pointwise_scale=float(args.crps_sup_scale),
                     member_target_scale=float(args.member_target_scale),
                     max_unit_id=max_uid_step, stats_as_tensors=True,
+                    ftg_clean=ftg_clean, z_obs_ftg=z_obs_ftg,
                 )
             else:
                 pred, aux = forward_with_aux(model, x)
@@ -1371,6 +1450,7 @@ def main():
                 loss, m = _call_crit(
                     crit, pred, rho, clean, z_obs, aux=aux, unit_id=uid,
                     max_unit_id=max_uid_step, stats_as_tensors=True,
+                    ftg_clean=ftg_clean, z_obs_ftg=z_obs_ftg,
                 )
             (loss / float(grad_accum)).backward()
             loss = None

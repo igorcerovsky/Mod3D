@@ -966,6 +966,12 @@ def main():
     ap.add_argument("--showcase-only", action="store_true", help="omit standard/base set and export only category showcase")
     ap.add_argument("--fgn-k", type=int, default=1,
                     help="v11 FGN ensemble draws per scene (1 = deterministic z=0; >=2 = ensemble mean + Fair CRPS + spread)")
+    ap.add_argument("--ftg-mode", type=str, default="joint", choices=["joint", "ftg_only", "gz_only", "mixed"],
+                    help="v13 evaluation modality: joint (gz + airborne FTG), ftg_only, gz_only, or mixed")
+    ap.add_argument("--ftg-height-m", type=float, default=80.0,
+                    help="v13 airborne FTG drape height AGL [m] (default: 80.0)")
+    ap.add_argument("--ftg-noise-e", type=float, default=3.0,
+                    help="v13 airborne FTG noise RMS [Eotvos] (default: 3.0)")
     default_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--device", default=default_dev)
     args = ap.parse_args()
@@ -978,12 +984,13 @@ def main():
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
     model.load_state_dict(ck["model_state_dict"])
     model.to(args.device).eval()
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
-    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12")
+    is_v13 = variant == "v13"
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
+    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
     h_min = -220.0 if is_v6_family else -85.0
     op = TerrainGravityOperator(*grid, h_min=h_min).to(args.device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_family else 4.0
-    in_ch = int(getattr(model, "in_channels", 6)) if is_v7 else (5 if variant in ("v5", "v6") else 2)
+    in_ch = 13 if is_v13 else (int(getattr(model, "in_channels", 6)) if is_v7 else (5 if variant in ("v5", "v6") else 2))
     if args.export_examples or args.export_vol3d:
         if args.export_examples:
             out_p = export_examples_figure(model, op, args.device, grid, args.export_examples,
@@ -1012,6 +1019,19 @@ def main():
             subvox_cap_bank=cap_bank, in_channels=in_ch,
             v10_physics=bool(args.v10_physics), v12_physics=bool(args.v12_physics),
         )
+        if is_v13:
+            from v13.data import attach_v13_ftg_to_buckets
+            from v13.pohanka import TerrainPohankaFTGOperator
+            ftg_bank = {
+                i: TerrainPohankaFTGOperator(g["nx"], g["ny"], g["nz"], g["cell"], g["cell"], g["cell"] * a, h_min=-220.0).to(args.device)
+                for i, a in enumerate(ASPECT_MULTI)
+            }
+            ftg_canon = ftg_bank[list(ASPECT_MULTI).index(1.0)] if 1.0 in ASPECT_MULTI else ftg_bank[0]
+            attach_v13_ftg_to_buckets(
+                buckets, ftg_bank, ftg_canon, mode=args.ftg_mode,
+                air_clearance_m=float(args.ftg_height_m), noise_e=float(args.ftg_noise_e),
+                seed=7024 + int(args.seed),
+            )
         use_fgn_eval = int(args.fgn_k) >= 2 and hasattr(model, "forward_ensemble")
         fgn_crit = None
         if use_fgn_eval:
@@ -1098,6 +1118,15 @@ def main():
                         )
                         cal = compute_calibration_metrics(pred, ch["truth"], aux.get("log_var"), terrain=ch["terrain"], dz=ch["dz"])
                     met.update(cal)
+                    if is_v13 and "ftg_op" in ch and "ftg_clean" in ch:
+                        ftg_pred = ch["ftg_op"](pred, ch["z_obs_ftg"])
+                        ftg_ref = ch["ftg_clean"]
+                        ftg_err = (ftg_pred - ftg_ref).flatten(1)
+                        ftg_den = ftg_ref.flatten(1)
+                        met["ftg_rel_misfit"] = float((torch.linalg.norm(ftg_err, dim=1) / torch.linalg.norm(ftg_den, dim=1).clamp_min(1e-6)).mean().item())
+                        gzz_err = (ftg_pred[:, 0:1] - ftg_ref[:, 0:1]).flatten(1)
+                        gzz_den = ftg_ref[:, 0:1].flatten(1)
+                        met["gzz_rel_misfit"] = float((torch.linalg.norm(gzz_err, dim=1) / torch.linalg.norm(gzz_den, dim=1).clamp_min(1e-6)).mean().item())
                     for k, v in met.items():
                         if not np.isnan(v):
                             w_k = met_cnt.get(k, n_c)

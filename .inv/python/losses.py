@@ -133,9 +133,13 @@ def _grad3d(u):
     )
 
 
-def _charbonnier_rmse(num, den):
+def _charbonnier_rmse(num, den, sample_weight=None):
     """Zero-at-exact smooth relative L2 norm (avoids late-epoch squared-loss vanishing)."""
-    return (torch.sqrt(num / den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0).mean()
+    vals = (torch.sqrt(num / den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0)
+    if sample_weight is None:
+        return vals.mean()
+    w = sample_weight.to(device=vals.device, dtype=vals.dtype)
+    return (vals * w).sum() / w.sum().clamp_min(1.0)
 
 
 class CompoundInversionLoss(nn.Module):
@@ -156,7 +160,8 @@ class CompoundInversionLoss(nn.Module):
                  lambda_nll=0.06, beta_nll=0.5, lambda_coarse=0.20, lambda_amp=0.08,
                  use_v6_losses=False, tversky_alpha=0.35, tversky_beta=0.65, lambda_rho_init=0.10,
                  lambda_tier=0.20, lambda_peak_amp=None, lambda_focus=None, lambda_coherence=None,
-                 lambda_keel=None, lambda_denoise=None, lambda_crps=0.0):
+                 lambda_keel=None, lambda_denoise=None, lambda_crps=0.0,
+                 ftg_forward_op=None, lambda_ftg_data=0.35):
         super().__init__()
         self.lambda_data, self.lambda_ms, self.lambda_cls = lambda_data, lambda_ms, lambda_cls
         self.body_boost, self.e_rel = body_boost, e_rel
@@ -177,6 +182,8 @@ class CompoundInversionLoss(nn.Module):
         self.lambda_denoise = None if lambda_denoise is None else float(lambda_denoise)
         self.lambda_crps = float(lambda_crps)
         self.forward_op = forward_op
+        self.ftg_forward_op = ftg_forward_op
+        self.lambda_ftg_data = float(lambda_ftg_data)
         self.zhdanov = ZhdanovFocusingLoss()
         self._bp_cache = {}
         self._incompat_cache = {}
@@ -795,9 +802,11 @@ class CompoundInversionLoss(nn.Module):
 
     def forward(self, m_pred, m_true, d_clean=None, z_obs=None, aux=None, unit_id=None,
                 pointwise_scale: float = 1.0, member_target_scale: float = 1.0,
-                max_unit_id: int | None = None, stats_as_tensors: bool = False):
+                max_unit_id: int | None = None, stats_as_tensors: bool = False,
+                ftg_clean=None, z_obs_ftg=None):
         force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
-        is_v12 = bool(aux is not None and aux.get("is_v12", False))
+        is_v13 = bool(aux is not None and aux.get("is_v13", False))
+        is_v12 = bool(aux is not None and (aux.get("is_v12", False) or is_v13))
         is_v11 = bool(aux is not None and (aux.get("is_v11", False) or is_v12))
         is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
         is_v9 = bool(aux is not None and aux.get("is_v9", False))
@@ -1348,6 +1357,7 @@ class CompoundInversionLoss(nn.Module):
             s_scale = aux["s_scale"].float().clamp_min(1e-6)
             w_bp = aux["w_bp"].float()
             vm = aux["valid_mask"].float()
+            den_w = (vm.mean(dim=(1, 2, 3)) > 0.05).float() if is_v13 else None
             d_clean_n = d_clean / s_scale
             d_clean_eff = ((1.0 - w_bp) * d_clean_n + w_bp * self._border_project_2d(d_clean_n)) * vm
             d_nuis_64 = aux["d_nuis_64"].float()
@@ -1360,6 +1370,7 @@ class CompoundInversionLoss(nn.Module):
             l_d64 = _charbonnier_rmse(
                 (err_64 ** 2).flatten(1).sum(1),
                 (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                sample_weight=den_w,
             )
             dx_e = err_64[:, :, 1:, :] - err_64[:, :, :-1, :]
             dy_e = err_64[:, :, :, 1:] - err_64[:, :, :, :-1]
@@ -1368,11 +1379,13 @@ class CompoundInversionLoss(nn.Module):
             l_g64 = _charbonnier_rmse(
                 (dx_e ** 2).flatten(1).sum(1) + (dy_e ** 2).flatten(1).sum(1),
                 (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
+                sample_weight=den_w,
             )
             dn64_plane = (d_nuis_64 - dn64_dt) * vm
             l_plane64 = _charbonnier_rmse(
                 (dn64_plane ** 2).flatten(1).sum(1),
                 vm.flatten(1).sum(1).clamp_min(1.0),
+                sample_weight=den_w,
             )
             l_denoise = 0.65 * l_d64 + 0.35 * l_g64 + 0.30 * l_plane64
 
@@ -1390,11 +1403,13 @@ class CompoundInversionLoss(nn.Module):
                 l_dm = _charbonnier_rmse(
                     (err_mid ** 2).flatten(1).sum(1),
                     (d_mid_dt ** 2).flatten(1).sum(1) + 1e-6,
+                    sample_weight=den_w,
                 )
                 dnm_plane = (d_nuis_mid - dnm_dt) * vm_m
                 l_planem = _charbonnier_rmse(
                     (dnm_plane ** 2).flatten(1).sum(1),
                     vm_m.flatten(1).sum(1).clamp_min(1.0),
+                    sample_weight=den_w,
                 )
                 l_denoise = 0.75 * l_denoise + 0.25 * (l_dm + 0.30 * l_planem)
 
@@ -1410,11 +1425,13 @@ class CompoundInversionLoss(nn.Module):
                 l_gin = _charbonnier_rmse(
                     (dx_in ** 2).flatten(1).sum(1) + (dy_in ** 2).flatten(1).sum(1),
                     (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
+                    sample_weight=den_w,
                 )
                 dnin_plane = (d_nuis_in - dnin_dt) * vm
                 l_planein = _charbonnier_rmse(
                     (dnin_plane ** 2).flatten(1).sum(1),
                     vm.flatten(1).sum(1).clamp_min(1.0),
+                    sample_weight=den_w,
                 )
                 if bool(aux.get("is_v11_1", False)):
                     # v11.1 decoupled HF/clutter supervision: supervise pre_denoiser strictly on
@@ -1425,10 +1442,12 @@ class CompoundInversionLoss(nn.Module):
                     l_din_hf = _charbonnier_rmse(
                         (err_in_hf ** 2).flatten(1).sum(1),
                         (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                        sample_weight=den_w,
                     )
                     l_lowk_in = _charbonnier_rmse(
                         (dnin_lp ** 2).flatten(1).sum(1),
                         (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                        sample_weight=den_w,
                     )
                     l_denoise = 0.70 * l_denoise + 0.30 * (
                         0.55 * l_din_hf + 0.45 * l_gin + 0.25 * l_lowk_in + 0.30 * l_planein
@@ -1437,8 +1456,24 @@ class CompoundInversionLoss(nn.Module):
                     l_din = _charbonnier_rmse(
                         (err_in ** 2).flatten(1).sum(1),
                         (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                        sample_weight=den_w,
                     )
                     l_denoise = 0.70 * l_denoise + 0.30 * (0.65 * l_din + 0.35 * l_gin + 0.30 * l_planein)
+
+        l_ftg_data = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
+        if (
+            is_v13
+            and self.ftg_forward_op is not None
+            and ftg_clean is not None
+            and z_obs_ftg is not None
+            and self.lambda_ftg_data > 0.0
+        ):
+            from v13.losses import compute_v13_ftg_data_loss
+            l_ftg_data = compute_v13_ftg_data_loss(
+                m_pred, m_true, ftg_clean, z_obs_ftg,
+                None if aux is None else aux.get("valid_ftg"),
+                self.ftg_forward_op, level_stride=2,
+            )
 
         w_sup = l_sup
         w_cls = mt_s * self.lambda_cls * l_cls
@@ -1451,13 +1486,14 @@ class CompoundInversionLoss(nn.Module):
         w_rho_init = mt_s * self.lambda_rho_init * l_rho_init
         w_nll = eff_lambda_nll * l_nll
         w_data = self.lambda_data * l_data
+        w_ftg_data = self.lambda_ftg_data * l_ftg_data
         w_peak_amp = mt_s * eff_lambda_peak * l_peak_amp
         w_focus = eff_lambda_focus * l_focus
         w_iter_data = l_iter_data
 
         total = (w_sup + w_cls + w_coherence + w_keel + w_denoise + w_edt
                  + w_coarse + w_tier + w_rho_init
-                 + w_nll + w_data + w_peak_amp + w_focus
+                 + w_nll + w_data + w_ftg_data + w_peak_amp + w_focus
                  + w_iter_data)
         stat_tensors = {
             "loss_total": total.detach(),
@@ -1498,6 +1534,9 @@ class CompoundInversionLoss(nn.Module):
         if eff_lambda_denoise > 0.0 or is_v9_2:
             stat_tensors["loss_denoise"] = l_denoise.detach()
             stat_tensors["wloss_denoise"] = w_denoise.detach()
+        if is_v13:
+            stat_tensors["loss_ftg_data"] = l_ftg_data.detach()
+            stat_tensors["wloss_ftg_data"] = w_ftg_data.detach()
         if stats_as_tensors:
             return total, stat_tensors
         # Single batched GPU->CPU transfer (1 sync instead of 34 separate .item() stalls)
@@ -1594,6 +1633,8 @@ class CompoundInversionLoss(nn.Module):
         mean_anchor_weight: float = 0.55,
         max_unit_id: int | None = None,
         stats_as_tensors: bool = False,
+        ftg_clean=None,
+        z_obs_ftg=None,
     ):
         """Phase-2 FGN posterior ensemble loss preventing single-truth posterior collapse.
 
@@ -1618,13 +1659,21 @@ class CompoundInversionLoss(nn.Module):
         d_rep = None if d_clean is None else d_clean.repeat_interleave(k, dim=0)
         z_rep = None if z_obs is None else z_obs.repeat_interleave(k, dim=0)
         u_rep = None if unit_id is None else unit_id.repeat_interleave(k, dim=0)
+        ftg_rep = None if ftg_clean is None else ftg_clean.repeat_interleave(k, dim=0)
+        z_ftg_rep = None if z_obs_ftg is None else z_obs_ftg.repeat_interleave(k, dim=0)
 
         orig_asp = getattr(self.forward_op, "aspect_indices", None) if self.forward_op is not None else None
+        orig_ftg_asp = getattr(self.ftg_forward_op, "aspect_indices", None) if self.ftg_forward_op is not None else None
         if orig_asp is not None and len(orig_asp) == b:
             if isinstance(orig_asp, (list, tuple)):
                 self.forward_op.aspect_indices = [v for v in orig_asp for _ in range(k)]
             else:
                 self.forward_op.aspect_indices = orig_asp.repeat_interleave(k, dim=0)
+        if orig_ftg_asp is not None and len(orig_ftg_asp) == b:
+            if isinstance(orig_ftg_asp, (list, tuple)):
+                self.ftg_forward_op.aspect_indices = [v for v in orig_ftg_asp for _ in range(k)]
+            else:
+                self.ftg_forward_op.aspect_indices = orig_ftg_asp.repeat_interleave(k, dim=0)
         try:
             base_loss, stats = self.forward(
                 pred_flat, y_rep, d_clean=d_rep, z_obs=z_rep, aux=aux_k, unit_id=u_rep,
@@ -1632,10 +1681,13 @@ class CompoundInversionLoss(nn.Module):
                 member_target_scale=(member_target_scale if use_crps else 1.0),
                 max_unit_id=max_unit_id,
                 stats_as_tensors=stats_as_tensors,
+                ftg_clean=ftg_rep, z_obs_ftg=z_ftg_rep,
             )
         finally:
             if orig_asp is not None and self.forward_op is not None:
                 self.forward_op.aspect_indices = orig_asp
+            if orig_ftg_asp is not None and self.ftg_forward_op is not None:
+                self.ftg_forward_op.aspect_indices = orig_ftg_asp
 
         if not use_crps:
             return base_loss, stats
