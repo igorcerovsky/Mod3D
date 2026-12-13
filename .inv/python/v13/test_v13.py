@@ -601,6 +601,275 @@ def test_review_bugfix_regressions():
     print("[PASS] All 6 deep-review bugfix regressions verified on CPU!")
 
 
+def test_option_b_surgical_pruning_and_fgn_loss():
+    """Verify Option-B surgical pruning (-stage1_xy_attn, -proto_v2p, -dual_64) in v12/v13_ground/v13 & losses."""
+    from forward import TerrainGravityOperator
+    from losses import CompoundInversionLoss
+    from v12.model import load_v12_pruned_warmstart
+    from v13.model import load_v12_to_v13_warmstart
+
+    torch.manual_seed(77)
+    op_g = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-25.0)
+    crit = CompoundInversionLoss(forward_op=op_g, use_v6_losses=True, lambda_crps=1.0)
+
+    # 1. Pruned v13_ground drops stage1_xy_attn, proto_attn/mlp/post1/2, and dual_64 cleanly
+    m_full = create_model(NX, NY, NZ, variant="v13_ground", model_size="slim").eval()
+    m_pruned = create_model(
+        NX, NY, NZ, variant="v13_ground", model_size="slim",
+        use_stage1_xy_attn=False, use_proto_v2p=False, use_dual_64=False,
+    ).eval()
+    sd_p = m_pruned.state_dict()
+    for banned in ("stage1_xy_attn.", "proto_attn.", "proto_mlp.", "proto_post1.", "proto_post2.", "dual_64."):
+        assert not any(k.startswith(banned) for k in sd_p), f"Found unexpected pruned module prefix: {banned}"
+    assert any(k.startswith("s2p_attn.") for k in sd_p), "s2p_attn must remain intact"
+    assert any(k.startswith("dual_mid.") for k in sd_p), "dual_mid must remain intact"
+    assert any(k.startswith("amp_proj.") for k in sd_p), "amp_proj must remain intact"
+
+    # 2. load_v12_pruned_warmstart transfers all surviving weights verbatim from full -> pruned v13_ground
+    exact_keys, stats = load_v12_pruned_warmstart(m_pruned, m_full.state_dict())
+    assert stats["dropped_params"] > 100_000 and stats["exact_params"] == stats["total_params"]
+    assert len(exact_keys) == len(sd_p)
+
+    # 3. Deterministic + FGN ensemble forward/backward with aux["d_nuis_64"] is None supervises dual_mid & pre_denoiser
+    x6 = _make_v13_input(1, seed=21, with_gz=True, with_ftg=False)[:, :6]
+    rho = torch.zeros(1, 1, NZ, NX, NY)
+    rho[0, 0, 4:9, 24:36, 24:36] = 0.75
+    uid = (rho != 0).long()
+    terr_m = x6[:, 1] * (NZ * CELL)
+    z_obs = terr_m - x6[:, 4] * CELL
+    d_clean = op_g(rho, z_obs)
+
+    m_pruned.train()
+    pred, aux = m_pruned(x6, return_aux=True)
+    assert aux["d_nuis_64"] is None
+    assert aux["d_nuis_mid"] is not None and aux["d_nuis_in"] is not None
+    loss, mstats = crit(pred, rho, d_clean=d_clean, z_obs=z_obs, aux=aux, unit_id=uid)
+    assert torch.isfinite(loss) and mstats["loss_denoise"] > 0.0
+    loss.backward()
+    assert m_pruned.dual_mid.head.weight.grad is not None and float(m_pruned.dual_mid.head.weight.grad.abs().sum()) > 0.0
+    assert m_pruned.s2p_attn.q.weight.grad is not None and float(m_pruned.s2p_attn.q.weight.grad.abs().sum()) > 0.0
+    eq_g = sum(float(p.grad.abs().sum()) for p in m_pruned.pre_denoiser.parameters() if p.grad is not None)
+    assert eq_g > 0.0, "pre_denoiser received zero gradient when dual_64=False"
+
+    # 4. FGN Phase-2 forward_ensemble + forward_fgn_ensemble with pruned v13_ground
+    m_pruned.zero_grad(set_to_none=True)
+    preds_k, aux_k = m_pruned.forward_ensemble(x6, k=2, return_aux=True)
+    assert preds_k.shape == (2, 1, 1, NZ, NX, NY) and aux_k["d_nuis_64"] is None
+    fgn_loss, fgn_stats = crit.forward_fgn_ensemble(
+        preds_k, rho, d_clean=d_clean, z_obs=z_obs, aux_k=aux_k, unit_id=uid,
+        lambda_crps=2.0, pointwise_scale=0.35, member_target_scale=0.15,
+    )
+    assert torch.isfinite(fgn_loss) and fgn_stats["loss_denoise"] > 0.0
+    fgn_loss.backward()
+    fgn_g = sum(float(p.grad.abs().sum()) for n, p in m_pruned.named_parameters() if n.startswith("fgn_") and p.grad is not None)
+    assert fgn_g > 0.0, "FGN parameters received zero gradient in pruned v13_ground"
+
+    # 5. Same pruning toggles work symmetrically on 13-ch v13 and warm-start cleanly
+    m13_full = create_model(NX, NY, NZ, variant="v13", model_size="slim").eval()
+    m13_pruned = create_model(
+        NX, NY, NZ, variant="v13", model_size="slim",
+        use_stage1_xy_attn=False, use_proto_v2p=False, use_dual_64=False,
+    ).eval()
+    _, st13 = load_v12_to_v13_warmstart(m13_pruned, m13_full.state_dict())
+    assert st13["new_params"] == 0 and st13["exact_params"] == st13["total_params"]
+    x13 = _make_v13_input(1, seed=22, with_gz=True, with_ftg=True)
+    with torch.no_grad():
+        p13, aux13 = m13_pruned(x13, return_aux=True)
+        p13_u, lv13_u = m13_pruned.forward_uncertainty(x13)
+    assert aux13["d_nuis_64"] is None and torch.isfinite(p13).all() and torch.isfinite(lv13_u).all()
+    assert float((p13 - p13_u).abs().max()) < 1e-6
+    print(f"[PASS] Option-B surgical pruning verified (v13_ground slim dropped {stats['dropped_params']/1e3:.1f}K params, FGN + denoise grads finite)!")
+
+
+def test_tier_a_operator_cache_and_loss_parity():
+    """Verify Tier-A cached operator geometry, batched amp_proj, B>1 parity, and FGN truth-cache parity."""
+    from forward import TerrainGravityOperator
+    from losses import CompoundInversionLoss
+    from model_swin3d import OddPyramidGravity
+
+    torch.manual_seed(91)
+    # 1. OddPyramidGravity & OddPyramidPohankaFTG cached vs uncached parity for B=1 and mixed-aspect B=2
+    g_op = OddPyramidGravity(NX, NY, NZ, cell_xy=CELL, dz_ref=CELL).eval()
+    ftg_op = OddPyramidPohankaFTG(NX, NY, NZ, cell_xy=CELL, dz_ref=CELL, components=("g_zz", "g_xz", "g_yz")).eval()
+    for B in (1, 2):
+        rho = torch.randn(B, NZ, NX, NY) * 0.3
+        z_obs = torch.rand(B, 1, NX, NY) * 150.0 - 0.35
+        asp = torch.tensor([0.75, 1.25][:B]).view(B, 1, 1, 1)
+        vm = (torch.rand(B, 1, NX, NY) > 0.1).float()
+        yg = torch.randn(B, 1, NX, NY)
+        yf = torch.randn(B, 3, NX, NY)
+
+        g_geom = g_op.prepare_geometry(z_obs, asp)
+        assert float((g_op(rho, z_obs, asp) - g_op(rho, z_obs, asp, geom=g_geom)).abs().max()) < 1e-6
+        assert float((g_op.adjoint(yg, z_obs, asp) - g_op.adjoint(yg, z_obs, asp, geom=g_geom)).abs().max()) < 1e-6
+        assert float((g_op.sensitivity_norm(vm, z_obs, asp) - g_op.sensitivity_norm(vm, z_obs, asp, geom=g_geom)).abs().max()) < 1e-6
+
+        f_geom = ftg_op.prepare_geometry(z_obs, asp)
+        assert float((ftg_op(rho, z_obs, asp) - ftg_op(rho, z_obs, asp, geom=f_geom)).abs().max()) < 1e-5
+        assert float((ftg_op.adjoint(yf, z_obs, asp) - ftg_op.adjoint(yf, z_obs, asp, geom=f_geom)).abs().max()) < 1e-5
+        assert float((ftg_op.sensitivity_norm(vm, z_obs, asp) - ftg_op.sensitivity_norm(vm, z_obs, asp, geom=f_geom)).abs().max()) < 1e-5
+
+    # 2. Mixed-aspect B=2 vs B=1 parity on pruned v13_ground and 13-ch v13 (K=1 & K=2)
+    x13 = _make_v13_input(2, seed=44, with_gz=True, with_ftg=True)
+    x13[1, 3] = float(np.log(1.2))
+    z2 = torch.randn(4, 32)
+    for variant, x_in, extra in (
+        ("v13_ground", x13[:, :6], {"use_stage1_xy_attn": False, "use_proto_v2p": False, "use_dual_64": False}),
+        ("v13", x13, {}),
+    ):
+        mod = create_model(NX, NY, NZ, variant=variant, model_size="slim", **extra).eval()
+        with torch.no_grad():
+            p_b2, lv_b2 = mod.forward_uncertainty(x_in)
+            p_0, lv_0 = mod.forward_uncertainty(x_in[:1])
+            p_1, lv_1 = mod.forward_uncertainty(x_in[1:])
+            assert float((p_b2[:1] - p_0).abs().max()) < 1e-5 and float((p_b2[1:] - p_1).abs().max()) < 1e-5
+            assert float((lv_b2[:1] - lv_0).abs().max()) < 1e-5 and float((lv_b2[1:] - lv_1).abs().max()) < 1e-5
+            pk_b2 = mod.forward_ensemble(x_in, k=2, return_aux=False, z_noise=z2)
+            pk_0 = mod.forward_ensemble(x_in[:1], k=2, return_aux=False, z_noise=z2[:2])
+            pk_1 = mod.forward_ensemble(x_in[1:], k=2, return_aux=False, z_noise=z2[2:])
+            assert float((pk_b2[:, :1] - pk_0).abs().max()) < 1e-5 and float((pk_b2[:, 1:] - pk_1).abs().max()) < 1e-5
+
+    # 3. CompoundInversionLoss truth-cache parity vs uncached forward
+    op_g = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-25.0)
+    crit = CompoundInversionLoss(forward_op=op_g, use_v6_losses=False, lambda_crps=1.5)
+    mg = create_model(NX, NY, NZ, variant="v13_ground", model_size="slim", use_dual_64=False).eval()
+    rho = torch.zeros(1, 1, NZ, NX, NY)
+    rho[0, 0, 4:10, 22:36, 22:36] = 0.80
+    rho[0, 0, 8:14, 34:46, 28:40] = -0.60
+    uid = torch.zeros_like(rho, dtype=torch.long)
+    uid[rho > 0] = 1
+    uid[rho < 0] = 2
+    z_o = x13[:1, 1] * (NZ * CELL) - x13[:1, 4] * CELL
+    d_c = op_g(rho, z_o)
+    with torch.no_grad():
+        pk, ak = mg.forward_ensemble(x13[:1, :6], k=2, return_aux=True, z_noise=z2[:2])
+        loss_cached, _ = crit.forward_fgn_ensemble(pk, rho, d_clean=d_c, z_obs=z_o, aux_k=ak, unit_id=uid, lambda_crps=1.5)
+        pred_flat = pk.permute(1, 0, 2, 3, 4, 5).reshape(2, 1, NZ, NX, NY)
+        b_unc, _ = crit(pred_flat, rho.repeat_interleave(2, 0), d_clean=d_c.repeat_interleave(2, 0),
+                        z_obs=z_o.repeat_interleave(2, 0), aux=ak, unit_id=uid.repeat_interleave(2, 0),
+                        pointwise_scale=0.5, member_target_scale=0.25)
+        aux_m = {k: ak[k] for k in ("is_v9", "is_v9_1", "is_v9_2", "is_v11", "is_v12")}
+        aux_m["mask"] = ak["mask"][::2]
+        m_unc, _ = crit(pk.mean(0), rho, aux=aux_m, unit_id=uid)
+        l_crps, _ = crit.compute_fair_crps_loss(pk, rho, sub_mask=aux_m["mask"],
+                                                unit_id=uid, occ_k=ak["occ"].reshape(1, 2, 1, NZ, NX, NY).permute(1, 0, 2, 3, 4, 5))
+        loss_uncached = b_unc + 0.55 * m_unc + 1.5 * l_crps
+    assert abs(float(loss_cached) - float(loss_uncached)) < 1e-6
+    print("[PASS] Tier-A operator cache, B>1 aspect parity, and FGN truth-cache loss parity verified!")
+
+
+def test_clean_twin_consistency_loss():
+    """Verify stop-grad clean-twin self-distillation (LUPI) in losses, models, and batchers."""
+    from dataset import ASPECT_MULTI
+    from forward import SubvoxelCapOperator, TerrainGravityOperator
+    from losses import CompoundInversionLoss
+    from train import BatchAspectOperator, prepare_v6_batch
+    from v13.data import BatchAspectFTGOperator, prepare_v13_batch
+
+    torch.manual_seed(123)
+    # 1. Exact zero at match + strict stop-grad on teacher + non-zero grads on student
+    m_true = torch.zeros(1, 1, NZ, NX, NY)
+    m_true[0, 0, 4:10, 20:36, 20:36] = 0.85
+    sub_mask = torch.ones_like(m_true)
+    pred_t = (m_true * 0.9 + 0.01).detach().requires_grad_(True)
+    log_t = torch.randn(1, 7, NZ, NX, NY, requires_grad=True)
+    t2_t = torch.randn(1, 256, 96, requires_grad=True)
+
+    l_zero, parts_z = CompoundInversionLoss.compute_clean_twin_consistency(
+        pred_t.detach().clone(), pred_t, m_true, sub_mask=sub_mask,
+        logits_student=log_t.detach().clone(), logits_teacher=log_t,
+        t2_student=t2_t.detach().clone(), t2_teacher=t2_t,
+    )
+    assert float(l_zero.item()) < 1e-7 and all(float(v.item()) < 1e-7 for v in parts_z.values())
+
+    pred_s = (pred_t.detach() + 0.08 * torch.randn_like(pred_t)).requires_grad_(True)
+    log_s = (log_t.detach() + 0.35 * torch.randn_like(log_t)).requires_grad_(True)
+    t2_s = (t2_t.detach() + 0.25 * torch.randn_like(t2_t)).requires_grad_(True)
+    l_pos, parts_p = CompoundInversionLoss.compute_clean_twin_consistency(
+        pred_s, pred_t, m_true, sub_mask=sub_mask,
+        logits_student=log_s, logits_teacher=log_t,
+        t2_student=t2_s, t2_teacher=t2_t,
+    )
+    assert float(l_pos.item()) > 1e-3 and torch.isfinite(l_pos)
+    assert all(float(v.item()) > 1e-4 for v in parts_p.values())
+    l_pos.backward()
+    assert pred_t.grad is None and log_t.grad is None and t2_t.grad is None
+    assert pred_s.grad is not None and float(pred_s.grad.abs().sum()) > 0
+    assert log_s.grad is not None and float(log_s.grad.abs().sum()) > 0
+    assert t2_s.grad is not None and float(t2_s.grad.abs().sum()) > 0
+
+    # 2. Both v13_ground and v13 expose enc_t2 in aux and support paired-batch + FGN-mean consistency
+    mg = create_model(NX, NY, NZ, variant="v13_ground", model_size="slim", use_dual_64=False).train()
+    x6 = _make_v13_input(2, seed=31, with_gz=True, with_ftg=False)[:, :6]
+    p_pair, aux_pair = mg(x6, return_aux=True)
+    assert "enc_t2" in aux_pair and aux_pair["enc_t2"].shape[0] == 2
+    l_inb, _ = CompoundInversionLoss.compute_clean_twin_consistency(
+        p_pair[:1], p_pair[1:], m_true, sub_mask=aux_pair["mask"][:1],
+        logits_student=aux_pair["logits"][:1], logits_teacher=aux_pair["logits"][1:],
+        t2_student=aux_pair["enc_t2"][:1], t2_teacher=aux_pair["enc_t2"][1:],
+    )
+    assert torch.isfinite(l_inb) and float(l_inb.item()) > 0.0
+    l_inb.backward()
+
+    # Phase-2 FGN mean-posterior probs + deterministic enc_t2 path
+    pk, ak = mg.forward_ensemble(x6[:1], k=2, return_aux=True)
+    with torch.no_grad():
+        pc, ac = mg(x6[1:], return_aux=True)
+    l_fgn, _ = CompoundInversionLoss.compute_clean_twin_consistency(
+        pk.mean(dim=0), pc, m_true, sub_mask=ak["mask"][::2],
+        probs_student=ak["probs"].reshape(1, 2, *ak["probs"].shape[1:]).mean(dim=1),
+        probs_teacher=ac["probs"],
+        t2_student=ak["enc_t2"][::2], t2_teacher=ac["enc_t2"],
+    )
+    assert torch.isfinite(l_fgn) and float(l_fgn.item()) > 0.0
+
+    # 3. prepare_v6_batch & prepare_v13_batch emit last_clean_pair_count and last_clean_twin_x cleanly
+    op_g = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-25.0)
+    ftg_g = TerrainPohankaFTGOperator(NX, NY, NZ, CELL, CELL, CELL)
+    op_bank = [op_g for _ in ASPECT_MULTI]
+    ftg_bank = [ftg_g for _ in ASPECT_MULTI]
+    cap_bank = [SubvoxelCapOperator(NX, NY, CELL, CELL, CELL) for _ in ASPECT_MULTI]
+    bop = BatchAspectOperator(op_bank, op_g)
+    bftg = BatchAspectFTGOperator(ftg_bank, ftg_g)
+    uid = (m_true > 0).long()
+    terr = torch.zeros(1, NX, NY)
+    clr = torch.full((1, NX, NY), 0.35)
+    nf = torch.tensor([0.04])
+    dummy = torch.zeros(1)
+    aidx = torch.tensor([2])
+    # B=1 external clean twin mode (v6 / v13_ground)
+    x1, *_ = prepare_v6_batch(
+        (m_true, uid, terr, clr, nf, dummy, aidx), op_bank, cap_bank, ASPECT_MULTI,
+        torch.device("cpu"), bop, dropout_prob=0.0, use_v7_input=True, in_channels=6,
+        v10_physics=True, clean_pair_frac=0.0, step_idx=1, max_nuisance_rel_rms=0.22,
+        want_clean_twin=True,
+    )
+    assert bop.last_clean_pair_count == 0 and bop.last_clean_twin_x is not None
+    assert bop.last_clean_twin_x.shape == x1.shape
+    # Identical terrain, aspect, clearance, detrend_mode channels
+    assert float((x1[:, [1, 3, 4, 5]] - bop.last_clean_twin_x[:, [1, 3, 4, 5]]).abs().max()) < 1e-6
+
+    # B=2 in-batch paired twin mode (step_idx=2 with frac=0.25 -> n_pairs=1)
+    x2, *_ = prepare_v6_batch(
+        (m_true.repeat(2, 1, 1, 1, 1), uid.repeat(2, 1, 1, 1, 1), terr.repeat(2, 1, 1),
+         clr.repeat(2, 1, 1), nf.repeat(2), dummy.repeat(2), aidx.repeat(2)),
+        op_bank, cap_bank, ASPECT_MULTI, torch.device("cpu"), bop,
+        dropout_prob=0.0, use_v7_input=True, in_channels=6, v10_physics=True,
+        clean_pair_frac=0.25, step_idx=2, max_nuisance_rel_rms=0.22, want_clean_twin=False,
+    )
+    assert bop.last_clean_pair_count == 1 and bop.last_clean_twin_x is None and x2.shape[0] == 2
+
+    # B=1 external clean twin mode (13-ch v13)
+    x13, *_ = prepare_v13_batch(
+        (m_true, uid, terr, clr, nf, dummy, aidx), op_bank, ftg_bank, cap_bank, ASPECT_MULTI,
+        torch.device("cpu"), bop, bftg, dropout_prob=0.0, v10_physics=True,
+        clean_pair_frac=0.0, step_idx=1, max_nuisance_rel_rms=0.22, want_clean_twin=True,
+    )
+    assert bop.last_clean_pair_count == 0 and bop.last_clean_twin_x is not None
+    assert bop.last_clean_twin_x.shape == x13.shape
+    print("[PASS] Clean-twin consistency loss (stop-grad, enc_t2, paired-batch, FGN-mean & v13/v13_ground) verified!")
+
+
 if __name__ == "__main__":
     test_odd_pyramid_pohanka_ftg_accuracy_and_adjoint()
     test_joint_amp_proj_all_three_modalities()
@@ -610,4 +879,7 @@ if __name__ == "__main__":
     test_v13_phase_c_batching_losses_and_fgn()
     test_v13_ground_variant_and_physics_controls()
     test_review_bugfix_regressions()
-    print("ALL v13 ARCHITECTURE, PHASE-C, v13_ground, REGRESSIONS & ONNX TESTS PASSED!")
+    test_option_b_surgical_pruning_and_fgn_loss()
+    test_tier_a_operator_cache_and_loss_parity()
+    test_clean_twin_consistency_loss()
+    print("ALL v13 ARCHITECTURE, PHASE-C, v13_ground, PRUNING, TIER-A, CLEAN-CONS, REGRESSIONS & ONNX TESTS PASSED!")

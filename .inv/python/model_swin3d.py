@@ -1629,6 +1629,7 @@ class OddPyramidGravity(nn.Module):
         k_near_flat = k_near.reshape(self.n_a * L, nz, 9, 9)
         self.register_buffer("k_near", k_near_flat, persistent=False)
         self.register_buffer("k_near_t", k_near_flat.flip(-2, -1).transpose(0, 1).contiguous(), persistent=False)
+        self.register_buffer("k_near_mat", k_near.reshape(self.n_a, L * nz * 81).contiguous(), persistent=False)
         self.register_buffer("k_near_col_sum", k_near_flat.sum(dim=(-2, -1)).transpose(0, 1).contiguous(), persistent=False)
 
         z_end = self.z0_ref + nz * self.dz_ref
@@ -1736,21 +1737,67 @@ class OddPyramidGravity(nn.Module):
         k_self_b = (wa.reshape(-1, self.n_a, 1) * self.k_self.unsqueeze(0)).sum(dim=1)
         return (ws_self * k_self_b.view(wa.shape[0], 1, 1, 1, -1)).sum(dim=-1)
 
-    def forward(self, rho: torch.Tensor, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
-        if rho.dim() == 5:
-            rho = rho.squeeze(1)
-        B, D, H, W = rho.shape
+    def prepare_geometry(self, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Precompute scene-only knot weights, self kernel, rebin matrix, and aspect-blended 9x9 near kernel."""
+        B = z_obs_m.shape[0]
         z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
         wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
-        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, self.n_a * self.L, H, W)
-
-        g_self = (rho * self._self_kernel_voxel(z_obs_clip, aspect, wa)).sum(dim=1, keepdim=True)
-        g_near = (F.conv2d(rho, self.k_near, padding=4) * wah).sum(dim=1, keepdim=True)
-
+        self_k = self._self_kernel_voxel(z_obs_clip, aspect, wa)
         Wz = _rebin_matrix_relu(
             self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref
         )
-        rho_ref = torch.bmm(Wz, rho.reshape(B, D, H * W)).reshape(B, self.D_ref, H, W)
+        kb = torch.matmul(wa.reshape(B, self.n_a), self.k_near_mat).reshape(B, self.L, self.nz, 9, 9)
+        return {"wa": wa, "wh": wh, "self_k": self_k, "Wz": Wz, "kb": kb}
+
+    @staticmethod
+    def _tile_geometry_2x(geom: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Adapt cached geometry for a 2x batched ``cat([a, b], dim=0)`` call (zero-copy when ``B_g == 1``)."""
+        if geom["kb"].shape[0] == 1:
+            return geom
+        return {
+            k: v.repeat(2, *([1] * (v.ndim - 1)))
+            for k, v in geom.items()
+            if isinstance(v, torch.Tensor)
+        }
+
+    @staticmethod
+    def _repeat_geometry_interleave(geom: dict[str, torch.Tensor], k: int) -> dict[str, torch.Tensor]:
+        """Adapt cached geometry for ``repeat_interleave(k, dim=0)`` FGN ensembles (zero-copy when ``B_g == 1``)."""
+        if k == 1 or geom["kb"].shape[0] == 1:
+            return geom
+        return {
+            key: val.repeat_interleave(k, dim=0)
+            for key, val in geom.items()
+            if isinstance(val, torch.Tensor)
+        }
+
+    def forward(
+        self,
+        rho: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+        geom: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        if rho.dim() == 5:
+            rho = rho.squeeze(1)
+        B, D, H, W = rho.shape
+        if geom is None:
+            geom = self.prepare_geometry(z_obs_m, aspect)
+        wh = geom["wh"]
+        self_k = geom["self_k"]
+        Wz = geom["Wz"]
+        kb = geom["kb"]
+
+        g_self = (rho * self_k).sum(dim=1, keepdim=True)
+        if kb.shape[0] == 1:
+            g_near_pl = F.conv2d(rho, kb.reshape(self.L, self.nz, 9, 9), padding=4)
+        else:
+            g_near_pl = F.conv2d(
+                rho.reshape(1, B * D, H, W), kb.reshape(B * self.L, D, 9, 9), padding=4, groups=B,
+            ).reshape(B, self.L, H, W)
+        g_near = (g_near_pl * wh).sum(dim=1, keepdim=True)
+
+        rho_ref = torch.matmul(Wz, rho.reshape(B, D, H * W)).reshape(B, self.D_ref, H, W)
         p_mid = F.avg_pool2d(F.pad(rho_ref, (2, 2, 2, 2), mode="constant", value=0.0), 3, stride=1, padding=0)
         g_mid_pl = F.conv2d(p_mid, self.k_mid, padding=11, dilation=3)
 
@@ -1767,39 +1814,68 @@ class OddPyramidGravity(nn.Module):
 
         return g_self + g_near + ((g_mid_pl + g_far_pl) * wh).sum(dim=1, keepdim=True)
 
-    def sensitivity_norm(self, valid_mask: torch.Tensor, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
+    def sensitivity_norm(
+        self,
+        valid_mask: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+        geom: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Fast CoreML-safe analytical column sensitivity ``~ G^T(valid_mask)`` without 2nd conv adjoint."""
         B, _, H, W = valid_mask.shape
         D = self.nz
-        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
-        wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
-        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, self.n_a * self.L, H, W)
-        s_self = self._self_kernel_voxel(z_obs_clip, aspect, wa) * valid_mask
+        if geom is None:
+            z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
+            wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
+            self_k = self._self_kernel_voxel(z_obs_clip, aspect, wa)
+            Wz = _rebin_matrix_relu(
+                self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref
+            )
+        else:
+            wa, wh, self_k, Wz = geom["wa"], geom["wh"], geom["self_k"], geom["Wz"]
+        bg = wh.shape[0]
+        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(bg, self.n_a * self.L, H * W)
+        s_self = self_k * valid_mask
         vm_near = F.avg_pool2d(valid_mask, 5, stride=1, padding=2)
-        s_near = torch.matmul(self.k_near_col_sum, wah.reshape(B, self.n_a * self.L, H * W)).reshape(B, D, H, W) * vm_near
+        s_near = torch.matmul(self.k_near_col_sum, wah).reshape(bg, D, H, W) * vm_near
         vm_mf = F.avg_pool2d(valid_mask, 9, stride=1, padding=4)
         s_mf_ref = (
-            torch.matmul(self.k_mf_col_sum, wh.reshape(B, self.L, H * W)).reshape(B, self.D_ref, H, W)
+            torch.matmul(self.k_mf_col_sum, wh.reshape(bg, self.L, H * W)).reshape(bg, self.D_ref, H, W)
             * self.mf_taper
             * vm_mf
         )
-        Wz = _rebin_matrix_relu(
-            self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref
-        )
-        s_mf = torch.bmm(Wz.transpose(1, 2), s_mf_ref.reshape(B, self.D_ref, H * W)).reshape(B, D, H, W)
+        s_mf = torch.matmul(Wz.transpose(1, 2), s_mf_ref.reshape(B, self.D_ref, H * W)).reshape(B, D, H, W)
         return s_self + s_near + s_mf
 
-    def adjoint(self, y: torch.Tensor, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
+    def adjoint(
+        self,
+        y: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+        geom: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         B, _, H, W = y.shape
         D = self.nz
-        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
-        wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
-        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, self.n_a * self.L, H, W)
+        if geom is None:
+            geom = self.prepare_geometry(z_obs_m, aspect)
+        wh = geom["wh"]
+        self_k = geom["self_k"]
+        Wz = geom["Wz"]
+        kb = geom["kb"]
+        kb_t = geom.get("kb_t")
+        if kb_t is None:
+            kb_t = kb.flip(-2, -1).transpose(1, 2).contiguous()
+            geom["kb_t"] = kb_t
 
-        adj_self = y * self._self_kernel_voxel(z_obs_clip, aspect, wa)
-        adj_near = F.conv2d(y * wah, self.k_near_t, padding=4)
-
+        adj_self = y * self_k
         y_pl = y * wh
+        if kb_t.shape[0] == 1:
+            adj_near = F.conv2d(y_pl, kb_t.reshape(self.nz, self.L, 9, 9), padding=4)
+        else:
+            adj_near = F.conv2d(
+                y_pl.reshape(1, B * self.L, H, W), kb_t.reshape(B * D, self.L, 9, 9), padding=4, groups=B,
+            ).reshape(B, D, H, W)
+
         am_pad = F.pad(F.conv2d(y_pl, self.k_mid_t, padding=13, dilation=3), (2, 2, 2, 2), mode="constant", value=0.0)
         adj_mid_ref = F.avg_pool2d(am_pad, 3, stride=1, padding=0)[:, :, 2:-2, 2:-2]
 
@@ -1817,10 +1893,7 @@ class OddPyramidGravity(nn.Module):
             )
             adj_far_ref = F.avg_pool2d(af_pad, 9, stride=1, padding=0)[:, :, 4:-4, 4:-4]
 
-        Wz = _rebin_matrix_relu(
-            self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref
-        )
-        adj_mf = torch.bmm(
+        adj_mf = torch.matmul(
             Wz.transpose(1, 2), (adj_mid_ref + adj_far_ref).reshape(B, self.D_ref, H * W)
         ).reshape(B, D, H, W)
         return adj_self + adj_near + adj_mf

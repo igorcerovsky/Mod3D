@@ -108,6 +108,7 @@ def prepare_v13_batch(
     max_nuisance_rel_rms: float = 0.22,
     ftg_mode_probs: tuple[float, float, float] = (0.30, 0.30, 0.40),
     ftg_noise_e_range: tuple[float, float] = (1.5, 6.0),
+    want_clean_twin: bool = False,
 ):
     """Simulate v13 modality-masked joint gravity + airborne Pohanka FTG batch with exact D4 equivariance.
 
@@ -122,7 +123,8 @@ def prepare_v13_batch(
     if float(clean_pair_frac) > 0.0:
         n_pairs, replace_single = compute_clean_pair_count(b_full, step_idx, float(clean_pair_frac))
     n_u = b_full - n_pairs
-    need_clean_obs = (n_pairs > 0) or replace_single
+    make_ext_clean = bool(want_clean_twin and n_pairs == 0 and (not replace_single))
+    need_clean_obs = (n_pairs > 0) or replace_single or make_ext_clean
     if n_pairs > 0:
         rho, uid, t, clr, nf, asp_idx = (
             rho[:n_u], uid[:n_u], t[:n_u], clr[:n_u], nf[:n_u], asp_idx[:n_u],
@@ -241,10 +243,16 @@ def prepare_v13_batch(
         z_obs_ftg = torch.rot90(z_obs_ftg, k_rot, dims=(-2, -1))
         vm_ftg = torch.rot90(vm_ftg, k_rot, dims=(-2, -1))
         clr_ftg = torch.rot90(clr_ftg, k_rot, dims=(-2, -1))
+        if make_ext_clean and clean_obs is not None:
+            clean_obs = torch.rot90(clean_obs, k_rot, dims=(-2, -1))
+            clean_vm = torch.rot90(clean_vm, k_rot, dims=(-2, -1))
     if do_flip:
         z_obs_ftg = torch.flip(z_obs_ftg, dims=(-1,))
         vm_ftg = torch.flip(vm_ftg, dims=(-1,))
         clr_ftg = torch.flip(clr_ftg, dims=(-1,))
+        if make_ext_clean and clean_obs is not None:
+            clean_obs = torch.flip(clean_obs, dims=(-1,))
+            clean_vm = torch.flip(clean_vm, dims=(-1,))
 
     asp_vals = torch.tensor([asp_list[i] for i in asp_idx_list], device=dev, dtype=rho.dtype)
     depth_totals = (rho.shape[2] * CELL) * asp_vals.view(b, 1, 1)
@@ -252,6 +260,14 @@ def prepare_v13_batch(
         obs, t, depth_totals, valid_mask=vm, aspect=asp_vals, clearance=clr, detrend_modes=dmodes,
     )
     x13 = build_v13_input(x6, ftg_obs, vm_ftg, clr_ftg, dxy_canon=CELL)
+    if make_ext_clean and clean_obs is not None:
+        x6_c = build_v7_input(
+            clean_obs, t, depth_totals, valid_mask=clean_vm, aspect=asp_vals, clearance=clr, detrend_modes=dmodes,
+        )
+        batch_op.last_clean_twin_x = build_v13_input(x6_c, ftg_clean * vm_ftg, vm_ftg, clr_ftg, dxy_canon=CELL)
+    else:
+        batch_op.last_clean_twin_x = None
+    batch_op.last_clean_pair_count = int(n_pairs)
     batch_op.aspect_indices = asp_idx_list
     batch_ftg_op.aspect_indices = asp_idx_list
     return x13, rho, uid, clean, z_obs, ftg_clean, z_obs_ftg

@@ -167,6 +167,95 @@ class MetricVerticalCLABlock3D(nn.Module):
         return u_flat.reshape(b, h, w, d, c).permute(0, 4, 3, 1, 2).contiguous()
 
 
+def project_polarity_amplitude(
+    pred: torch.Tensor,
+    g_op: OddPyramidGravity,
+    bp_op: BorderProjectorConv,
+    gn_eff: torch.Tensor,
+    d_nuis: torch.Tensor | None,
+    s_gz: torch.Tensor,
+    w_bp: torch.Tensor,
+    valid_mask_gz: torch.Tensor,
+    z_obs_gz_m: torch.Tensor,
+    aspect: torch.Tensor,
+    mask: torch.Tensor,
+    gate_logit: torch.Tensor,
+    reg: float,
+    max_delta: float,
+    g_geom: dict[str, torch.Tensor] | None = None,
+    ftg_op=None,
+    gzz_n: torch.Tensor | None = None,
+    s_ftg: torch.Tensor | None = None,
+    valid_mask_ftg: torch.Tensor | None = None,
+    z_obs_ftg_m: torch.Tensor | None = None,
+    ftg_geom: dict[str, torch.Tensor] | None = None,
+    ftg_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Shared closed-form bounded 2x2 polarity amplitude calibration for v12 (g_z) and v13 (g_z + g_zz).
+
+    Batches ``(m_pos, -m_neg)`` into a single ``2*B`` forward call per operator, reuses cached
+    scene geometry when provided, and skips ``gn_eff - d_nuis`` when ``d_nuis is None``.
+    """
+    w_proj = (w_bp * 5.0).clamp(0.0, 1.0)
+    m_pos = F.relu(pred)
+    m_neg = F.relu(-pred)
+    m_pn = torch.cat([m_pos.squeeze(1), (-m_neg).squeeze(1)], dim=0)
+
+    if g_geom is None:
+        g_geom = g_op.prepare_geometry(z_obs_gz_m, aspect)
+    g_geom_2 = OddPyramidGravity._tile_geometry_2x(g_geom)
+    s_gz_2 = s_gz.repeat(2, 1, 1, 1)
+    w_proj_2 = w_proj.repeat(2, 1, 1, 1)
+    vm_gz_2 = valid_mask_gz.repeat(2, 1, 1, 1)
+    g_pn_raw = g_op(m_pn, z_obs_gz_m, aspect, geom=g_geom_2) / s_gz_2
+    g_pn = ((1.0 - w_proj_2) * g_pn_raw + w_proj_2 * bp_op(g_pn_raw)) * vm_gz_2
+    gp, gn = g_pn.chunk(2, dim=0)
+
+    g_tgt_raw = gn_eff if d_nuis is None else (gn_eff - d_nuis)
+    g_tgt = ((1.0 - w_proj) * g_tgt_raw + w_proj * bp_op(g_tgt_raw)) * valid_mask_gz
+    r_gz = g_tgt - (gp + gn)
+
+    # mean() (not sum()) keeps d11*d22 < 1.0 so FP16 never overflows 65504
+    a11 = (gp * gp).mean(dim=(1, 2, 3), keepdim=True)
+    a22 = (gn * gn).mean(dim=(1, 2, 3), keepdim=True)
+    a12 = (gp * gn).mean(dim=(1, 2, 3), keepdim=True)
+    b1 = (gp * r_gz).mean(dim=(1, 2, 3), keepdim=True)
+    b2 = (gn * r_gz).mean(dim=(1, 2, 3), keepdim=True)
+    e_ref = (g_tgt * g_tgt).mean(dim=(1, 2, 3), keepdim=True)
+
+    if ftg_op is not None:
+        if ftg_geom is None:
+            ftg_geom = ftg_op.prepare_geometry(z_obs_ftg_m, aspect)
+        ftg_geom_2 = ftg_op._tile_geometry_2x(ftg_geom)
+        s_ftg_2 = s_ftg.repeat(2, 1, 1, 1)
+        vm_ftg_2 = valid_mask_ftg.repeat(2, 1, 1, 1)
+        f_pn = (ftg_op(m_pn, z_obs_ftg_m, aspect, geom=ftg_geom_2)[:, 0:1] / s_ftg_2) * vm_ftg_2
+        fp, fn = f_pn.chunk(2, dim=0)
+        f_tgt = gzz_n * valid_mask_ftg
+        r_ftg = f_tgt - (fp + fn)
+
+        w_f = ftg_weight
+        a11 = a11 + w_f * (fp * fp).mean(dim=(1, 2, 3), keepdim=True)
+        a22 = a22 + w_f * (fn * fn).mean(dim=(1, 2, 3), keepdim=True)
+        a12 = a12 + w_f * (fp * fn).mean(dim=(1, 2, 3), keepdim=True)
+        b1 = b1 + w_f * (fp * r_ftg).mean(dim=(1, 2, 3), keepdim=True)
+        b2 = b2 + w_f * (fn * r_ftg).mean(dim=(1, 2, 3), keepdim=True)
+        e_ref = e_ref + w_f * (f_tgt * f_tgt).mean(dim=(1, 2, 3), keepdim=True)
+
+    e_ref = e_ref.clamp_min(1e-3)
+    lam = reg * e_ref + 1e-3
+    d11 = a11 + lam
+    d22 = a22 + lam
+    det = (d11 * d22 - a12 * a12).clamp_min(1e-4)
+    da_p = ((d22 * b1 - a12 * b2) / det).clamp(-max_delta, max_delta)
+    da_n = ((d11 * b2 - a12 * b1) / det).clamp(-max_delta, max_delta)
+
+    gate = torch.sigmoid(gate_logit)
+    alpha_p = (1.0 + gate * da_p).unsqueeze(2)
+    alpha_n = (1.0 + gate * da_n).unsqueeze(2)
+    return (alpha_p * m_pos - alpha_n * m_neg) * mask
+
+
 class PolarityAmplitudeProjector(nn.Module):
     """Closed-form bounded 2x2 polarity-separated physics amplitude calibration (CoreML & FP16 safe)."""
 
@@ -182,42 +271,16 @@ class PolarityAmplitudeProjector(nn.Module):
         g_op: OddPyramidGravity,
         bp_op: BorderProjectorConv,
         gn_eff: torch.Tensor,
-        d_nuis: torch.Tensor,
+        d_nuis: torch.Tensor | None,
         s: torch.Tensor,
         w_bp: torch.Tensor,
         valid_mask: torch.Tensor,
         z_obs_m: torch.Tensor,
         aspect: torch.Tensor,
         mask: torch.Tensor,
+        g_geom: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        w_proj = (w_bp * 5.0).clamp(0.0, 1.0)
-        m_pos = F.relu(pred)
-        m_neg = F.relu(-pred)
-        gp_raw = g_op(m_pos.squeeze(1), z_obs_m, aspect) / s
-        gn_raw = g_op((-m_neg).squeeze(1), z_obs_m, aspect) / s
-        gp = ((1.0 - w_proj) * gp_raw + w_proj * bp_op(gp_raw)) * valid_mask
-        gn = ((1.0 - w_proj) * gn_raw + w_proj * bp_op(gn_raw)) * valid_mask
-
-        g_tgt_raw = gn_eff - d_nuis
-        g_tgt = ((1.0 - w_proj) * g_tgt_raw + w_proj * bp_op(g_tgt_raw)) * valid_mask
-        r = g_tgt - (gp + gn)
-
-        # mean() (not sum()) keeps d11*d22 < 1.0 so FP16 never overflows 65504
-        a11 = (gp * gp).mean(dim=(1, 2, 3), keepdim=True)
-        a22 = (gn * gn).mean(dim=(1, 2, 3), keepdim=True)
-        a12 = (gp * gn).mean(dim=(1, 2, 3), keepdim=True)
-        b1 = (gp * r).mean(dim=(1, 2, 3), keepdim=True)
-        b2 = (gn * r).mean(dim=(1, 2, 3), keepdim=True)
-
-        e_ref = (g_tgt * g_tgt).mean(dim=(1, 2, 3), keepdim=True).clamp_min(1e-3)
-        lam = self.reg * e_ref + 1e-3
-        d11 = a11 + lam
-        d22 = a22 + lam
-        det = (d11 * d22 - a12 * a12).clamp_min(1e-4)
-        da_p = ((d22 * b1 - a12 * b2) / det).clamp(-self.max_delta, self.max_delta)
-        da_n = ((d11 * b2 - a12 * b1) / det).clamp(-self.max_delta, self.max_delta)
-
-        gate = torch.sigmoid(self.gate_logit)
-        alpha_p = (1.0 + gate * da_p).unsqueeze(2)
-        alpha_n = (1.0 + gate * da_n).unsqueeze(2)
-        return (alpha_p * m_pos - alpha_n * m_neg) * mask
+        return project_polarity_amplitude(
+            pred, g_op, bp_op, gn_eff, d_nuis, s, w_bp, valid_mask, z_obs_m, aspect, mask,
+            gate_logit=self.gate_logit, reg=self.reg, max_delta=self.max_delta, g_geom=g_geom,
+        )

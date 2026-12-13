@@ -126,6 +126,10 @@ class OddPyramidPohankaFTG(nn.Module):
         self.register_buffer(
             "k_near_t", k_near_flat.flip(-2, -1).transpose(0, 1).contiguous(), persistent=False,
         )
+        k_near_mat = torch.from_numpy(
+            k_near.transpose(1, 0, 2, 3, 4, 5).reshape(self.n_a, self.n_comp * L * nz * 81).copy()
+        )
+        self.register_buffer("k_near_mat", k_near_mat, persistent=False)
         # L1 magnitude sensitivity (never signed sum, because gradient kernels have zero/cancelled mean!)
         k_near_abs_sum = (
             k_near_flat.abs().sum(dim=(-2, -1)).reshape(self.n_comp, self.n_a * L, nz).permute(0, 2, 1).contiguous()
@@ -235,28 +239,63 @@ class OddPyramidPohankaFTG(nn.Module):
         out_flat = torch.bmm(ws_self.reshape(b, d * h * w, -1), k_self_b.transpose(1, 2))  # (B, D*H*W, C)
         return out_flat.transpose(1, 2).reshape(b, self.n_comp, d, h, w)
 
-    def forward(self, rho: torch.Tensor, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
+    def prepare_geometry(self, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Precompute scene-only knot weights, self kernel, rebin matrix, and aspect-blended 9x9 near kernel."""
+        B = z_obs_m.shape[0]
+        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
+        wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
+        self_k = self._self_kernel_voxel(z_obs_clip, aspect, wa)
+        Wz = _rebin_matrix_relu(
+            self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref,
+        )
+        kb = torch.matmul(wa.reshape(B, self.n_a), self.k_near_mat).reshape(
+            B, self.n_comp * self.L, self.nz, 9, 9,
+        )
+        return {"wa": wa, "wh": wh, "self_k": self_k, "Wz": Wz, "kb": kb}
+
+    @staticmethod
+    def _tile_geometry_2x(geom: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        if geom["kb"].shape[0] == 1:
+            return geom
+        return {
+            k: v.repeat(2, *([1] * (v.ndim - 1)))
+            for k, v in geom.items()
+            if isinstance(v, torch.Tensor)
+        }
+
+    def forward(
+        self,
+        rho: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+        geom: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Evaluate ``(B, n_comp, H, W)`` Pohanka FTG components in Eotvos."""
         if rho.dim() == 5:
             rho = rho.squeeze(1)
         B, D, H, W = rho.shape
         C = self.n_comp
-        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
-        wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
-        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, 1, self.n_a * self.L, H, W)
+        if geom is None:
+            geom = self.prepare_geometry(z_obs_m, aspect)
+        wh = geom["wh"]
+        self_k = geom["self_k"]
+        Wz = geom["Wz"]
+        kb = geom["kb"]
 
         # Self-column contribution
-        g_self = (rho.unsqueeze(1) * self._self_kernel_voxel(z_obs_clip, aspect, wa)).sum(dim=2)  # (B, C, H, W)
+        g_self = (rho.unsqueeze(1) * self_k).sum(dim=2)  # (B, C, H, W)
 
-        # Near-field 9x9
-        g_near_all = F.conv2d(rho, self.k_near, padding=4).reshape(B, C, self.n_a * self.L, H, W)
-        g_near = (g_near_all * wah).sum(dim=2)  # (B, C, H, W)
+        # Aspect-preblended near-field 9x9 (5x fewer MACs than unblended n_a*L conv)
+        if kb.shape[0] == 1:
+            g_near_all = F.conv2d(rho, kb.reshape(self.n_comp * self.L, self.nz, 9, 9), padding=4).reshape(B, self.n_comp, self.L, H, W)
+        else:
+            g_near_all = F.conv2d(
+                rho.reshape(1, B * D, H, W), kb.reshape(B * C * self.L, D, 9, 9), padding=4, groups=B,
+            ).reshape(B, C, self.L, H, W)
+        g_near = (g_near_all * wh.unsqueeze(1)).sum(dim=2)  # (B, C, H, W)
 
         # Mid-field 9x9 dilated-3 + Stride-3 tent-upsampled far-field on reference depth bins
-        Wz = _rebin_matrix_relu(
-            self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref,
-        )
-        rho_ref = torch.bmm(Wz, rho.reshape(B, D, H * W)).reshape(B, self.D_ref, H, W)
+        rho_ref = torch.matmul(Wz, rho.reshape(B, D, H * W)).reshape(B, self.D_ref, H, W)
         p_mid = F.avg_pool2d(F.pad(rho_ref, (2, 2, 2, 2), mode="constant", value=0.0), 3, stride=1, padding=0)
         g_mid_all = F.conv2d(p_mid, self.k_mid, padding=11, dilation=3)
 
@@ -274,23 +313,40 @@ class OddPyramidPohankaFTG(nn.Module):
         g_mf = ((g_mid_all + g_far_all).reshape(B, C, self.L, H, W) * wh.unsqueeze(1)).sum(dim=2)
         return g_self + g_near + g_mf
 
-    def adjoint(self, y: torch.Tensor, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
+    def adjoint(
+        self,
+        y: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+        geom: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Exact transpose adjoint ``G^T y`` mapping ``(B, n_comp, H, W) -> (B, D, H, W)``."""
         B, C, H, W = y.shape
         D = self.nz
-        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
-        wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
-        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, 1, self.n_a * self.L, H, W)
+        if geom is None:
+            geom = self.prepare_geometry(z_obs_m, aspect)
+        wh = geom["wh"]
+        self_k = geom["self_k"]
+        Wz = geom["Wz"]
+        kb = geom["kb"]
+        kb_t = geom.get("kb_t")
+        if kb_t is None:
+            kb_t = kb.flip(-2, -1).transpose(1, 2).contiguous()
+            geom["kb_t"] = kb_t
 
         # Self-column adjoint
-        adj_self = (y.unsqueeze(2) * self._self_kernel_voxel(z_obs_clip, aspect, wa)).sum(dim=1)  # (B, D, H, W)
+        adj_self = (y.unsqueeze(2) * self_k).sum(dim=1)  # (B, D, H, W)
 
-        # Near-field adjoint
-        y_near = (y.unsqueeze(2) * wah).reshape(B, C * self.n_a * self.L, H, W)
-        adj_near = F.conv2d(y_near, self.k_near_t, padding=4)  # (B, D, H, W)
+        # Shared weighted elevation channels for near + mid + far adjoints
+        y_pl = (y.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, C * self.L, H, W)
+        if kb_t.shape[0] == 1:
+            adj_near = F.conv2d(y_pl, kb_t.reshape(self.nz, self.n_comp * self.L, 9, 9), padding=4)
+        else:
+            adj_near = F.conv2d(
+                y_pl.reshape(1, B * C * self.L, H, W), kb_t.reshape(B * D, C * self.L, 9, 9), padding=4, groups=B,
+            ).reshape(B, D, H, W)
 
         # Mid-field + Far-field adjoint
-        y_pl = (y.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, C * self.L, H, W)
         am_pad = F.pad(F.conv2d(y_pl, self.k_mid_t, padding=13, dilation=3), (2, 2, 2, 2), mode="constant", value=0.0)
         adj_mid_ref = F.avg_pool2d(am_pad, 3, stride=1, padding=0)[:, :, 2:-2, 2:-2]
 
@@ -308,33 +364,41 @@ class OddPyramidPohankaFTG(nn.Module):
             )
             adj_far_ref = F.avg_pool2d(af_pad, 9, stride=1, padding=0)[:, :, 4:-4, 4:-4]
 
-        Wz = _rebin_matrix_relu(
-            self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref,
-        )
-        adj_mf = torch.bmm(Wz.transpose(1, 2), (adj_mid_ref + adj_far_ref).reshape(B, self.D_ref, H * W)).reshape(B, D, H, W)
+        adj_mf = torch.matmul(Wz.transpose(1, 2), (adj_mid_ref + adj_far_ref).reshape(B, self.D_ref, H * W)).reshape(B, D, H, W)
         return adj_self + adj_near + adj_mf
 
-    def sensitivity_norm(self, valid_mask: torch.Tensor, z_obs_m: torch.Tensor, aspect: torch.Tensor) -> torch.Tensor:
+    def sensitivity_norm(
+        self,
+        valid_mask: torch.Tensor,
+        z_obs_m: torch.Tensor,
+        aspect: torch.Tensor,
+        geom: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Strictly-positive L1 column sensitivity ``sum_c |G_c|^T(valid_mask)`` (never cancels for odd kernels)."""
         B, _, H, W = valid_mask.shape
         D = self.nz
-        z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
-        wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
-        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(B, self.n_a * self.L, H * W)
-        wh_flat = wh.reshape(B, self.L, H * W)
+        if geom is None:
+            z_obs_clip = z_obs_m.clamp(-500.0, 500.0)
+            wa, wh = self._aspect_and_h_weights(z_obs_clip, aspect)
+            self_k = self._self_kernel_voxel(z_obs_clip, aspect, wa)
+            Wz = _rebin_matrix_relu(
+                self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref,
+            )
+        else:
+            wa, wh, self_k, Wz = geom["wa"], geom["wh"], geom["self_k"], geom["Wz"]
+        bg = wh.shape[0]
+        wah = (wa.unsqueeze(2) * wh.unsqueeze(1)).reshape(bg, self.n_a * self.L, H * W)
+        wh_flat = wh.reshape(bg, self.L, H * W)
 
-        s_self = _abs_coreml(self._self_kernel_voxel(z_obs_clip, aspect, wa)).sum(dim=1) * valid_mask
+        s_self = _abs_coreml(self_k).sum(dim=1) * valid_mask
         vm_near = F.avg_pool2d(valid_mask, 5, stride=1, padding=2)
         k_near_sum_c = self.k_near_abs_sum.sum(dim=0)  # (D, n_a*L)
-        s_near = torch.matmul(k_near_sum_c, wah).reshape(B, D, H, W) * vm_near
+        s_near = torch.matmul(k_near_sum_c, wah).reshape(bg, D, H, W) * vm_near
 
         vm_mf = F.avg_pool2d(valid_mask, 9, stride=1, padding=4)
         k_mf_sum_c = self.k_mf_abs_sum.sum(dim=0)  # (D_ref, L)
-        s_mf_ref = torch.matmul(k_mf_sum_c, wh_flat).reshape(B, self.D_ref, H, W) * vm_mf
-        Wz = _rebin_matrix_relu(
-            self.z_k_idx, aspect, self.dz_ref, self.z_ref_lo, self.z_ref_hi, self.z_ref_dz, self.z0_ref,
-        )
-        s_mf = torch.bmm(Wz.transpose(1, 2), s_mf_ref.reshape(B, self.D_ref, H * W)).reshape(B, D, H, W)
+        s_mf_ref = torch.matmul(k_mf_sum_c, wh_flat).reshape(bg, self.D_ref, H, W) * vm_mf
+        s_mf = torch.matmul(Wz.transpose(1, 2), s_mf_ref.reshape(B, self.D_ref, H * W)).reshape(B, D, H, W)
         return s_self + s_near + s_mf
 
 
@@ -360,64 +424,27 @@ class JointGravityFTGAmplitudeProjector(nn.Module):
         g_op: OddPyramidGravity,
         bp_op: BorderProjectorConv,
         gn_eff: torch.Tensor,
-        d_nuis: torch.Tensor,
+        d_nuis: torch.Tensor | None,
         s_gz: torch.Tensor,
         w_bp: torch.Tensor,
         valid_mask_gz: torch.Tensor,
         z_obs_gz_m: torch.Tensor,
-        ftg_op: OddPyramidPohankaFTG,
-        gzz_n: torch.Tensor,
-        s_ftg: torch.Tensor,
-        valid_mask_ftg: torch.Tensor,
-        z_obs_ftg_m: torch.Tensor,
+        ftg_op: OddPyramidPohankaFTG | None,
+        gzz_n: torch.Tensor | None,
+        s_ftg: torch.Tensor | None,
+        valid_mask_ftg: torch.Tensor | None,
+        z_obs_ftg_m: torch.Tensor | None,
         aspect: torch.Tensor,
         mask: torch.Tensor,
+        g_geom: dict[str, torch.Tensor] | None = None,
+        ftg_geom: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        w_proj = (w_bp * 5.0).clamp(0.0, 1.0)
-        m_pos = F.relu(pred)
-        m_neg = F.relu(-pred)
+        from v12.blocks import project_polarity_amplitude
 
-        # 1. Gravity g_z normal equations (automatically 0 when valid_mask_gz == 0)
-        gp_raw = g_op(m_pos.squeeze(1), z_obs_gz_m, aspect) / s_gz
-        gn_raw = g_op((-m_neg).squeeze(1), z_obs_gz_m, aspect) / s_gz
-        gp = ((1.0 - w_proj) * gp_raw + w_proj * bp_op(gp_raw)) * valid_mask_gz
-        gn = ((1.0 - w_proj) * gn_raw + w_proj * bp_op(gn_raw)) * valid_mask_gz
-
-        g_tgt_raw = gn_eff - d_nuis
-        g_tgt = ((1.0 - w_proj) * g_tgt_raw + w_proj * bp_op(g_tgt_raw)) * valid_mask_gz
-        r_gz = g_tgt - (gp + gn)
-
-        a11 = (gp * gp).mean(dim=(1, 2, 3), keepdim=True)
-        a22 = (gn * gn).mean(dim=(1, 2, 3), keepdim=True)
-        a12 = (gp * gn).mean(dim=(1, 2, 3), keepdim=True)
-        b1 = (gp * r_gz).mean(dim=(1, 2, 3), keepdim=True)
-        b2 = (gn * r_gz).mean(dim=(1, 2, 3), keepdim=True)
-        e_ref = (g_tgt * g_tgt).mean(dim=(1, 2, 3), keepdim=True)
-
-        # 2. Pohanka g_zz normal equations (automatically 0 when ftg_op is None or valid_mask_ftg == 0)
-        if ftg_op is not None:
-            fp = (ftg_op(m_pos.squeeze(1), z_obs_ftg_m, aspect)[:, 0:1] / s_ftg) * valid_mask_ftg
-            fn = (ftg_op((-m_neg).squeeze(1), z_obs_ftg_m, aspect)[:, 0:1] / s_ftg) * valid_mask_ftg
-            f_tgt = gzz_n * valid_mask_ftg
-            r_ftg = f_tgt - (fp + fn)
-
-            w_f = 2.0 * torch.sigmoid(self.ftg_weight_logit)  # in (0, 2), init 1.0
-            a11 = a11 + w_f * (fp * fp).mean(dim=(1, 2, 3), keepdim=True)
-            a22 = a22 + w_f * (fn * fn).mean(dim=(1, 2, 3), keepdim=True)
-            a12 = a12 + w_f * (fp * fn).mean(dim=(1, 2, 3), keepdim=True)
-            b1 = b1 + w_f * (fp * r_ftg).mean(dim=(1, 2, 3), keepdim=True)
-            b2 = b2 + w_f * (fn * r_ftg).mean(dim=(1, 2, 3), keepdim=True)
-            e_ref = e_ref + w_f * (f_tgt * f_tgt).mean(dim=(1, 2, 3), keepdim=True)
-        e_ref = e_ref.clamp_min(1e-3)
-
-        lam = self.reg * e_ref + 1e-3
-        d11 = a11 + lam
-        d22 = a22 + lam
-        det = (d11 * d22 - a12 * a12).clamp_min(1e-4)
-        da_p = ((d22 * b1 - a12 * b2) / det).clamp(-self.max_delta, self.max_delta)
-        da_n = ((d11 * b2 - a12 * b1) / det).clamp(-self.max_delta, self.max_delta)
-
-        gate = torch.sigmoid(self.gate_logit)
-        alpha_p = (1.0 + gate * da_p).unsqueeze(2)
-        alpha_n = (1.0 + gate * da_n).unsqueeze(2)
-        return (alpha_p * m_pos - alpha_n * m_neg) * mask
+        return project_polarity_amplitude(
+            pred, g_op, bp_op, gn_eff, d_nuis, s_gz, w_bp, valid_mask_gz, z_obs_gz_m, aspect, mask,
+            gate_logit=self.gate_logit, reg=self.reg, max_delta=self.max_delta, g_geom=g_geom,
+            ftg_op=ftg_op, gzz_n=gzz_n, s_ftg=s_ftg, valid_mask_ftg=valid_mask_ftg,
+            z_obs_ftg_m=z_obs_ftg_m, ftg_geom=ftg_geom,
+            ftg_weight=(2.0 * torch.sigmoid(self.ftg_weight_logit)),
+        )
