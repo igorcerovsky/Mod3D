@@ -139,6 +139,12 @@ V6_BUCKET_WEIGHTS = {
     "airborne_relief_drape": 0.15,
     "multi_aspect": 0.15,
 }
+V6_GROUND_BUCKET_WEIGHTS = {
+    "ground_clean": 0.30,
+    "ground_hard_large_detrend": 0.35,
+    "ground_relief_voids": 0.15,
+    "multi_aspect": 0.20,
+}
 
 
 class BatchAspectOperator:
@@ -248,7 +254,8 @@ def build_resume_v6_scheduler(opt, ck_resumed, start_epoch: int, end_epoch: int,
 
 
 def compute_v6_curriculum(epoch: int, curriculum_epochs: int, hard_prob: float, fault_prob: float,
-                          do_prob: float, large_prob: float, ground_prob: float):
+                          do_prob: float, large_prob: float, ground_prob: float,
+                          max_airborne_cap: float | None = None):
     """Compute epoch-wise v6 dataset and physics curriculum schedule."""
     if curriculum_epochs <= 0:
         tau = 1.0
@@ -258,9 +265,14 @@ def compute_v6_curriculum(epoch: int, curriculum_epochs: int, hard_prob: float, 
     cur_fault = min(fault_prob, 0.10 + tau * max(0.0, fault_prob - 0.10)) if fault_prob > 0 else 0.0
     cur_large = min(large_prob, 0.10 + tau * max(0.0, large_prob - 0.10)) if large_prob > 0 else 0.0
     cur_do = min(do_prob, 0.10 + tau * max(0.0, do_prob - 0.10)) if do_prob > 0 else 0.0
-    # Keep ground surveys primary (~0.78 -> ground_prob) while gently widening secondary airborne ceiling
-    cur_ground = ground_prob + (1.0 - tau) * max(0.0, 0.78 - ground_prob)
-    cur_air_max = 15.0 + tau * (CLEARANCE_AIRBORNE_V6[1] - 15.0)
+    if ground_prob >= 1.0 or (max_airborne_cap is not None and float(max_airborne_cap) <= 2.0):
+        cur_ground = 1.0
+        cur_air_max = float(max_airborne_cap if max_airborne_cap is not None else 2.0)
+    else:
+        # Keep ground surveys primary (~0.78 -> ground_prob) while gently widening secondary airborne ceiling
+        cur_ground = ground_prob + (1.0 - tau) * max(0.0, 0.78 - ground_prob)
+        hi_air = float(CLEARANCE_AIRBORNE_V6[1] if max_airborne_cap is None else max_airborne_cap)
+        cur_air_max = min(hi_air, 15.0 + tau * max(0.0, hi_air - 15.0))
     return {
         "hard_prob": cur_hard,
         "fault_prob": cur_fault,
@@ -661,18 +673,51 @@ def _load_ckpt_weights_compat(
         )
         return exact_keys
     if type(target_model).__name__ == "PotentialFieldTransformer3DV12":
-        if src_variant == "v12":
+        target_is_pruned = (
+            not getattr(target_model, "use_deriv_stem", False)
+            and not getattr(target_model, "use_stage2_pd2", False)
+        )
+        if src_variant == "v12" or (src_variant in ("v13", "v13_ground") and target_is_pruned):
             from v12.model import load_v12_pruned_warmstart
             exact_keys, stats = load_v12_pruned_warmstart(target_model, state_dict)
             tot = max(1, stats["total_params"])
             print(
-                f"v12 pruned transfer: exact={stats['exact_params']/1e6:.2f}M "
-                f"({100.0*stats['exact_params']/tot:.2f}%), "
+                f"{getattr(target_model, 'variant', 'v12')} pruned transfer from {src_variant}: "
+                f"exact={stats['exact_params']/1e6:.2f}M ({100.0*stats['exact_params']/tot:.2f}%), "
                 f"sliced={stats['sliced_params']/1e3:.1f}K, "
                 f"dropped={stats['dropped_params']/1e3:.1f}K",
                 flush=True,
             )
             return exact_keys
+        if src_variant in ("v13", "v13_ground"):
+            # Warm-starting unpruned v12 (deriv_stem/Stage-2 PD2 enabled) from pruned v13/v13_ground:
+            # copy all matching tensors verbatim and pad/slice enc0.0.weight channels 0:20 safely.
+            dst_sd = target_model.state_dict()
+            new_sd = {k: v.clone() for k, v in dst_sd.items()}
+            exact_keys_u: set[str] = set()
+            n_ex = n_adapt = n_new = 0
+            with torch.no_grad():
+                for k, dst_t in dst_sd.items():
+                    if k in state_dict and state_dict[k].shape == dst_t.shape:
+                        new_sd[k] = state_dict[k].to(device=dst_t.device, dtype=dst_t.dtype).clone()
+                        exact_keys_u.add(k)
+                        n_ex += dst_t.numel()
+                    elif k == "enc0.0.weight" and k in state_dict:
+                        src_t = state_dict[k]
+                        c_cp = min(20, int(src_t.shape[1]), int(dst_t.shape[1]))
+                        out = torch.zeros_like(dst_t)
+                        out[:, :c_cp] = src_t[:, :c_cp].to(device=dst_t.device, dtype=dst_t.dtype)
+                        new_sd[k] = out
+                        n_adapt += dst_t.numel()
+                    else:
+                        n_new += dst_t.numel()
+            target_model.load_state_dict(new_sd, strict=True)
+            print(
+                f"v12 warm-start transfer from {src_variant}: exact={n_ex/1e6:.2f}M, "
+                f"adapted={n_adapt/1e3:.1f}K, new={n_new/1e3:.1f}K",
+                flush=True,
+            )
+            return exact_keys_u
         from v12.model import load_v11_to_v12_warmstart
         exact_keys, stats = load_v11_to_v12_warmstart(target_model, state_dict)
         tot = max(1, stats["total_params"])
@@ -752,10 +797,22 @@ def parse_args():
                    help="save full 3D prediction volume snapshot every N epochs in addition to best/latest (0 = best+latest only)")
     p.add_argument("--refresh-sec", type=int, default=60,
                    help="web dashboard auto-refresh interval in seconds (0 disables auto-refresh, default: 60)")
-    p.add_argument("--variant", type=str, default="v5", choices=["v13", "v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
-                   help="model architecture variant (default: v5)")
+    p.add_argument("--variant", type=str, default="v5", choices=["v13_ground", "v13", "v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5", "v4", "v3", "v2", "v1"],
+                   help="model architecture variant (default: v5; v13_ground = 6-ch ground-gz drop-in without FTG/aerial)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
                    help="v5/v6/v7/v9/v11/v11.1/v12/v13 capacity tier: slim, base, heavy")
+    p.add_argument("--ground-only", action="store_true",
+                   help="train strictly on ground gz surveys (no aerial clearance, no flight-profile drift/masks; promotes --variant v13 to 6-ch v13_ground)")
+    p.add_argument("--ground-clearance-min", type=float, default=None,
+                   help="minimum ground gravimeter tripod clearance [m] (default: 0.30)")
+    p.add_argument("--ground-clearance-max", type=float, default=None,
+                   help="maximum ground clearance [m] (default: 0.45 in ground-only mode, 2.0 in mixed mode)")
+    p.add_argument("--line-drift-prob", type=float, default=None,
+                   help="1D flight-line DC+tilt leveling noise probability [0.0-1.0] (default: 0.0 in ground-only mode, 0.30 otherwise)")
+    p.add_argument("--flight-line-dropout", action=argparse.BooleanOptionalAction, default=None,
+                   help="include axis-aligned & oblique flight traverse-line dropout masks (default: disabled in ground-only mode, enabled otherwise)")
+    p.add_argument("--bouguer-err-prob", type=float, default=None,
+                   help="relief-correlated Bouguer terrain density error probability [0.0-1.0] (default: 0.25 for v13/v13_ground, 0.0 otherwise)")
     p.add_argument("--no-ftg-physics", action="store_true", help="v13 ablation: disable in-network OddPyramidPohankaFTG feedback")
     p.add_argument("--ftg-mode-probs", type=str, default="0.30,0.30,0.40",
                    help="v13 modality sampling weights 'p_gz_only,p_ftg_only,p_joint' (default: 0.30,0.30,0.40)")
@@ -791,8 +848,8 @@ def parse_args():
     p.add_argument("--dropout-prob", type=float, default=0.35, help="v5/v6/v7 missing-station infill prob")
     p.add_argument("--large-prob", type=float, default=LARGE_BODY_PROB_V6,
                    help="v6/v7 large-area landfill/basin/pluton scene probability")
-    p.add_argument("--ground-prob", type=float, default=GROUND_PROB_V6,
-                   help="v6/v7 primary ground survey probability [0.30-2.0m]")
+    p.add_argument("--ground-prob", type=float, default=None,
+                   help="v6/v7 primary ground survey probability (default: 1.0 in ground-only mode, 0.67 otherwise)")
     p.add_argument("--no-amp", action="store_true", help="(deprecated no-op; training runs strictly in FP32)")
     p.add_argument("--resume", type=str, default="", help="continue from a checkpoint")
     p.add_argument("--warm-restart", action="store_true",
@@ -820,7 +877,20 @@ def main():
     depth_total = NZ * CELL
 
     eff_dropout = 0.05 if args.dropout is None else float(args.dropout)
-    if args.variant == "v13":
+    req_variant = "v13_ground" if (args.variant == "v13" and args.ground_only) else args.variant
+    if req_variant == "v13_ground":
+        from v13.model import V13_GROUND_SIZE_PRESETS
+        arch = dict(V13_GROUND_SIZE_PRESETS[args.model_size])
+        arch["dropout"] = eff_dropout
+        if args.no_eq_denoiser:
+            arch["use_eq_denoiser"] = False
+        if args.no_amp_proj:
+            arch["use_amp_proj"] = False
+        if args.no_stage1_xy_attn:
+            arch["use_stage1_xy_attn"] = False
+        if args.no_spatial_fgn:
+            arch["use_spatial_fgn"] = False
+    elif req_variant == "v13":
         from v13.model import V13_SIZE_PRESETS
         arch = dict(V13_SIZE_PRESETS[args.model_size])
         arch["dropout"] = eff_dropout
@@ -834,7 +904,7 @@ def main():
             arch["use_stage1_xy_attn"] = False
         if args.no_spatial_fgn:
             arch["use_spatial_fgn"] = False
-    elif args.variant == "v12":
+    elif req_variant == "v12":
         from v12.model import V12_SIZE_PRESETS
         arch = dict(V12_SIZE_PRESETS[args.model_size])
         arch["dropout"] = eff_dropout
@@ -919,10 +989,10 @@ def main():
         ck_resumed = torch.load(args.resume, map_location="cpu")
         ck_arch = ck_resumed.get("arch", {"variant": "v1", "embed_dim": 96, "num_heads": 4, "depth": 4})
         ck_variant = str(ck_arch.get("variant", "v1"))
-        if args.variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13") and ck_variant != args.variant:
+        if req_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground") and ck_variant != req_variant:
             migrating = True
             print(
-                f"Warm-starting {args.variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
+                f"Warm-starting {req_variant} ({args.model_size}) from {ck_variant} checkpoint {args.resume} "
                 f"(checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})"
             )
         else:
@@ -968,16 +1038,23 @@ def main():
                 print(f"Resumed weights from {args.resume} (checkpoint epoch {ck_resumed.get('epoch')}, starting epoch {start_epoch})")
 
     variant = arch.get("variant", "v1")
+    is_v13_ground = variant == "v13_ground"
     is_v13 = variant == "v13"
-    is_v12 = variant in ("v12", "v13")
-    is_v11 = variant in ("v11", "v11.1", "v12", "v13")
-    is_v9_2 = variant in ("v9.2", "v11", "v11.1", "v12", "v13")
-    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
+    is_v12 = variant in ("v12", "v13", "v13_ground")
+    is_v11 = variant in ("v11", "v11.1", "v12", "v13", "v13_ground")
+    is_v9_2 = variant in ("v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
+    is_v9 = variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
     is_v8 = variant == "v8"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
-    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
+    is_v6 = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
     is_v5 = variant == "v5"
-    is_v5_or_v6 = variant in ("v13", "v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    is_v5_or_v6 = variant in ("v13_ground", "v13", "v12", "v11.1", "v11", "v9.2", "v9.1", "v9", "v8", "v7", "v6", "v5")
+    ck_gcfg_raw = (ck_resumed.get("ground_config") or {}) if (ck_resumed is not None and not migrating) else {}
+    prev_ground_only = bool(ck_gcfg_raw.get("ground_only", is_v13_ground))
+    ground_only = bool(args.ground_only or is_v13_ground or prev_ground_only)
+    switched_to_ground = bool(ck_resumed is not None and not migrating and ground_only and not prev_ground_only)
+    # Only inherit ck_gcfg when checkpoint ground_only matches current ground_only (avoid leaking mixed defaults into --ground-only)
+    ck_gcfg = ck_gcfg_raw if (ck_gcfg_raw and bool(ck_gcfg_raw.get("ground_only", False)) == ground_only) else {}
     fgn_k = max(1, int(args.fgn_k)) if is_v11 else 1
     fgn_val_k = (fgn_k if args.fgn_val_k is None else max(1, int(args.fgn_val_k))) if is_v11 else 1
     eff_lambda_crps = (1.0 if fgn_k >= 2 else 0.0) if args.lambda_crps is None else float(args.lambda_crps)
@@ -1001,19 +1078,110 @@ def main():
     fault_prob = float(args.fault_prob) if (use_v6_data or is_v5) else 0.0
     do_prob = float(args.dropout_prob) if (use_v6_data or is_v5) else 0.0
     large_prob = min(1.0, max(0.0, float(args.large_prob)))
-    ground_prob = min(1.0, max(0.0, float(args.ground_prob)))
-    clear_rng = CLEARANCE_AIRBORNE_V6 if use_v6_data else (CLEARANCE_MULTI if is_v5 else CLEARANCE)
-    asp_list = ASPECT_MULTI if (use_v6_data or is_v5) else None
-
-    clr_desc = (
-        f"{variant} primary ground {ground_prob:.0%} (0.3-2m) + relief drape, large {large_prob:.0%}, workers {num_workers}, ema {ema_decay:.3f}"
-        + (f", clean_pair {clean_pair_frac:.0%}" if clean_pair_frac > 0.0 else "")
-        + (f", nuis_cap {max_nuisance_rms:.2f}" if max_nuisance_rms > 0.0 else "")
-        if use_v6_data else (
-            "clearance 0.30-80m, multi-aspect"
-            if is_v5 else (f"{variant} ground clearance 0.30-0.40 m (v3 data)" if is_v6 else "ground clearance 0.30-0.40 m")
+    ground_prob = min(
+        1.0,
+        max(
+            0.0,
+            float(
+                args.ground_prob
+                if args.ground_prob is not None
+                else (1.0 if ground_only else GROUND_PROB_V6)
+            ),
+        ),
+    )
+    g_clr_lo = max(
+        0.0,
+        float(
+            args.ground_clearance_min
+            if args.ground_clearance_min is not None
+            else ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[0]
+        ),
+    )
+    g_clr_hi = max(
+        g_clr_lo,
+        float(
+            args.ground_clearance_max
+            if args.ground_clearance_max is not None
+            else (
+                ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[1]
+                if ck_gcfg
+                else (0.45 if ground_only else 2.0)
+            )
+        ),
+    )
+    ground_clearance_range = (g_clr_lo, g_clr_hi)
+    max_airborne_cap = g_clr_hi if ground_only else None
+    line_drift_prob = max(
+        0.0,
+        min(
+            1.0,
+            float(
+                args.line_drift_prob
+                if args.line_drift_prob is not None
+                else (
+                    ck_gcfg.get("line_drift_prob", 0.0)
+                    if ck_gcfg
+                    else (0.0 if ground_only else 0.30)
+                )
+            ),
+        ),
+    )
+    flight_line_dropout = bool(
+        args.flight_line_dropout
+        if args.flight_line_dropout is not None
+        else (
+            ck_gcfg.get("flight_line_dropout", False)
+            if ck_gcfg
+            else (not ground_only)
         )
     )
+    bouguer_err_prob = max(
+        0.0,
+        min(
+            1.0,
+            float(
+                args.bouguer_err_prob
+                if args.bouguer_err_prob is not None
+                else (
+                    ck_gcfg.get("bouguer_err_prob", 0.25 if (is_v13 or is_v13_ground) else 0.0)
+                    if ck_gcfg
+                    else (0.25 if (is_v13 or is_v13_ground) else 0.0)
+                )
+            ),
+        ),
+    )
+    ground_config = {
+        "ground_only": ground_only,
+        "ground_clearance_range": list(ground_clearance_range),
+        "line_drift_prob": line_drift_prob,
+        "flight_line_dropout": flight_line_dropout,
+        "bouguer_err_prob": bouguer_err_prob,
+    }
+    clear_rng = (
+        ground_clearance_range if ground_only
+        else (CLEARANCE_AIRBORNE_V6 if use_v6_data else (CLEARANCE_MULTI if is_v5 else CLEARANCE))
+    )
+    asp_list = ASPECT_MULTI if (use_v6_data or is_v5) else None
+
+    if use_v6_data and ground_only:
+        clr_desc = (
+            f"{variant} ground-only [{g_clr_lo:.2f}-{g_clr_hi:.2f}m] "
+            f"(no aerial, line_drift={line_drift_prob:.2f}, flight_mask={'ON' if flight_line_dropout else 'OFF'}, "
+            f"bouguer={bouguer_err_prob:.2f}), large {large_prob:.0%}, workers {num_workers}, ema {ema_decay:.3f}"
+            + (f", clean_pair {clean_pair_frac:.0%}" if clean_pair_frac > 0.0 else "")
+            + (f", nuis_cap {max_nuisance_rms:.2f}" if max_nuisance_rms > 0.0 else "")
+        )
+    else:
+        clr_desc = (
+            f"{variant} primary ground {ground_prob:.0%} ({g_clr_lo:.2f}-{g_clr_hi:.2f}m) + relief drape, "
+            f"line_drift={line_drift_prob:.2f}, large {large_prob:.0%}, workers {num_workers}, ema {ema_decay:.3f}"
+            + (f", clean_pair {clean_pair_frac:.0%}" if clean_pair_frac > 0.0 else "")
+            + (f", nuis_cap {max_nuisance_rms:.2f}" if max_nuisance_rms > 0.0 else "")
+            if use_v6_data else (
+                "clearance 0.30-80m, multi-aspect"
+                if is_v5 else (f"{variant} ground clearance 0.30-0.40 m (v3 data)" if is_v6 else "ground clearance 0.30-0.40 m")
+            )
+        )
     print(f"Device {dev} (FP32) | {args.epochs} epochs x {args.steps} steps x batch {args.batch_size} | "
           f"grid {NX}x{NY}x{NZ} @ {CELL} m | hard-prob {hard_prob:.2f} | {clr_desc}")
     print(f"Monitor: {os.path.join(args.save_dir, 'training_monitor.png')} "
@@ -1024,10 +1192,11 @@ def main():
     ftg_mode_probs = tuple(float(x) for x in str(args.ftg_mode_probs).split(","))
     if len(ftg_mode_probs) != 3:
         ftg_mode_probs = (0.30, 0.30, 0.40)
+    h_min_grav = (-max(25.0, g_clr_hi + 5.0)) if ground_only else -220.0
     if use_v6_data:
-        op_bank = [TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL * a, h_min=-220.0).to(dev) for a in asp_list]
+        op_bank = [TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL * a, h_min=h_min_grav).to(dev) for a in asp_list]
         subvox_cap_bank = [SubvoxelCapOperator(NX, NY, CELL, CELL, CELL * a).to(dev) for a in asp_list]
-        op = op_bank[asp_list.index(1.0)] if 1.0 in asp_list else TerrainGravityOperator(*grid, h_min=-220.0).to(dev)
+        op = op_bank[asp_list.index(1.0)] if 1.0 in asp_list else TerrainGravityOperator(*grid, h_min=h_min_grav).to(dev)
         batch_op = BatchAspectOperator(op_bank, op)
         if is_v13:
             from v13.data import BatchAspectFTGOperator
@@ -1052,8 +1221,10 @@ def main():
         args.steps * args.batch_size, *grid, hard_prob=hard_prob,
         fault_prob=fault_prob, clearance_range=clear_rng, aspect_ratios=asp_list,
         v6_mode=use_v6_data, large_prob=large_prob, ground_prob=ground_prob,
+        max_airborne=(g_clr_hi if ground_only else CLEARANCE_AIRBORNE_V6[1]),
         v10_physics=is_v9_2, v12_physics=(is_v12 and v12_physics_prob > 0.0),
         v12_physics_prob=v12_physics_prob,
+        ground_clearance_range=ground_clearance_range,
     )
     loader = _build_train_loader(train_ds, args.batch_size, num_workers)
 
@@ -1061,6 +1232,8 @@ def main():
     clr_clamp_val = CLEARANCE_CLAMP_V6 if is_v6 else 4.0
     show_tuple = make_category_showcase(
         op, dev, grid, seed=4024, in_channels=val_ch, clearance_clamp=clr_clamp_val, v6_physics=False,
+        ground_only=ground_only, ground_clearance_range=ground_clearance_range,
+        line_drift_prob=line_drift_prob, flight_line_dropout=flight_line_dropout,
     )
     show_x, show_true, show_clean, show_z, show_labels = show_tuple
 
@@ -1076,6 +1249,9 @@ def main():
         v6_buckets = make_v6_val_buckets(
             n_per_bucket, 2024, op, op_bank_map, dev, grid,
             subvox_cap_bank=cap_bank_map, aspect_ratios=asp_list, chunk_size=val_chunk_sz, in_channels=val_ch,
+            ground_only=ground_only, ground_clearance_range=ground_clearance_range,
+            line_drift_prob=line_drift_prob, flight_line_dropout=flight_line_dropout,
+            bouguer_err_prob=bouguer_err_prob,
         )
         if is_v13 and ftg_op_bank is not None:
             from v13.data import attach_v13_ftg_to_buckets
@@ -1115,12 +1291,14 @@ def main():
         warmstart_exact_keys = _load_ckpt_weights_compat(
             model, src_sd, strict=not migrating, src_variant=ck_variant,
         )
-    init_updates = 0 if (migrating or not args.resume) else (start_epoch - 1) * args.steps
+    grad_accum = max(1, int(args.grad_accum))
+    opt_steps_per_ep = max(1, math.ceil(args.steps / grad_accum))
+    init_updates = 0 if (migrating or not args.resume) else (start_epoch - 1) * opt_steps_per_ep
     ema = ModelEMA(model, ema_decay, lambda: create_model(NX, NY, NZ, **arch).to(dev), initial_updates=init_updates)
     if ck_resumed is not None and not migrating and ema.ema is not None and "ema_state_dict" in ck_resumed:
         _load_ckpt_weights_compat(ema.ema, ck_resumed["ema_state_dict"], strict=True)
     eval_model = ema.ema if ema.ema is not None else model
-    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
+    forward_with_aux = ((lambda m, inp: m(inp, return_aux=True)) if variant in ("v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
                         else (lambda m, inp: (m(inp), None)))
 
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
@@ -1147,8 +1325,6 @@ def main():
                                  lambda_ftg_data=(float(args.lambda_ftg_data) if is_v13 else 0.0))
 
     end_epoch = start_epoch + args.epochs - 1
-    grad_accum = max(1, int(args.grad_accum))
-    opt_steps_per_ep = max(1, math.ceil(args.steps / grad_accum))
     total_steps = max(1, (end_epoch - start_epoch + 1) * opt_steps_per_ep)
     opt_params = [p for p in model.parameters() if p.requires_grad]
     trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
@@ -1238,7 +1414,9 @@ def main():
         if use_v6_data:
             res = validate_v6_buckets(
                 eval_model, model, forward_with_aux, v6_buckets, crit,
-                batch_op, op, showcase_tuple=show_tuple, force_v3_loss=args.v3_loss,
+                batch_op, op, showcase_tuple=show_tuple,
+                weights=(V6_GROUND_BUCKET_WEIGHTS if ground_only else V6_BUCKET_WEIGHTS),
+                force_v3_loss=args.v3_loss,
                 fgn_val_k=fgn_val_k, lambda_crps=eff_lambda_crps, crps_sup_scale=float(args.crps_sup_scale),
                 member_target_scale=float(args.member_target_scale),
             )
@@ -1285,14 +1463,15 @@ def main():
         return std_loss, std_m, std_loss, std_m, None, None, mon_tensors
 
     if args.resume:
-        init_vloss, *_ = validate()
         best_ckpt_exists = os.path.exists(os.path.join(args.save_dir, "best_swin3d.pt"))
         if not best_ckpt_exists:
             best = float("inf")
-        elif args.reset_best:
-            best = init_vloss
         else:
-            best = min(best, init_vloss)
+            init_vloss, *_ = validate()
+            if args.reset_best or switched_to_ground:
+                best = init_vloss
+            else:
+                best = min(best, init_vloss)
 
     if use_v6_data:
         for bname in ("ground_clean", "ground_hard_large_detrend"):
@@ -1316,26 +1495,37 @@ def main():
         )
         if want_bb_freeze and not bb_frozen_now:
             if migrating and is_v12 and warmstart_exact_keys:
-                n_frz = n_trn = 0
-                for pname, p in model.named_parameters():
-                    if pname in trainable_names:
-                        trn = pname not in warmstart_exact_keys
-                        p.requires_grad_(trn)
-                        if trn:
-                            n_trn += p.numel()
-                        else:
-                            n_frz += p.numel()
-                print(
-                    f"Epoch {epoch}: frozen transferred {ck_variant or 'parent'} backbone ({n_frz/1e6:.2f}M) — "
-                    f"warming up new/adapted {variant} modules ({n_trn/1e6:.2f}M) for {freeze_bb_epochs} ep",
-                    flush=True,
+                has_unfrozen = any(
+                    (pname in trainable_names and pname not in warmstart_exact_keys)
+                    for pname, _ in model.named_parameters()
                 )
+                if has_unfrozen:
+                    n_frz = n_trn = 0
+                    for pname, p in model.named_parameters():
+                        if pname in trainable_names:
+                            trn = pname not in warmstart_exact_keys
+                            p.requires_grad_(trn)
+                            if trn:
+                                n_trn += p.numel()
+                            else:
+                                n_frz += p.numel()
+                    print(
+                        f"Epoch {epoch}: frozen transferred {ck_variant or 'parent'} backbone ({n_frz/1e6:.2f}M) — "
+                        f"warming up new/adapted {variant} modules ({n_trn/1e6:.2f}M) for {freeze_bb_epochs} ep",
+                        flush=True,
+                    )
+                    bb_frozen_now = True
+                else:
+                    print(
+                        f"Epoch {epoch}: skipping --freeze-backbone-epochs (100% of {variant} parameters transferred exactly)",
+                        flush=True,
+                    )
             else:
                 for pname, p in model.named_parameters():
                     if pname in trainable_names:
                         p.requires_grad_(pname.startswith("pre_denoiser."))
                 print(f"Epoch {epoch}: backbone frozen for pre_denoiser warmup ({freeze_bb_epochs} ep)", flush=True)
-            bb_frozen_now = True
+                bb_frozen_now = True
         elif not want_bb_freeze and bb_frozen_now:
             for pname, p in model.named_parameters():
                 if pname in trainable_names:
@@ -1346,6 +1536,7 @@ def main():
         if use_v6_data:
             c_cfg = compute_v6_curriculum(
                 epoch, args.curriculum_epochs, hard_prob, fault_prob, do_prob, large_prob, ground_prob,
+                max_airborne_cap=max_airborne_cap,
             )
             train_ds.set_curriculum(
                 hard_prob=c_cfg["hard_prob"], fault_prob=c_cfg["fault_prob"],
@@ -1357,6 +1548,9 @@ def main():
                 "subvox_cap_prob": c_cfg["subvox_cap_prob"],
                 "exterior_mass_prob": c_cfg["exterior_mass_prob"],
                 "pregrid_blur_prob": c_cfg["pregrid_blur_prob"],
+                "line_drift_prob": line_drift_prob,
+                "flight_line_dropout": flight_line_dropout,
+                "bouguer_err_prob": bouguer_err_prob,
             }
         elif is_v5 and args.curriculum_epochs > 0:
             tau = min(1.0, max(0.0, (epoch - 1) / max(1, args.curriculum_epochs - 1)))
@@ -1483,13 +1677,15 @@ def main():
             tr = " ".join(f"{k[5:]} {v / n:.3f}" for k, v in acc.items() if k.startswith("loss_"))
             gc_m = b_metrics["ground_clean"]
             hl_m = b_metrics["ground_hard_large_detrend"]
-            air_m = b_metrics["airborne_relief_drape"]
+            b3_key = "ground_relief_voids" if "ground_relief_voids" in b_metrics else "airborne_relief_drape"
+            b3_lbl = "GRV" if b3_key == "ground_relief_voids" else "Air"
+            air_m = b_metrics[b3_key]
             ma_m = b_metrics["multi_aspect"]
             msg = (
                 f"Epoch {epoch:02d}/{end_epoch} [{time.time() - t0:.0f}s] train {tr} | "
                 f"val {vloss:.3f} sel {sel_score:.4f} (GC {b_losses['ground_clean']:.3f} IoU {gc_m['iou']:.2f} | "
                 f"HL {b_losses['ground_hard_large_detrend']:.3f} IoU {hl_m['iou']:.2f} dz {hl_m['centroid_dz']:.0f}m | "
-                f"Air IoU {air_m['iou']:.2f} | MA IoU {ma_m['iou']:.2f} | "
+                f"{b3_lbl} IoU {air_m['iou']:.2f} | MA IoU {ma_m['iou']:.2f} | "
                 f"sedR {vm.get('sediment_recall', float('nan')):.2f} mafR {vm.get('mafic_recall', float('nan')):.2f} | "
                 f"sp {vm.get('unc_spearman', float('nan')):.2f} aurc {vm.get('aurc', float('nan')):.3f} "
                 f"bd {vm.get('bd_sig_err_ratio', float('nan')):.2f})"
@@ -1514,6 +1710,7 @@ def main():
                 "raw_model_state_dict": model.state_dict(), "val_loss": vloss, "selection_score": sel_score,
                 "metrics": vm, "bucket_losses": b_losses, "bucket_metrics": b_metrics,
                 "hard_prob": hard_prob, "large_prob": large_prob, "ground_prob": ground_prob,
+                "ground_config": ground_config,
                 "sched_state_dict": sched.state_dict(),
                 "optimizer_state_dict": opt.state_dict(),
                 "grid": {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL}, "arch": arch,
@@ -1534,8 +1731,10 @@ def main():
                 "hard_dz": hl_m["centroid_dz"],
                 "val_gc_loss": b_losses["ground_clean"], "val_gc_iou": gc_m["iou"],
                 "val_hl_loss": b_losses["ground_hard_large_detrend"], "val_hl_iou": hl_m["iou"],
-                "val_air_loss": b_losses["airborne_relief_drape"], "val_air_iou": air_m["iou"],
+                "val_air_loss": b_losses[b3_key], "val_air_iou": air_m["iou"],
                 "val_ma_loss": b_losses["multi_aspect"], "val_ma_iou": ma_m["iou"],
+                "b3_label": b3_lbl,
+                "ground_only": bool(ground_only),
             }
             if acc.get("loss_coherence", 0.0) > 0.0:
                 rec_mon["train_coherence"] = acc["loss_coherence"] / n

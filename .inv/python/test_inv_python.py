@@ -483,7 +483,12 @@ def test_showcase_and_16_sample_dashboard():
     assert 'function getThemePalette()' in html
     assert 'id="radRender2D"' in html and 'id="radRender3D"' in html and 'id="vol3dToolbar"' in html
     assert 'webgl2' in html and 'function drawVolume3D(' in html and 'function getCamBasis()' in html
-    assert 'topoColor(' in html and 'shadeTerrainHit(' in html and 'buildTerrainContourSegments(' in html
+    assert 'topoColor(' in html and 'shadeTerrainHit(' in html and 'readPhys(' in html
+    assert 'gl.R16F' in html and 'webglcontextlost' in html and 'getScreenCTM' in html
+    assert 'var(--btn-bg)' not in html and 'var(--btn-fg)' not in html and 'var(--btn-hover)' not in html
+    import re as _re
+    assert not _re.search(r'<input[^>]*type="radio"[^>]*display:\s*none', html)
+    assert "pfx + 'ftg_data'" in html and "'val_crps'" in html and "'selection_score'" in html and "isGroundReliefVoidsRun" in html
     assert 'uField' in html and 'uSurfaceMode' in html and 'data-field-mode="inv"' in html and 'vol3dFieldScale' in html
     assert 'bouguerMod3dColor(' in html and 'diffMod3dColor(' in html
     assert 'data-vol3d-ep="best"' in html and 'data-vol3d-ep="latest"' in html and 'data-vol3d-ep="match"' in html and 'resolveVol3dEpoch' in html
@@ -524,6 +529,22 @@ def test_showcase_and_16_sample_dashboard():
             vidx = json.load(f)
         assert vidx["best"] == 2 and vidx["latest"] == 2 and 1 in vidx["epochs"] and 2 in vidx["epochs"]
         assert os.path.exists(f"{tmp}/vol3d_best.js") and os.path.exists(f"{tmp}/vol3d_ep_0002.js")
+
+        # Restarting from epoch 1 in the same directory must refresh meta & prune stale vol3d_index epochs
+        vx_ftg = sx.clone()
+        vx_ftg[0, 0] = 0.0
+        mon.update(
+            {**rec, "epoch": 1, "b3_label": "GRV", "ground_only": True},
+            vx_ftg, strue, strue * 0.5, sclean, sz, sample_labels=labels, is_best=True,
+        )
+        with open(f"{tmp}/training_history.json") as f:
+            payload_re = json.load(f)
+        assert len(payload_re["meta"]["samples"]) == 8
+        assert payload_re["meta"]["b3_label"] == "GRV" and payload_re["meta"]["ground_only"] is True
+        assert payload_re["meta"]["samples"][0].get("modality") == "ftg_only"
+        with open(f"{tmp}/vol3d_index.json") as f:
+            vidx_re = json.load(f)
+        assert vidx_re["epochs"] == [1] and vidx_re["best"] == 1 and vidx_re["latest"] == 1
 
 
 def test_v3_model_bounds_masking_aux_and_onnx_opset17_parity():
@@ -744,7 +765,7 @@ def test_demo_export_and_html():
     import tempfile
     from dataset import CELL, NX, NY, NZ
     from evaluate import make_category_showcase
-    from export_demo import export_demo
+    from export_demo import export_demo_models
     from dashboard import TrainingMonitor, build_dashboard_html
 
     demo_html = build_dashboard_html(demo_mode=True)
@@ -786,20 +807,27 @@ def test_demo_export_and_html():
         mon.update({**base_rec, "epoch": 1}, sx, strue, strue * 0.85, sclean, sz, sample_labels=labels, is_best=True)
         mon.update({**base_rec, "epoch": 2, "val_loss": 1.2}, sx, strue, strue * 0.5, sclean, sz, sample_labels=labels, is_best=False)
 
-        summary = export_demo(tmp_save, tmp_demo)
-        assert summary["best_epoch"] == 1 and summary["n_samples"] == 8
+        summary = export_demo_models(
+            [{"id": "test_m", "label": "Test Model", "save_dir": tmp_save}],
+            out_dir=tmp_demo,
+            device="cpu",
+        )
+        assert len(summary["models"]) == 1
+        assert summary["models"][0]["best_epoch"] == 1 and summary["models"][0]["n_samples"] == 8
         demo_files = sorted(os.listdir(tmp_demo))
-        assert "index.html" in demo_files and "preview_2d.js" in demo_files
-        assert "vol3d_v6.1_best.js" in demo_files and "vol3d_v6.1_meta.js" in demo_files
+        assert "index.html" in demo_files and "demo_models.js" in demo_files and "demo_test_m.js" in demo_files
 
-        with open(os.path.join(tmp_demo, "preview_2d.js")) as f:
-            raw_preview = f.read()
-        assert raw_preview.startswith("window.PREVIEW_2D = ")
-        preview = json.loads(raw_preview[len("window.PREVIEW_2D = "):].rstrip(";\n "))
+        with open(os.path.join(tmp_demo, "demo_test_m.js")) as f:
+            raw_bundle = f.read()
+        prefix = 'window.DEMO_BUNDLES["test_m"] = '
+        idx_p = raw_bundle.find(prefix)
+        assert idx_p >= 0
+        bundle = json.loads(raw_bundle[idx_p + len(prefix):].rstrip(";\n "))
+        preview = bundle["preview_2d"]
         assert preview["best_epoch"] == 1
         assert "epochs" not in preview
         for k in ("train_loss", "val_loss", "l1_rel", "iou", "centroid_dz"):
-            assert k not in raw_preview
+            assert f'"{k}"' not in raw_bundle
         samples = preview["meta"]["samples"]
         assert len(samples) == 8
         for s in samples:
@@ -807,11 +835,7 @@ def test_demo_export_and_html():
             assert len(s["pred_profile"]) == NX
             assert len(s["truth_slice"]) == NZ and len(s["truth_slice"][0]) == NX
             assert len(s["pred_slice"]) == NZ and len(s["pred_slice"][0]) == NX
-
-        target_best = "vol3d_v6.1_best.js" if "vol3d_v6.1_best.js" in demo_files else "vol3d_best.js"
-        with open(os.path.join(tmp_demo, target_best)) as f:
-            vbest_js = f.read()
-        assert "window.VOL3D_BEST_EPOCH = 1;" in vbest_js
+        assert bundle["vol3d_best"]["epoch"] == 1
 
 
 def test_v5_greens_bias_and_model_heads():

@@ -10,7 +10,9 @@ from v13.data import (
 from v13.losses import compute_v13_ftg_data_loss
 from v13.model import (
     PotentialFieldTransformer3DV13,
+    V13_GROUND_SIZE_PRESETS,
     V13_SIZE_PRESETS,
+    create_v13_ground_model,
     create_v13_model,
     load_v12_to_v13_warmstart,
 )
@@ -35,11 +37,13 @@ __all__ = [
     "OddPyramidPohankaFTG",
     "PotentialFieldTransformer3DV13",
     "TerrainPohankaFTGOperator",
+    "V13_GROUND_SIZE_PRESETS",
     "V13_SIZE_PRESETS",
     "apply_d4_ftg_tensor",
     "attach_v13_ftg_to_buckets",
     "build_v13_input",
     "compute_v13_ftg_data_loss",
+    "create_v13_ground_model",
     "create_v13_model",
     "load_v12_to_v13_warmstart",
     "pohanka_facet_grad",

@@ -5,6 +5,7 @@ Provides ``build_dashboard_html`` (for both live training monitoring and ``expor
 and ``TrainingMonitor`` (6-panel matplotlib monitor, history JSON/JS, and 3D volume sidecars).
 """
 
+import html as _html
 import json
 import os
 
@@ -47,43 +48,43 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     )
     playback_controls_html = (
         """  <div class="slider-group" id="demoModelGroup" style="display:none;flex:0 0 auto;min-width:0;">
-    <span style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Model</span>
+    <label for="demoModelSelect" style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Model</label>
     <select id="demoModelSelect" title="Select inversion model dataset" style="max-width:250px;"></select>
   </div>
 
   <div class="btn-group">
-    <button id="btnSamplePrev" class="playback-btn" title="Previous Sample (&larr;)">&lsaquo; Prev</button>
-    <button id="btnSampleNext" class="playback-btn" title="Next Sample (&rarr;)">Next &rsaquo;</button>
+    <button id="btnSamplePrev" type="button" class="playback-btn" title="Previous Sample (&larr;)">&lsaquo; Prev</button>
+    <button id="btnSampleNext" type="button" class="playback-btn" title="Next Sample (&rarr;)">Next &rsaquo;</button>
   </div>
 
   <div class="slider-group" id="sampleSliderGroup">
-    <span style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Scene</span>
-    <input type="range" id="sampleSlider" min="0" max="15" value="0">
-    <select id="sampleSelect" title="Select benchmark scene" style="max-width:170px;"></select>
+    <label for="sampleSlider" style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Scene</label>
+    <input type="range" id="sampleSlider" min="0" max="15" value="0" aria-label="Scene index">
+    <select id="sampleSelect" aria-label="Select benchmark scene" title="Select benchmark scene" style="max-width:170px;"></select>
     <span class="epoch-label" id="sampleDisplay" style="color:var(--accent);display:none;">Sample #0</span>
   </div>"""
         if demo_mode else
         """  <div class="btn-group">
-    <button id="btnFirst" class="playback-btn" title="First Epoch (Home)">&laquo; First</button>
-    <button id="btnPrev" class="playback-btn" title="Previous Epoch (&larr;)">&lsaquo; Prev</button>
-    <button id="btnPlay" class="playback-btn" title="Play/Pause Timelapse (Space)">&#9654; Play</button>
-    <button id="btnNext" class="playback-btn" title="Next Epoch (&rarr;)">Next &rsaquo;</button>
-    <button id="btnLatest" class="playback-btn" title="Latest Epoch (End)">Latest &raquo;</button>
+    <button id="btnFirst" type="button" class="playback-btn" title="First Epoch (Home)">&laquo; First</button>
+    <button id="btnPrev" type="button" class="playback-btn" title="Previous Epoch (&larr;)">&lsaquo; Prev</button>
+    <button id="btnPlay" type="button" class="playback-btn" title="Play/Pause Timelapse (Space)">&#9654; Play</button>
+    <button id="btnNext" type="button" class="playback-btn" title="Next Epoch (&rarr;)">Next &rsaquo;</button>
+    <button id="btnLatest" type="button" class="playback-btn" title="Latest Epoch (End)">Latest &raquo;</button>
   </div>
 
   <div class="slider-group">
-    <span style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Epoch</span>
-    <input type="range" id="epochSlider" min="1" max="1" value="1">
+    <label for="epochSlider" style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Epoch</label>
+    <input type="range" id="epochSlider" min="1" max="1" value="1" aria-label="Training epoch">
     <span class="epoch-label" id="epochDisplay">Epoch --/--</span>
   </div>
 
   <div class="slider-group" id="sampleSliderGroup">
-    <span style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Val Sample</span>
-    <input type="range" id="sampleSlider" min="0" max="15" value="0">
+    <label for="sampleSlider" style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Val Sample</label>
+    <input type="range" id="sampleSlider" min="0" max="15" value="0" aria-label="Validation sample">
     <span class="epoch-label" id="sampleDisplay" style="color:var(--accent);">Sample #0</span>
   </div>
 
-  <select id="speedSelect" title="Playback speed">
+  <select id="speedSelect" aria-label="Playback speed" title="Playback speed">
     <option value="1">1 fps (slow)</option>
     <option value="2" selected>2 fps (normal)</option>
     <option value="4">4 fps (fast)</option>
@@ -95,7 +96,7 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
         """    <label title="Automatically advance to new epochs during training">
       <input type="checkbox" id="chkFollowLive" checked> Follow Live
     </label>
-    <select id="refreshIntervalSelect" title="Auto-refresh interval for live training data">
+    <select id="refreshIntervalSelect" aria-label="Auto-refresh interval" title="Auto-refresh interval for live training data">
       <option value="0">Refresh: Off</option>
       <option value="15">Refresh: 15s</option>
       <option value="30">Refresh: 30s</option>
@@ -103,13 +104,14 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
       <option value="120">Refresh: 2m</option>
       <option value="300">Refresh: 5m</option>
     </select>
-    <button id="btnRefreshNow" type="button" class="playback-btn" title="Poll latest training data now" style="padding:2px 7px;">&#8635;</button>"""
+    <button id="btnRefreshNow" type="button" class="playback-btn" aria-label="Poll latest training data now" title="Poll latest training data now" style="padding:2px 7px;">&#8635;</button>"""
     )
     metrics_html = (
         "" if demo_mode else
         """<div class="metrics-grid">
   <div class="metric-card"><div class="metric-name">Train Loss</div><div class="metric-value" id="mTrainLoss">--</div></div>
   <div class="metric-card"><div class="metric-name">Val Loss</div><div class="metric-value" id="mValLoss">--</div></div>
+  <div class="metric-card" style="display:none;"><div class="metric-name">Selection Score</div><div class="metric-value" id="mSelScore" style="color:var(--green);">--</div></div>
   <div class="metric-card"><div class="metric-name">Data Misfit</div><div class="metric-value" id="mDataMisfit" style="color:var(--purple);">--</div></div>
   <div class="metric-card"><div class="metric-name">3D IoU (50%)</div><div class="metric-value" id="mIoU" style="color:var(--green);">--</div></div>
   <div class="metric-card"><div class="metric-name">Centroid dz</div><div class="metric-value" id="mCentroidDz" style="color:var(--red);">--</div></div>
@@ -132,13 +134,9 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     <h4>
       <span class="chart-title-dbl" data-expand-chart="Loss" title="Double-click to toggle full-size view">Train &amp; Validation Loss</span>
       <span class="chart-compact-actions">
-        <span style="display:inline-flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 2px;gap:2px;font-size:0.68rem;">
-          <label id="lblLossLog" style="cursor:pointer;padding:1px 5px;border-radius:3px;background:var(--btn-active-bg);color:var(--btn-active-fg);" title="Logarithmic Y axis">
-            <input type="radio" name="lossScale" value="log" id="radLossLog" checked style="display:none;">Log
-          </label>
-          <label id="lblLossLin" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Linear Y axis">
-            <input type="radio" name="lossScale" value="lin" id="radLossLin" style="display:none;">Lin
-          </label>
+        <span class="seg-switch" role="group" aria-label="Loss Y-axis scale">
+          <button type="button" id="btnLossLog" class="seg-opt active" aria-pressed="true" title="Logarithmic Y axis">Log</button>
+          <button type="button" id="btnLossLin" class="seg-opt" aria-pressed="false" title="Linear Y axis">Lin</button>
         </span>
         <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
         <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="Loss" aria-expanded="false" aria-label="Expand Train &amp; Validation Loss chart" title="Expand full size (or double-click chart)">&#x2922;</button>
@@ -208,13 +206,25 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     <div id="legRatio" class="chart-legend"></div>
     <svg id="svgRatio" class="chart-svg"></svg>
   </div>
+  <div id="cardFgn" class="chart-card" data-chart-id="Fgn" style="display:none;">
+    <h4>
+      <span class="chart-title-dbl" data-expand-chart="Fgn" title="Double-click to toggle full-size view">FGN Ensemble (CRPS, Spread &amp; Member Halo)</span>
+      <span class="chart-compact-actions">
+        <span class="chart-hint">Click to seek &bull; Dbl-click to expand</span>
+        <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="Fgn" aria-expanded="false" aria-label="Expand FGN Ensemble chart" title="Expand full size (or double-click chart)">&#x2922;</button>
+      </span>
+      <span id="tbFgn" class="chart-exp-toolbar"></span>
+    </h4>
+    <div id="legFgn" class="chart-legend"></div>
+    <svg id="svgFgn" class="chart-svg"></svg>
+  </div>
   <div id="cardLossComp" class="chart-card chart-card-wide" style="display:none;">
     <h4>
       <span>Final Loss Components (Weighted Sum = Total Loss)</span>
       <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span style="display:inline-flex;align-items:center;gap:4px;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 6px;font-size:0.68rem;" title="Slide to zoom into the last N epochs (rightmost = All)">
-          <span style="color:var(--text-secondary);">Window:</span>
-          <input type="range" id="compLastSlider" min="5" max="100" value="100" style="width:92px;height:14px;margin:0;cursor:pointer;">
+          <label for="compLastSlider" style="color:var(--text-secondary);">Window:</label>
+          <input type="range" id="compLastSlider" min="5" max="100" value="100" aria-label="Loss components epoch window" style="width:92px;height:14px;margin:0;cursor:pointer;">
           <span id="compLastVal" style="min-width:48px;text-align:right;font-family:ui-monospace,monospace;font-weight:600;">All</span>
         </span>
         <span style="display:inline-flex;align-items:center;gap:2px;">
@@ -228,21 +238,13 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
           <button type="button" id="btnCompNoTotal" class="playback-btn" style="padding:1px 5px;font-size:0.66rem;" title="Hide Total curve to zoom into components">No Total</button>
           <button type="button" id="btnCompNone" class="playback-btn" style="padding:1px 5px;font-size:0.66rem;" title="Hide all loss curves">None</button>
         </span>
-        <span style="display:inline-flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 2px;gap:2px;font-size:0.68rem;">
-          <label id="lblCompVal" style="cursor:pointer;padding:1px 5px;border-radius:3px;background:var(--btn-active-bg);color:var(--btn-active-fg);" title="Validation weighted loss components">
-            <input type="radio" name="compSplit" value="val" id="radCompVal" checked style="display:none;">Val
-          </label>
-          <label id="lblCompTrain" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Training weighted loss components">
-            <input type="radio" name="compSplit" value="train" id="radCompTrain" style="display:none;">Train
-          </label>
+        <span class="seg-switch" role="group" aria-label="Loss components split">
+          <button type="button" id="btnCompVal" class="seg-opt active" aria-pressed="true" title="Validation weighted loss components">Val</button>
+          <button type="button" id="btnCompTrain" class="seg-opt" aria-pressed="false" title="Training weighted loss components">Train</button>
         </span>
-        <span style="display:inline-flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 2px;gap:2px;font-size:0.68rem;">
-          <label id="lblCompLog" style="cursor:pointer;padding:1px 5px;border-radius:3px;background:var(--btn-active-bg);color:var(--btn-active-fg);" title="Logarithmic Y axis">
-            <input type="radio" name="compScale" value="log" id="radCompLog" checked style="display:none;">Log
-          </label>
-          <label id="lblCompLin" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Linear Y axis">
-            <input type="radio" name="compScale" value="lin" id="radCompLin" style="display:none;">Lin
-          </label>
+        <span class="seg-switch" role="group" aria-label="Loss components Y-axis scale">
+          <button type="button" id="btnCompLog" class="seg-opt active" aria-pressed="true" title="Logarithmic Y axis">Log</button>
+          <button type="button" id="btnCompLin" class="seg-opt" aria-pressed="false" title="Linear Y axis">Lin</button>
         </span>
         <span style="font-size:0.68rem;color:var(--text-secondary);">Click legend to toggle &bull; Shift/Dbl-click to solo</span>
       </span>
@@ -261,10 +263,10 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
   Keyboard shortcuts: <kbd>&larr;</kbd> / <kbd>&rarr;</kbd> step epochs &bull; <kbd>Space</kbd> play/pause &bull; <kbd>Home</kbd> / <kbd>End</kbd> first/latest &bull; Dbl-click graph to expand (<kbd>Esc</kbd> to collapse) &bull; 2D: hover voxels &bull; 3D: drag to orbit, scroll to zoom, double-click to reset
 </div>"""
     )
-    meta_name = f"vol3d_{version_tag}_meta.js" if (demo_mode and version_tag) else "vol3d_meta.js"
-    best_name = f"vol3d_{version_tag}_best.js" if (demo_mode and version_tag) else "vol3d_best.js"
+    meta_name = _html.escape(f"vol3d_{version_tag}_meta.js" if (demo_mode and version_tag) else "vol3d_meta.js", quote=True)
+    best_name = _html.escape(f"vol3d_{version_tag}_best.js" if (demo_mode and version_tag) else "vol3d_best.js", quote=True)
     if demo_mode and demo_models:
-        default_bundle_file = demo_models[0]["file"]
+        default_bundle_file = _html.escape(str(demo_models[0]["file"]), quote=True)
         data_scripts_html = (
             '<script src="demo_models.js"></script>\n'
             f'<script src="{default_bundle_file}"></script>'
@@ -319,9 +321,9 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     --status-bg: #dcfce7;
     --status-border: #86efac;
     --btn-hover-bg: #e2e8f0;
-    --btn-active-bg: #0284c7;
+    --btn-active-bg: #0369a1;
     --btn-active-fg: #ffffff;
-    --btn-active-border: #0369a1;
+    --btn-active-border: #075985;
     --slider-track: #cbd5e1;
     --hover-pill-bg: #e2e8f0;
     --kbd-bg: #e2e8f0;
@@ -843,19 +845,48 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     flex-wrap: wrap;
   }
   .vol3d-btn {
-    background: var(--btn-bg);
-    color: var(--btn-fg);
+    background: var(--card-bg);
+    color: var(--text-primary);
     border: 1px solid var(--border);
     border-radius: 4px;
     padding: 2px 7px;
     font-size: 0.7rem;
     font-weight: 500;
     cursor: pointer;
+    transition: background-color 0.12s, border-color 0.12s, color 0.12s;
   }
-  .vol3d-btn:hover { background: var(--btn-hover); }
+  .vol3d-btn:hover { background: var(--btn-hover-bg); border-color: var(--accent); }
   .vol3d-btn.active {
     background: var(--btn-active-bg);
-    border-color: var(--btn-active-bg);
+    border-color: var(--btn-active-border);
+    color: var(--btn-active-fg);
+  }
+  .seg-switch {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 2px;
+    gap: 2px;
+    font-size: 0.68rem;
+  }
+  .seg-opt {
+    background: transparent;
+    color: var(--text-secondary);
+    border: none;
+    border-radius: 3px;
+    padding: 1px 6px;
+    font-size: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    line-height: 1.35;
+    transition: background-color 0.12s, color 0.12s;
+  }
+  .seg-opt:hover { color: var(--text-primary); background: var(--btn-hover-bg); }
+  .seg-opt.active,
+  .seg-active {
+    background: var(--btn-active-bg);
     color: var(--btn-active-fg);
   }
   .vol3d-slider {
@@ -886,7 +917,7 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     width: 100%;
     max-width: 1360px;
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
     gap: 8px;
     margin-bottom: 6px;
   }
@@ -901,8 +932,8 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
   }
   .chart-card-expanded {
     grid-column: 1 / -1;
-    border-color: #0284c7;
-    box-shadow: 0 2px 10px rgba(2, 132, 199, 0.14);
+    border-color: var(--accent);
+    box-shadow: 0 2px 10px var(--accent-soft);
   }
   .chart-card h4 {
     font-size: 0.72rem;
@@ -1083,7 +1114,7 @@ __METRICS_HTML__
       <button type="button" class="vol3d-btn" id="btnSliceSN" title="South-North cross-section (Y-Z at fixed X)">S&ndash;N (Y-Z)</button>
       <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
       <button type="button" class="vol3d-btn" id="btnSlicePrev" title="Previous profile (&minus;1 cell)">&lsaquo;</button>
-      <input type="range" id="slice2dSlider" class="vol3d-slider" min="0" max="63" value="32" style="width:160px;" title="Scroll across all profiles for this sample">
+      <input type="range" id="slice2dSlider" class="vol3d-slider" min="0" max="63" value="32" aria-label="2D cross-section profile index" style="width:160px;" title="Scroll across all profiles for this sample">
       <button type="button" class="vol3d-btn" id="btnSliceNext" title="Next profile (+1 cell)">&rsaquo;</button>
       <span class="vol3d-val" id="slice2dCoordVal" style="min-width:118px;text-align:left;">Y = -- km</span>
       <button type="button" class="vol3d-btn" id="btnSliceReset" title="Reset this sample's profile to peak anomaly">Peak</button>
@@ -1243,6 +1274,8 @@ __DATA_SCRIPTS_HTML__
   let layoutRows = IS_DEMO_MODE ? 2 : 1;
   let layoutCols = IS_DEMO_MODE ? 2 : 1;
   let renderMode = IS_DEMO_MODE ? '3d' : '2d'; // '2d' or '3d'
+  let desiredRenderMode = renderMode;
+  let applyRenderModeFn = null;
   let lossLogScale = true;
   let compSplit = 'val';
   let compLogScale = true;
@@ -1268,7 +1301,6 @@ __DATA_SCRIPTS_HTML__
   const terr3dCache = new Map();
   const terrDepthCache = new Map();
   const terr3dRanges = new WeakMap();
-  const terr3dContours = new WeakMap();
   const field3dCache = new Map();
   const field3dTexCache = new Map();
   const slice2dStateBySample = new Map();
@@ -1379,7 +1411,7 @@ __DATA_SCRIPTS_HTML__
         placeholderBg: '#1e293b',
         placeholderBorder: 'rgba(255,255,255,0.08)',
         textMuted: '#94a3b8',
-        axisText: '#64748b',
+        axisText: '#94a3b8',
         axisLine: '#334155',
         gridLine: '#1e293b',
         scrubber: '#f8fafc',
@@ -1510,13 +1542,18 @@ __DATA_SCRIPTS_HTML__
       const ep = bundle.best_epoch || bundle.vol3d_best.epoch || 1;
       window.VOL3D_EPOCHS[ep] = bundle.vol3d_best;
       window.VOL3D_BEST_EPOCH = ep;
+    } else {
+      delete window.VOL3D_BEST_EPOCH;
     }
     vol3dCache.clear();
+    vol3dDiffRangeCache.clear();
     terr3dCache.clear();
     terrDepthCache.clear();
     field3dCache.clear();
     field3dTexCache.clear();
     slice2dStateBySample.clear();
+    lastSyncedSig = '';
+    hoverCell = null;
     if (overviewGrid && overviewGrid.dataset) overviewGrid.dataset.rangeKey = '';
     if (sampleSelect) sampleSelect.innerHTML = '';
     if (statusText && entry) {
@@ -1543,12 +1580,14 @@ __DATA_SCRIPTS_HTML__
     const s = document.createElement('script');
     s.src = entry.file;
     s.onload = () => {
+      s.remove();
       if (demoModelSelect) demoModelSelect.disabled = false;
       const b = (window.DEMO_BUNDLES || {})[entry.id];
       if (b) activateDemoBundle(entry, b);
       else if (statusText) statusText.textContent = `FAILED TO LOAD ${entry.id}`;
     };
     s.onerror = () => {
+      s.remove();
       if (demoModelSelect) demoModelSelect.disabled = false;
       if (statusText) statusText.textContent = `FAILED TO LOAD ${entry.file}`;
     };
@@ -1590,7 +1629,12 @@ __DATA_SCRIPTS_HTML__
     } else {
       syncData(trainingData);
     }
-    if (!IS_DEMO_MODE) setRefreshInterval(getInitialRefreshSec(), false);
+    if (!IS_DEMO_MODE) {
+      setRefreshInterval(getInitialRefreshSec(), false);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && currentRefreshSec > 0) pollData();
+      });
+    }
   }
 
   function setupControls() {
@@ -1669,6 +1713,7 @@ __DATA_SCRIPTS_HTML__
 
     function setRenderMode(mode) {
       renderMode = mode === '3d' ? '3d' : '2d';
+      desiredRenderMode = renderMode;
       try {
         localStorage.setItem(IS_DEMO_MODE ? 'mod3d_demo_render_mode' : 'mod3d_dashboard_render_mode', renderMode);
       } catch (_) {}
@@ -1676,10 +1721,7 @@ __DATA_SCRIPTS_HTML__
       for (const [m, rad, lbl] of [['2d', radRender2D, lblRender2D], ['3d', radRender3D, lblRender3D]]) {
         const active = renderMode === m;
         if (rad) rad.checked = active;
-        if (lbl) {
-          lbl.style.background = active ? '#0284c7' : 'transparent';
-          lbl.style.color = active ? '#fff' : 'inherit';
-        }
+        if (lbl) lbl.classList.toggle('seg-active', active);
       }
       if (sectionMainTitle) {
         sectionMainTitle.textContent = renderMode === '3d'
@@ -1696,6 +1738,7 @@ __DATA_SCRIPTS_HTML__
       renderCurrentVoxelData();
       renderProfileCanvas();
     }
+    applyRenderModeFn = setRenderMode;
 
     function setSlice2dSource(src) {
       slice2dSource = IS_DEMO_MODE ? '3d' : (src === '3d' ? '3d' : 'fixed');
@@ -1705,12 +1748,10 @@ __DATA_SCRIPTS_HTML__
       for (const [m, rad, lbl] of [['fixed', radSlice2dFixed, lblSlice2dFixed], ['3d', radSlice2d3D, lblSlice2d3D]]) {
         const active = slice2dSource === m;
         if (rad) rad.checked = active;
-        if (lbl) {
-          lbl.style.background = active ? '#0284c7' : 'transparent';
-          lbl.style.color = active ? '#fff' : 'inherit';
-        }
+        if (lbl) lbl.classList.toggle('seg-active', active);
       }
       syncSlice2dToolbar();
+      if (overviewGrid && overviewGrid.dataset) overviewGrid.dataset.rangeKey = '';
       if (slice2dSource === '3d' && !IS_DEMO_MODE) ensureVol3dForCurrentEpoch();
       if (renderMode === '2d') {
         updateMetaDisplay();
@@ -1735,6 +1776,7 @@ __DATA_SCRIPTS_HTML__
       const rKey = IS_DEMO_MODE ? 'mod3d_demo_render_mode' : 'mod3d_dashboard_render_mode';
       const savedRenderMode = localStorage.getItem(rKey);
       if (savedRenderMode === '2d' || savedRenderMode === '3d') {
+        desiredRenderMode = savedRenderMode;
         if (savedRenderMode === '2d' || window.VOL3D_META || (window.VOL3D_INDEX && window.VOL3D_INDEX.latest != null)) {
           renderMode = savedRenderMode;
         }
@@ -1884,25 +1926,7 @@ __DATA_SCRIPTS_HTML__
       }
     } catch (_) {}
 
-    document.querySelectorAll('[data-field-mode]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const mode = btn.dataset.fieldMode || 'inv';
-        if (mode === 'diff' || mode === 'inv') {
-          vol3dOpts.predReliefMode = mode;
-          vol3dOpts.fieldMode = mode;
-          document.querySelectorAll('[data-pred-relief-mode]').forEach(b => {
-            b.classList.toggle('active', b.dataset.predReliefMode === mode);
-          });
-          scheduleVol3dRender();
-        } else if (mode === 'obs') {
-          vol3dOpts.truthReliefMode = 'field';
-          document.querySelectorAll('[data-truth-relief-mode]').forEach(b => {
-            b.classList.toggle('active', b.dataset.truthReliefMode === 'field');
-          });
-          scheduleVol3dRender();
-        }
-      });
-    });
+    // Legacy data-field-mode buttons also carry data-pred-relief-mode above; avoid duplicate listeners.
 
     function setVol3dEpMode(mode) {
       vol3dOpts.epMode = (mode === 'latest' || mode === 'match') ? mode : 'best';
@@ -1964,16 +1988,23 @@ __DATA_SCRIPTS_HTML__
       });
       if (lblDiffToggle) lblDiffToggle.style.opacity = isGrid ? '0.35' : '1';
 
-      const count = getSampleCount();
+      const metaNow = getMeta();
+      const count = getSampleCount(metaNow);
       const maxStart = Math.max(0, count - cap);
-      gridStartIndex = Math.max(0, Math.min(gridStartIndex, maxStart));
-      if (!isGrid) {
-        currentSampleIndex = gridStartIndex;
-      } else if (currentSampleIndex < gridStartIndex || currentSampleIndex >= Math.min(count, gridStartIndex + cap)) {
-        currentSampleIndex = gridStartIndex;
+      if (metaNow) {
+        if (!isGrid) {
+          // Collapsing to 1x1 preserves the user's selected sample card
+          gridStartIndex = Math.max(0, Math.min(currentSampleIndex, maxStart));
+          currentSampleIndex = gridStartIndex;
+        } else {
+          gridStartIndex = Math.max(0, Math.min(gridStartIndex, maxStart));
+          if (currentSampleIndex < gridStartIndex || currentSampleIndex >= Math.min(count, gridStartIndex + cap)) {
+            currentSampleIndex = gridStartIndex;
+          }
+        }
+        updateSampleSliderVisibility(count);
+        syncSampleSelectorUI(count, cap, maxStart);
       }
-      updateSampleSliderVisibility(count);
-      syncSampleSelectorUI(count, cap, maxStart);
       updateMetaDisplay();
       renderCurrentVoxelData();
       renderProfileCanvas();
@@ -2010,49 +2041,41 @@ __DATA_SCRIPTS_HTML__
     } catch (_) {}
     setLayout(layoutRows, layoutCols);
 
-    const radLossLog = document.getElementById('radLossLog');
-    const radLossLin = document.getElementById('radLossLin');
-    const lblLossLog = document.getElementById('lblLossLog');
-    const lblLossLin = document.getElementById('lblLossLin');
+    const btnLossLog = document.getElementById('btnLossLog');
+    const btnLossLin = document.getElementById('btnLossLin');
     function setLossScale(useLog) {
       lossLogScale = useLog;
       if (chartStates.Loss) chartStates.Loss.logScale = useLog;
-      if (radLossLog) radLossLog.checked = useLog;
-      if (radLossLin) radLossLin.checked = !useLog;
-      if (lblLossLog) { lblLossLog.style.background = useLog ? '#0284c7' : 'transparent'; lblLossLog.style.color = useLog ? '#fff' : 'inherit'; }
-      if (lblLossLin) { lblLossLin.style.background = useLog ? 'transparent' : '#0284c7'; lblLossLin.style.color = useLog ? 'inherit' : '#fff'; }
+      if (btnLossLog) { btnLossLog.classList.toggle('active', useLog); btnLossLog.setAttribute('aria-pressed', String(useLog)); }
+      if (btnLossLin) { btnLossLin.classList.toggle('active', !useLog); btnLossLin.setAttribute('aria-pressed', String(!useLog)); }
       renderChartById('Loss');
     }
-    if (radLossLog) radLossLog.addEventListener('change', () => setLossScale(true));
-    if (radLossLin) radLossLin.addEventListener('change', () => setLossScale(false));
+    if (btnLossLog) btnLossLog.addEventListener('click', () => setLossScale(true));
+    if (btnLossLin) btnLossLin.addEventListener('click', () => setLossScale(false));
     setupExpandableCharts(setLossScale);
 
-    const radCompVal = document.getElementById('radCompVal');
-    const radCompTrain = document.getElementById('radCompTrain');
-    const lblCompVal = document.getElementById('lblCompVal');
-    const lblCompTrain = document.getElementById('lblCompTrain');
+    const btnCompVal = document.getElementById('btnCompVal');
+    const btnCompTrain = document.getElementById('btnCompTrain');
     function setCompSplit(split) {
       compSplit = split;
       const isVal = (split === 'val');
-      if (lblCompVal) { lblCompVal.style.background = isVal ? '#0284c7' : 'transparent'; lblCompVal.style.color = isVal ? '#fff' : 'inherit'; }
-      if (lblCompTrain) { lblCompTrain.style.background = isVal ? 'transparent' : '#0284c7'; lblCompTrain.style.color = isVal ? 'inherit' : '#fff'; }
+      if (btnCompVal) { btnCompVal.classList.toggle('active', isVal); btnCompVal.setAttribute('aria-pressed', String(isVal)); }
+      if (btnCompTrain) { btnCompTrain.classList.toggle('active', !isVal); btnCompTrain.setAttribute('aria-pressed', String(!isVal)); }
       renderLossCompChart();
     }
-    if (radCompVal) radCompVal.addEventListener('change', () => setCompSplit('val'));
-    if (radCompTrain) radCompTrain.addEventListener('change', () => setCompSplit('train'));
+    if (btnCompVal) btnCompVal.addEventListener('click', () => setCompSplit('val'));
+    if (btnCompTrain) btnCompTrain.addEventListener('click', () => setCompSplit('train'));
 
-    const radCompLog = document.getElementById('radCompLog');
-    const radCompLin = document.getElementById('radCompLin');
-    const lblCompLog = document.getElementById('lblCompLog');
-    const lblCompLin = document.getElementById('lblCompLin');
+    const btnCompLog = document.getElementById('btnCompLog');
+    const btnCompLin = document.getElementById('btnCompLin');
     function setCompScale(useLog) {
       compLogScale = useLog;
-      if (lblCompLog) { lblCompLog.style.background = useLog ? '#0284c7' : 'transparent'; lblCompLog.style.color = useLog ? '#fff' : 'inherit'; }
-      if (lblCompLin) { lblCompLin.style.background = useLog ? 'transparent' : '#0284c7'; lblCompLin.style.color = useLog ? 'inherit' : '#fff'; }
+      if (btnCompLog) { btnCompLog.classList.toggle('active', useLog); btnCompLog.setAttribute('aria-pressed', String(useLog)); }
+      if (btnCompLin) { btnCompLin.classList.toggle('active', !useLog); btnCompLin.setAttribute('aria-pressed', String(!useLog)); }
       renderLossCompChart();
     }
-    if (radCompLog) radCompLog.addEventListener('change', () => setCompScale(true));
-    if (radCompLin) radCompLin.addEventListener('change', () => setCompScale(false));
+    if (btnCompLog) btnCompLog.addEventListener('click', () => setCompScale(true));
+    if (btnCompLin) btnCompLin.addEventListener('click', () => setCompScale(false));
 
     const compLastSlider = document.getElementById('compLastSlider');
     const btnCompAll = document.getElementById('btnCompAll');
@@ -2119,7 +2142,7 @@ __DATA_SCRIPTS_HTML__
           ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
           : 'Hover over any voxel cell to inspect numerical values';
         profileHoverVal.textContent = "Move mouse over cross-section to inspect coordinates";
-        renderCurrentVoxelData();
+        if (renderMode === '2d') renderCurrentVoxelData();
         renderProfileCanvas();
       });
     });
@@ -2127,7 +2150,7 @@ __DATA_SCRIPTS_HTML__
     [cvsTruth, cvsPred, cvsDiff].forEach(cvs => {
       if (!cvs) return;
       cvs.addEventListener('wheel', e => {
-        if (renderMode !== '2d' || !hasVol3dSamples()) return;
+        if (renderMode !== '2d' || !hasVol3dSamples() || (!IS_DEMO_MODE && slice2dSource !== '3d')) return;
         e.preventDefault();
         stepSampleSlice2d(currentSampleIndex, e.deltaY > 0 ? 1 : -1);
       }, { passive: false });
@@ -2145,7 +2168,8 @@ __DATA_SCRIPTS_HTML__
     }
 
     window.addEventListener('keydown', e => {
-      if ((e.target.tagName === 'INPUT' && e.target.type !== 'range') || e.target.tagName === 'SELECT') return;
+      const tgt = e.target;
+      if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable)) return;
       if (IS_DEMO_MODE) {
         const cap = getLayoutCapacity();
         const count = getSampleCount();
@@ -2172,6 +2196,7 @@ __DATA_SCRIPTS_HTML__
         e.preventDefault(); stopPlayback();
         if (currentIndex < getEpochs().length - 1) showEpoch(currentIndex + 1);
       } else if (e.key === ' ') {
+        if (tgt && tgt.closest && tgt.closest('button, a[href], [role="button"], summary')) return;
         e.preventDefault(); togglePlay();
       } else if (e.key === 'Home') {
         e.preventDefault(); stopPlayback(); showEpoch(0);
@@ -2271,6 +2296,7 @@ __DATA_SCRIPTS_HTML__
       gridStartIndex = Math.max(0, Math.min(idx, maxStart));
       currentSampleIndex = gridStartIndex;
     }
+    hoverCell = null;
     syncSampleSelectorUI(count, cap, maxStart);
     updateMetaDisplay();
     renderCurrentVoxelData();
@@ -2284,11 +2310,14 @@ __DATA_SCRIPTS_HTML__
       const epochs = getEpochs();
       const entry = (currentIndex >= 0 && epochs[currentIndex]) ? epochs[currentIndex] : null;
       const sd = (renderMode === '2d') ? getSample2DSliceData(currentSampleIndex, entry) : null;
+      const vMeta = window.VOL3D_META;
+      const vs = (vMeta && Array.isArray(vMeta.samples) && vMeta.samples[currentSampleIndex]) || null;
+      const modTag = (sm.modality === 'ftg_only' || (vs && vs.modality === 'ftg_only')) ? ' [FTG-only: gz=0]' : '';
       if (profileYVal) {
         if (sd && sd.coordLabel) {
-          profileYVal.textContent = sm.tag ? `${sd.coordLabel} (${sm.tag})` : sd.coordLabel;
+          profileYVal.textContent = (sm.tag ? `${sd.coordLabel} (${sm.tag})` : sd.coordLabel) + modTag;
         } else {
-          profileYVal.textContent = sm.tag ? `Y = ${sm.y_km} km (${sm.tag})` : `Y = ${sm.y_km} km`;
+          profileYVal.textContent = (sm.tag ? `Y = ${sm.y_km} km (${sm.tag})` : `Y = ${sm.y_km} km`) + modTag;
         }
       }
       if (gridDimVal) {
@@ -2302,7 +2331,7 @@ __DATA_SCRIPTS_HTML__
           gridDimVal.textContent = `${nx} \u00d7 ${nz} Voxels E\u2013W (dx = ${cell} m, dz = ${cell} m)`;
         }
       }
-      const vm = sm.vmax || 0.6;
+      const vm = ((renderMode === '3d' || (sd && sd.from3d)) && vs && vs.vmax) ? vs.vmax : (sm.vmax || 0.6);
       if (cbarMin) cbarMin.textContent = `-${vm.toFixed(2)}`;
       if (cbarMax) cbarMax.textContent = `+${vm.toFixed(2)}`;
     }
@@ -2371,22 +2400,46 @@ __DATA_SCRIPTS_HTML__
     }
   }
 
+  let histPollSeq = 0;
+
+  function pruneVol3dEpochsStore(maxKeep = 12) {
+    const store = window.VOL3D_EPOCHS;
+    if (!store) return;
+    const keys = Object.keys(store);
+    if (keys.length <= maxKeep) return;
+    const idxInfo = window.VOL3D_INDEX || {};
+    const epochs = getEpochs();
+    const curEntry = (currentIndex >= 0 && epochs[currentIndex]) ? epochs[currentIndex] : null;
+    const curEp = curEntry ? (curEntry.epoch != null ? curEntry.epoch : (currentIndex + 1)) : null;
+    const keep = new Set(
+      [idxInfo.best, idxInfo.latest, window.VOL3D_BEST_EPOCH, window.VOL3D_LATEST_EPOCH, curEp]
+        .filter(v => v != null)
+        .map(v => String(v))
+    );
+    for (const k of keys) {
+      if (Object.keys(store).length <= maxKeep) break;
+      if (!keep.has(k)) delete store[k];
+    }
+  }
+
   function pollData() {
     if (typeof document !== 'undefined' && document.hidden) return;
+    const seq = ++histPollSeq;
     if (location.protocol.startsWith('http')) {
       fetch('training_history.json?t=' + Date.now())
-        .then(r => r.json())
-        .then(d => syncData(d))
-        .catch(() => reloadScript());
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(d => { if (seq === histPollSeq) syncData(d); })
+        .catch(() => { if (seq === histPollSeq) reloadScript(seq); });
     } else {
-      reloadScript();
+      reloadScript(seq);
     }
-    if (renderMode === '3d' || !window.VOL3D_META) {
+    if (renderMode === '3d' || slice2dSource === '3d' || !window.VOL3D_META) {
       pollVol3dLatest();
     }
   }
 
-  function reloadScript() {
+  function reloadScript(seq) {
+    const mySeq = seq != null ? seq : ++histPollSeq;
     const old = document.getElementById('histDynScript');
     if (old) old.remove();
     window.TRAINING_DATA = null;
@@ -2396,8 +2449,11 @@ __DATA_SCRIPTS_HTML__
     s.src = 'training_history.js?t=' + Date.now();
     s.onload = () => {
       const d = window.TRAINING_DATA || window.TRAINING_HISTORY;
-      s.onload = null;
-      if (d) syncData(d);
+      s.remove();
+      if (mySeq === histPollSeq && d) syncData(d);
+    };
+    s.onerror = () => {
+      s.remove();
     };
     document.head.appendChild(s);
   }
@@ -2405,11 +2461,11 @@ __DATA_SCRIPTS_HTML__
   function loadJsonOrScript(jsonFile, jsFile, idKey, onDone) {
     if (location.protocol.startsWith('http')) {
       fetch(jsonFile + '?t=' + Date.now())
-        .then(r => { if (!r.ok) throw new Error('404'); return r.json(); })
-        .then(d => onDone(d, false))
-        .catch(() => injectSidecarScript(jsFile, idKey, () => onDone(null, true)));
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(d => onDone(d, false, true))
+        .catch(() => injectSidecarScript(jsFile, idKey, (ok) => onDone(null, true, ok)));
     } else {
-      injectSidecarScript(jsFile, idKey, () => onDone(null, true));
+      injectSidecarScript(jsFile, idKey, (ok) => onDone(null, true, ok));
     }
   }
 
@@ -2419,58 +2475,94 @@ __DATA_SCRIPTS_HTML__
     const s = document.createElement('script');
     s.id = idKey;
     s.src = src + '?t=' + Date.now();
-    s.onload = () => { if (cb) cb(); };
-    s.onerror = () => { if (cb) cb(); };
+    s.onload = () => { s.remove(); if (cb) cb(true); };
+    s.onerror = () => { s.remove(); if (cb) cb(false); };
     document.head.appendChild(s);
   }
 
   function pollVol3dLatest() {
     if (!window.VOL3D_META) {
-      loadJsonOrScript('vol3d_meta.json', 'vol3d_meta.js', 'vol3dDynMetaScript', (d) => {
+      loadJsonOrScript('vol3d_meta.json', 'vol3d_meta.js', 'vol3dDynMetaScript', (d, _isJs, ok) => {
         if (d) window.VOL3D_META = d;
-        if (renderMode === '3d') renderCurrentVoxelData();
+        if (ok && window.VOL3D_META) {
+          if (desiredRenderMode === '3d' && renderMode !== '3d' && applyRenderModeFn) {
+            applyRenderModeFn('3d');
+          } else {
+            syncSlice2dToolbar();
+            if (renderMode === '3d' || slice2dSource === '3d') renderCurrentVoxelData();
+          }
+        }
       });
     }
-    loadJsonOrScript('vol3d_index.json', 'vol3d_index.js', 'vol3dDynIdxScript', (d) => {
+    loadJsonOrScript('vol3d_index.json', 'vol3d_index.js', 'vol3dDynIdxScript', (d, _isJs, ok) => {
+      if (!ok) return;
       if (d) window.VOL3D_INDEX = d;
+      const idx = window.VOL3D_INDEX || {};
       const store = window.VOL3D_EPOCHS || {};
-      const bestEp = (window.VOL3D_INDEX && window.VOL3D_INDEX.best != null) ? window.VOL3D_INDEX.best : null;
-      if (bestEp != null && !store[bestEp]) {
-        loadJsonOrScript('vol3d_best.json', 'vol3d_best.js', 'vol3dDynBestScript', (bd) => {
+      const bestEp = idx.best != null ? idx.best : null;
+      const latestEp = idx.latest != null ? idx.latest : null;
+
+      const onSidecarLoaded = () => {
+        pruneVol3dEpochsStore();
+        if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
+          renderCurrentVoxelData();
+        }
+        renderProfileCanvas();
+      };
+
+      const needLatest = (latestEp != null && !store[latestEp]) || (latestEp == null && window.VOL3D_LATEST_EPOCH == null);
+      if (needLatest && !vol3dFetching.has('vol3d_latest:' + latestEp)) {
+        const fk = 'vol3d_latest:' + latestEp;
+        vol3dFetching.add(fk);
+        loadJsonOrScript('vol3d_latest.json', 'vol3d_latest.js', 'vol3dDynLatestScript', (ld, _isJs2, ok2) => {
+          vol3dFetching.delete(fk);
+          if (!ok2) return;
+          if (ld && ld.epoch != null) {
+            window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {};
+            window.VOL3D_EPOCHS[ld.epoch] = ld;
+            window.VOL3D_LATEST_EPOCH = ld.epoch;
+            if (bestEp != null && ld.epoch === bestEp) window.VOL3D_BEST_EPOCH = ld.epoch;
+          }
+          onSidecarLoaded();
+        });
+      }
+
+      const needBest = bestEp != null && !store[bestEp] && bestEp !== latestEp;
+      if (needBest && !vol3dFetching.has('vol3d_best:' + bestEp)) {
+        const fk = 'vol3d_best:' + bestEp;
+        vol3dFetching.add(fk);
+        loadJsonOrScript('vol3d_best.json', 'vol3d_best.js', 'vol3dDynBestScript', (bd, _isJs3, ok3) => {
+          vol3dFetching.delete(fk);
+          if (!ok3) return;
           if (bd && bd.epoch != null) {
             window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {};
             window.VOL3D_EPOCHS[bd.epoch] = bd;
             window.VOL3D_BEST_EPOCH = bd.epoch;
           }
-          if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
-            renderCurrentVoxelData();
-          }
-          renderProfileCanvas();
+          onSidecarLoaded();
         });
+      } else if (bestEp != null && store[bestEp] && window.VOL3D_BEST_EPOCH !== bestEp) {
+        window.VOL3D_BEST_EPOCH = bestEp;
+        onSidecarLoaded();
       }
-    });
-    loadJsonOrScript('vol3d_latest.json', 'vol3d_latest.js', 'vol3dDynLatestScript', (d) => {
-      if (d && d.epoch != null) {
-        window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {};
-        window.VOL3D_EPOCHS[d.epoch] = d;
-        window.VOL3D_LATEST_EPOCH = d.epoch;
-      }
-      if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
-        renderCurrentVoxelData();
-      }
-      renderProfileCanvas();
     });
   }
 
-  function resolveVol3dEpoch(sliderEp) {
+  function resolveVol3dEpoch(sliderEp, preferTarget = false) {
     const idxInfo = window.VOL3D_INDEX || {};
     const store = window.VOL3D_EPOCHS || {};
     const pickLoadedOrId = (cands) => {
-      for (const c of cands) {
-        if (c != null && store[c]) return c;
-      }
-      for (const c of cands) {
-        if (c != null) return c;
+      if (preferTarget) {
+        for (const c of cands) {
+          if (c != null) return c;
+        }
+      } else {
+        for (const c of cands) {
+          if (c != null && store[c]) return c;
+        }
+        for (const c of cands) {
+          if (c != null) return c;
+        }
       }
       const keys = Object.keys(store).map(k => parseInt(k, 10)).filter(n => !isNaN(n));
       if (keys.length) return Math.max(...keys);
@@ -2507,8 +2599,9 @@ __DATA_SCRIPTS_HTML__
   function ensureVol3dForCurrentEpoch() {
     const epochs = getEpochs();
     if (!epochs.length || currentIndex < 0 || !epochs[currentIndex]) return;
-    const sliderEp = epochs[currentIndex].epoch || (currentIndex + 1);
-    const ep = resolveVol3dEpoch(sliderEp);
+    const entry = epochs[currentIndex];
+    const sliderEp = entry.epoch != null ? entry.epoch : (currentIndex + 1);
+    const ep = resolveVol3dEpoch(sliderEp, true);
     const store = window.VOL3D_EPOCHS || {};
     if (store[ep]) return;
     const idxInfo = window.VOL3D_INDEX || {};
@@ -2523,14 +2616,16 @@ __DATA_SCRIPTS_HTML__
     if (!fileBase || vol3dFetching.has(fileBase + ':' + ep)) return;
     const fetchKey = fileBase + ':' + ep;
     vol3dFetching.add(fetchKey);
-    loadJsonOrScript(fileBase + '.json', fileBase + '.js', 'vol3dEpScript_' + ep, (d) => {
+    loadJsonOrScript(fileBase + '.json', fileBase + '.js', 'vol3dEpScript_' + ep, (d, _isJs, ok) => {
       vol3dFetching.delete(fetchKey);
+      if (!ok) return;
       if (d && d.epoch != null) {
         window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {};
         window.VOL3D_EPOCHS[d.epoch] = d;
         if (fileBase === 'vol3d_best') window.VOL3D_BEST_EPOCH = d.epoch;
         if (fileBase === 'vol3d_latest') window.VOL3D_LATEST_EPOCH = d.epoch;
       }
+      pruneVol3dEpochsStore();
       if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
         renderCurrentVoxelData();
       }
@@ -2546,15 +2641,19 @@ __DATA_SCRIPTS_HTML__
     }
     idx = Math.max(0, Math.min(idx, epochs.length - 1));
     currentIndex = idx;
+    hoverCell = null;
     if (slider) slider.value = idx + 1;
     const entry = epochs[idx];
-    const ep = entry.epoch || (idx + 1);
-    if (epochDisplay) epochDisplay.textContent = `Epoch ${ep}/${epochs[epochs.length - 1].epoch || epochs.length}`;
+    const ep = entry.epoch != null ? entry.epoch : (idx + 1);
+    const lastRec = epochs[epochs.length - 1];
+    const lastEpNum = lastRec.epoch != null ? lastRec.epoch : epochs.length;
+    if (epochDisplay) epochDisplay.textContent = `Epoch ${ep}/${lastEpNum}`;
     if (predEpochBadge) predEpochBadge.textContent = IS_DEMO_MODE ? `Best Ep ${ep}` : `Epoch ${ep}`;
 
     if (!IS_DEMO_MODE) {
       const mTrainLoss = document.getElementById('mTrainLoss');
       const mValLoss = document.getElementById('mValLoss');
+      const mSelScore = document.getElementById('mSelScore');
       const mDataMisfit = document.getElementById('mDataMisfit');
       const mIoU = document.getElementById('mIoU');
       const mCentroidDz = document.getElementById('mCentroidDz');
@@ -2562,6 +2661,12 @@ __DATA_SCRIPTS_HTML__
       const mHaloOpp = document.getElementById('mHaloOpp');
       if (mTrainLoss) mTrainLoss.textContent = entry.train_loss != null ? entry.train_loss.toFixed(3) : '--';
       if (mValLoss) mValLoss.textContent = entry.val_loss != null ? entry.val_loss.toFixed(3) : '--';
+      if (mSelScore) {
+        const selCard = mSelScore.closest('.metric-card');
+        const hasSel = epochs.some(r => r.selection_score != null && isFinite(r.selection_score));
+        if (selCard) selCard.style.display = hasSel ? '' : 'none';
+        mSelScore.textContent = (entry.selection_score != null && isFinite(entry.selection_score)) ? entry.selection_score.toFixed(4) : '--';
+      }
       if (mDataMisfit) mDataMisfit.textContent = entry.data_rel_misfit != null ? (entry.data_rel_misfit * 100).toFixed(1) + '%' : '--';
       if (mIoU) mIoU.textContent = entry.iou != null ? (entry.iou * 100).toFixed(1) + '%' : '--';
       if (mCentroidDz) mCentroidDz.textContent = entry.centroid_dz != null ? Math.round(entry.centroid_dz) + ' m' : '--';
@@ -2569,7 +2674,9 @@ __DATA_SCRIPTS_HTML__
       if (mHaloOpp) mHaloOpp.textContent = entry.halo_opp != null ? entry.halo_opp.toFixed(3) : '--';
     }
 
-    if (!IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
+    if (!IS_DEMO_MODE && hasVol3dSamples() && (renderMode === '3d' || slice2dSource === '3d')) {
+      ensureVol3dForCurrentEpoch();
+    }
     renderCurrentVoxelData();
     renderProfileCanvas();
     if (!IS_DEMO_MODE) updateChartScrubbers(currentIndex);
@@ -2577,35 +2684,43 @@ __DATA_SCRIPTS_HTML__
 
   function togglePlay() {
     if (!btnPlay) return;
-    isPlaying = !isPlaying;
-    btnPlay.innerHTML = isPlaying ? '&#10074;&#10074; Pause' : '&#9654; Play';
-    btnPlay.classList.toggle('active', isPlaying);
     if (isPlaying) {
-      const epochs = getEpochs();
-      if (currentIndex >= epochs.length - 1) currentIndex = -1;
-      const fps = (speedSelect && parseFloat(speedSelect.value)) || 2;
-      playTimer = setInterval(() => {
-        const epList = getEpochs();
-        if (currentIndex < epList.length - 1) {
-          showEpoch(currentIndex + 1);
-        } else {
-          stopPlayback();
-        }
-      }, 1000 / fps);
-    } else {
       stopPlayback();
+      return;
     }
+    const epochs = getEpochs();
+    if (!epochs.length) return;
+    if (chkFollowLive && chkFollowLive.checked) {
+      chkFollowLive.checked = false;
+      updateLiveStatusBadge();
+    }
+    isPlaying = true;
+    btnPlay.innerHTML = '&#10074;&#10074; Pause';
+    btnPlay.classList.add('active');
+    if (currentIndex >= epochs.length - 1) currentIndex = -1;
+    const fps = (speedSelect && parseFloat(speedSelect.value)) || 2;
+    if (playTimer) clearInterval(playTimer);
+    playTimer = setInterval(() => {
+      const epList = getEpochs();
+      if (currentIndex < epList.length - 1) {
+        showEpoch(currentIndex + 1);
+      } else {
+        stopPlayback();
+      }
+    }, 1000 / fps);
   }
 
   function stopPlayback() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
     if (isPlaying) {
       isPlaying = false;
       if (btnPlay) {
         btnPlay.innerHTML = '&#9654; Play';
         btnPlay.classList.remove('active');
       }
-      clearInterval(playTimer);
-      playTimer = null;
     }
   }
 
@@ -2634,22 +2749,22 @@ __DATA_SCRIPTS_HTML__
   }
 
   function getLithologyColor(val) {
-    // 7 Physical Lithology Classes strictly calibrated in Mod3D:
-    // 1: Air Cavity: exact -2.67 -> Deep Navy
-    // 2: Water Cavity: exact -1.67 -> Bright Cyan / Deep Sky
-    // 3: Light Rock / Coal / Porous Clay: [-1.55, -0.85] -> Warm Charcoal / Amber Brown
-    // 4: Sediments / Waste: [-0.80, -0.10] -> Warm Buff / Khaki Sandstone
-    // 0: Host Rock Background: 0.0 -> Light Translucent Slate / Off-white
-    // 5: Mafic / Intrusions / Skarn: [+0.15, +0.75] -> Forest / Olive Green
-    // 6: High-Grade Mineral Ore: [+0.80, +1.85] -> Vivid Crimson / Ore Red
-    if (val <= -2.10) return 'rgb(26,35,126)';     // Air Void (nominal -2.67)
-    if (val <= -1.60) return 'rgb(2,136,209)';     // Water Void (nominal -1.67)
-    if (val <= -0.82) return 'rgb(141,110,99)';    // Coal / Soft Clay
-    if (val <= -0.05) return 'rgb(224,194,159)';   // Sediments / Waste
-    if (val < 0.10) {
+    // 7 Physical Lithology Classes aligned with losses.py (is_v6) & dataset.py:
+    // 1: Air Cavity: <= -2.17 (nominal -2.67) -> Deep Navy
+    // 2: Water Cavity: (-2.17, -1.635] (nominal -1.67) -> Bright Cyan / Deep Sky
+    // 3: Light Rock / Coal / Porous Clay: (-1.635, -0.855] -> Warm Charcoal / Amber Brown
+    // 4: Sediments / Waste: (-0.855, -0.04] -> Warm Buff / Khaki Sandstone
+    // 0: Host Rock Background: (-0.04, +0.04) -> Light Translucent Slate / Off-white
+    // 5: Mafic / Intrusions / Skarn: [+0.04, +0.775] -> Forest / Olive Green
+    // 6: High-Grade Mineral Ore: > +0.775 -> Vivid Crimson / Ore Red
+    if (val <= -2.17) return 'rgb(26,35,126)';     // Air Void (nominal -2.67)
+    if (val <= -1.635) return 'rgb(2,136,209)';    // Water Void (nominal -1.67)
+    if (val <= -0.855) return 'rgb(141,110,99)';   // Coal / Soft Clay
+    if (val <= -0.04) return 'rgb(224,194,159)';   // Sediments / Waste
+    if (val < 0.04) {
       return isDarkTheme() ? 'rgb(30,41,59)' : 'rgb(241,245,249)'; // Neutral Host Background
     }
-    if (val < 0.78) return 'rgb(46,125,50)';       // Mafic / Ultramafic
+    if (val <= 0.775) return 'rgb(46,125,50)';     // Mafic / Ultramafic
     return 'rgb(216,67,21)';                       // High-Grade Ore
   }
 
@@ -2719,6 +2834,15 @@ __DATA_SCRIPTS_HTML__
 
   // --- Shared WebGL2 3D Volume Raycaster (equal synchronized transform for Truth, Pred, Diff) ---
   let gl3d = null;
+  let isDragging3d = false;
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
   function parseHexRgb(hex) {
     const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
@@ -2737,7 +2861,12 @@ __DATA_SCRIPTS_HTML__
 
   function decodeVol3dRleCached(key, b64, nx, ny, nz) {
     if (!b64) return null;
-    if (vol3dCache.has(key)) return vol3dCache.get(key);
+    if (vol3dCache.has(key)) {
+      const hit = vol3dCache.get(key);
+      vol3dCache.delete(key);
+      vol3dCache.set(key, hit);
+      return hit;
+    }
     const total = nx * ny * nz;
     const raw = decodeBase64ToBytes(b64);
     const out = new Uint8Array(total);
@@ -2745,6 +2874,7 @@ __DATA_SCRIPTS_HTML__
     while (p < raw.length && idx < total) {
       const v = raw[p++];
       if (v === 0) {
+        if (p >= raw.length) break;
         const run = raw[p++];
         const end = Math.min(total, idx + run);
         out.fill(128, idx, end);
@@ -2755,8 +2885,10 @@ __DATA_SCRIPTS_HTML__
     }
     if (idx < total) out.fill(128, idx, total);
     if (vol3dCache.size > 96) {
+      const bestEp = (window.VOL3D_INDEX && window.VOL3D_INDEX.best != null) ? window.VOL3D_INDEX.best : window.VOL3D_BEST_EPOCH;
+      const bestPfx = bestEp != null ? `pred:${bestEp}:` : null;
       for (const k of vol3dCache.keys()) {
-        if (!k.startsWith('truth:')) {
+        if (!k.startsWith('truth:') && (!bestPfx || !k.startsWith(bestPfx))) {
           vol3dCache.delete(k);
           if (vol3dCache.size <= 72) break;
         }
@@ -2764,68 +2896,6 @@ __DATA_SCRIPTS_HTML__
     }
     vol3dCache.set(key, out);
     return out;
-  }
-
-  function buildTerrainContourSegments(u16Arr, minB, maxB, nx, ny) {
-    const minF = minB / 65535.0;
-    const maxF = maxB / 65535.0;
-    const spanF = maxF - minF;
-    if (spanF <= 0.005) return new Float32Array(0);
-
-    const elev = new Float32Array(nx * ny);
-    for (let i = 0; i < nx * ny; ++i) {
-      elev[i] = (maxF - u16Arr[i] / 65535.0) / spanF;
-    }
-
-    const MS_TABLE = [
-      [], [3, 0], [0, 1], [3, 1], [1, 2], [3, 0, 1, 2], [0, 2], [3, 2],
-      [3, 2], [0, 2], [0, 1, 2, 3], [1, 2], [3, 1], [0, 1], [3, 0], []
-    ];
-    const levels = [0.2, 0.4, 0.6, 0.8];
-    const segs = [];
-
-    function edgePt(edge, ix, iy, v0, v1, v2, v3, lvl, wz) {
-      let fx = ix, fy = iy, t = 0.5;
-      if (edge === 0) {
-        t = (lvl - v0) / (v1 - v0 || 1e-6);
-        fx = ix + t; fy = iy;
-      } else if (edge === 1) {
-        t = (lvl - v1) / (v2 - v1 || 1e-6);
-        fx = ix + 1; fy = iy + t;
-      } else if (edge === 2) {
-        t = (lvl - v3) / (v2 - v3 || 1e-6);
-        fx = ix + t; fy = iy + 1;
-      } else {
-        t = (lvl - v0) / (v3 - v0 || 1e-6);
-        fx = ix; fy = iy + t;
-      }
-      const wx = ((fx + 0.5) / nx) * 2.0 - 1.0;
-      const wy = ((fy + 0.5) / ny) * 2.0 - 1.0;
-      return [wx, wy, wz];
-    }
-
-    for (const lvl of levels) {
-      const depthF = maxF - lvl * spanF;
-      const wz = 0.5 - depthF;
-      for (let iy = 0; iy < ny - 1; ++iy) {
-        const row = iy * nx;
-        for (let ix = 0; ix < nx - 1; ++ix) {
-          const v0 = elev[row + ix];
-          const v1 = elev[row + ix + 1];
-          const v2 = elev[row + nx + ix + 1];
-          const v3 = elev[row + nx + ix];
-          const mask = (v0 >= lvl ? 1 : 0) | (v1 >= lvl ? 2 : 0) | (v2 >= lvl ? 4 : 0) | (v3 >= lvl ? 8 : 0);
-          const edges = MS_TABLE[mask];
-          if (!edges.length) continue;
-          for (let k = 0; k < edges.length; k += 2) {
-            const pA = edgePt(edges[k], ix, iy, v0, v1, v2, v3, lvl, wz);
-            const pB = edgePt(edges[k + 1], ix, iy, v0, v1, v2, v3, lvl, wz);
-            segs.push(pA[0], pA[1], pA[2], pB[0], pB[1], pB[2]);
-          }
-        }
-      }
-    }
-    return new Float32Array(segs);
   }
 
   function decodeTerrainDepthMCached(sampleIdx, b64, nx, ny, depthTotalM) {
@@ -2943,6 +3013,7 @@ __DATA_SCRIPTS_HTML__
     const clamped = Math.max(0, Math.min(maxIdx, idx));
     if (st.axis === 'sn') st.sn = clamped;
     else st.ew = clamped;
+    hoverCell = null;
     updateMetaDisplay();
     renderCurrentVoxelData();
     renderProfileCanvas();
@@ -2958,6 +3029,7 @@ __DATA_SCRIPTS_HTML__
     const st = getSampleSlice2dState(sampleIdx);
     if (st.axis === 'sn') st.sn = st.defaultSn;
     else st.ew = st.defaultEw;
+    hoverCell = null;
     updateMetaDisplay();
     renderCurrentVoxelData();
     renderProfileCanvas();
@@ -3057,7 +3129,7 @@ __DATA_SCRIPTS_HTML__
       const tBytes = decodeVol3dRleCached(`truth:${sampleIdx}`, vs.truth_b64, nx, ny, nz);
       const truthSlice = extractVol3dSlice2d(tBytes, nx, ny, nz, vmax, axis, sliceIdx);
 
-      const ep = (entry && entry.epoch) || (currentIndex + 1);
+      const ep = (entry && entry.epoch != null) ? entry.epoch : (currentIndex + 1);
       const ep3dKey = resolveVol3dEpoch(ep);
       const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
       const pB64 = (ep3d && Array.isArray(ep3d.pred_b64)) ? ep3d.pred_b64[sampleIdx] : null;
@@ -3111,7 +3183,7 @@ __DATA_SCRIPTS_HTML__
     const iyFixed = (sm && sm.iy != null) ? sm.iy : Math.floor(ny / 2);
     let predProfile = (sm && Array.isArray(sm.pred_profile)) ? sm.pred_profile : [];
     if (!predProfile.length && vs) {
-      const ep = (entry && entry.epoch) || (currentIndex + 1);
+      const ep = (entry && entry.epoch != null) ? entry.epoch : (currentIndex + 1);
       const ep3dKey = resolveVol3dEpoch(ep);
       const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
       const pfB64 = (ep3d && Array.isArray(ep3d.pred_field_b64)) ? ep3d.pred_field_b64[sampleIdx] : null;
@@ -3141,33 +3213,35 @@ __DATA_SCRIPTS_HTML__
     };
   }
 
-  function decodeTerrainU16ToU8Cached(sampleIdx, b64, nx, ny) {
+  function decodeTerrainU16ToF32Cached(sampleIdx, b64, nx, ny) {
     if (!b64) return null;
     const key = `${sampleIdx}:${nx}x${ny}`;
     if (terr3dCache.has(key)) return terr3dCache.get(key);
     const raw = decodeBase64ToBytes(b64);
     const n = nx * ny;
-    const out = new Uint8Array(n);
-    const u16Arr = new Uint16Array(n);
+    const out = new Float32Array(n);
     let minB = 65535, maxB = 0;
     for (let i = 0; i < n && (i * 2 + 1) < raw.length; ++i) {
       const u16 = raw[i * 2] | (raw[i * 2 + 1] << 8);
-      u16Arr[i] = u16;
-      out[i] = Math.round((u16 / 65535.0) * 255.0);
+      out[i] = u16 / 65535.0;
       if (u16 < minB) minB = u16;
       if (u16 > maxB) maxB = u16;
     }
     terr3dRanges.set(out, [minB / 65535.0, maxB / 65535.0]);
-    terr3dContours.set(out, buildTerrainContourSegments(u16Arr, minB, maxB, nx, ny));
     terr3dCache.set(key, out);
     return out;
   }
 
   function decodeFieldI16Cached(key, b64, nx, ny, vmax) {
     if (!b64) return null;
-    const scale = Math.max(1e-4, Number(vmax) || 1.0);
+    const scale = Math.max(1e-6, Number(vmax) || 1.0);
     const cacheKey = `${key}:${nx}x${ny}:${scale}`;
-    if (field3dCache.has(cacheKey)) return field3dCache.get(cacheKey);
+    if (field3dCache.has(cacheKey)) {
+      const hit = field3dCache.get(cacheKey);
+      field3dCache.delete(cacheKey);
+      field3dCache.set(cacheKey, hit);
+      return hit;
+    }
     const raw = decodeBase64ToBytes(b64);
     const n = nx * ny;
     const arr = new Float32Array(n);
@@ -3184,6 +3258,14 @@ __DATA_SCRIPTS_HTML__
     }
     if (!isFinite(minV)) { minV = 0.0; maxV = 0.0; }
     const obj = { data: arr, min: minV, max: maxV, vmax: Math.max(1e-4, absMax || scale) };
+    if (field3dCache.size > 96) {
+      for (const k of field3dCache.keys()) {
+        if (!k.startsWith('obs:')) {
+          field3dCache.delete(k);
+          if (field3dCache.size <= 72) break;
+        }
+      }
+    }
     field3dCache.set(cacheKey, obj);
     return obj;
   }
@@ -3201,8 +3283,17 @@ __DATA_SCRIPTS_HTML__
     } else {
       return null;
     }
-    const fullKey = `${texKey}:${nx}x${ny}:${obsObj ? obsObj.vmax : 0}:${invObj ? invObj.vmax : 0}`;
-    if (field3dTexCache.has(fullKey)) return field3dTexCache.get(fullKey);
+    const minRef = (mode !== 'diff' && obsObj && invObj) ? Math.min(obsObj.min, invObj.min) : (srcObj ? srcObj.min : 0);
+    const maxRef = (mode !== 'diff' && obsObj && invObj) ? Math.max(obsObj.max, invObj.max) : (srcObj ? srcObj.max : 0);
+    const fullKey = mode === 'diff'
+      ? `${texKey}:${nx}x${ny}:${obsObj.vmax}:${invObj.vmax}`
+      : `${texKey}:${nx}x${ny}:${minRef.toFixed(4)}:${maxRef.toFixed(4)}`;
+    if (field3dTexCache.has(fullKey)) {
+      const hit = field3dTexCache.get(fullKey);
+      field3dTexCache.delete(fullKey);
+      field3dTexCache.set(fullKey, hit);
+      return hit;
+    }
     const n = nx * ny;
     const out = new Uint8Array(n);
     let res;
@@ -3223,14 +3314,18 @@ __DATA_SCRIPTS_HTML__
       res = { bytes: out, min: -scale, max: scale, vmax: scale, mode: 2 };
     } else {
       const srcA = srcObj.data;
-      const minV = (obsObj && invObj) ? Math.min(obsObj.min, invObj.min) : srcObj.min;
-      const maxV = (obsObj && invObj) ? Math.max(obsObj.max, invObj.max) : srcObj.max;
+      const minV = minRef;
+      const maxV = maxRef;
       const span = maxV - minV;
       for (let i = 0; i < n; ++i) {
         const t = span > 1e-6 ? Math.max(0.0, Math.min(1.0, (srcA[i] - minV) / span)) : 0.5;
         out[i] = Math.max(0, Math.min(255, Math.round(t * 255.0)));
       }
       res = { bytes: out, min: minV, max: maxV, vmax: Math.max(1e-4, Math.abs(minV), Math.abs(maxV)), mode: 1 };
+    }
+    if (field3dTexCache.size > 96) {
+      const firstKey = field3dTexCache.keys().next().value;
+      if (firstKey !== undefined) field3dTexCache.delete(firstKey);
     }
     field3dTexCache.set(fullKey, res);
     return res;
@@ -3255,12 +3350,27 @@ __DATA_SCRIPTS_HTML__
   }
 
   function initWebGL3D() {
-    if (gl3d) return gl3d;
+    if (gl3d) {
+      if (gl3d.unavailable) return gl3d;
+      if (gl3d.gl && !gl3d.gl.isContextLost()) return gl3d;
+      gl3d = null;
+    }
     const offCanvas = document.createElement('canvas');
     offCanvas.width = 640;
     offCanvas.height = 360;
     const gl = offCanvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
-    if (!gl) return { unavailable: true };
+    if (!gl) {
+      gl3d = { unavailable: true };
+      return gl3d;
+    }
+    offCanvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      gl3d = null;
+    }, false);
+    offCanvas.addEventListener('webglcontextrestored', () => {
+      gl3d = null;
+      if (renderMode === '3d') scheduleVol3dRender();
+    }, false);
 
     const vsSrc = `#version 300 es
 layout(location = 0) in vec2 aPos;
@@ -3323,6 +3433,11 @@ float readVal(vec3 uvw) {
   return clamp(a * (uVmaxA / max(1e-4, uVmaxDisplay)), -1.0, 1.0);
 }
 
+float readPhys(vec3 uvw) {
+  float a = (texture(uVol, uvw).r * 255.0 - 128.0) / 127.0;
+  return a * uVmaxA;
+}
+
 vec3 coolwarmColor(float u) {
   vec3 zeroC = vec3(245.0 / 255.0);
   if (u < 0.0) {
@@ -3350,12 +3465,12 @@ vec3 diffVolColor(float u) {
 }
 
 vec3 lithologyColor(float valPhys) {
-  if (valPhys <= -2.10) return vec3(26.0 / 255.0, 35.0 / 255.0, 126.0 / 255.0);   // Air Void (Navy)
-  if (valPhys <= -1.60) return vec3(2.0 / 255.0, 136.0 / 255.0, 209.0 / 255.0);   // Water Void (Cyan)
-  if (valPhys <= -0.82) return vec3(141.0 / 255.0, 110.0 / 255.0, 99.0 / 255.0);  // Coal / Soft Clay
-  if (valPhys <= -0.05) return vec3(224.0 / 255.0, 194.0 / 255.0, 159.0 / 255.0); // Sediments / Waste
-  if (valPhys < 0.10) return vec3(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0);  // Host Background
-  if (valPhys < 0.78) return vec3(46.0 / 255.0, 125.0 / 255.0, 50.0 / 255.0);     // Mafic Intrusion
+  if (valPhys <= -2.17) return vec3(26.0 / 255.0, 35.0 / 255.0, 126.0 / 255.0);   // Air Void (Navy)
+  if (valPhys <= -1.635) return vec3(2.0 / 255.0, 136.0 / 255.0, 209.0 / 255.0);  // Water Void (Cyan)
+  if (valPhys <= -0.855) return vec3(141.0 / 255.0, 110.0 / 255.0, 99.0 / 255.0); // Coal / Soft Clay
+  if (valPhys <= -0.04) return vec3(224.0 / 255.0, 194.0 / 255.0, 159.0 / 255.0); // Sediments / Waste
+  if (valPhys < 0.04) return vec3(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0);   // Host Background
+  if (valPhys <= 0.775) return vec3(46.0 / 255.0, 125.0 / 255.0, 50.0 / 255.0);   // Mafic Intrusion
   return vec3(216.0 / 255.0, 67.0 / 255.0, 21.0 / 255.0);                          // High-Grade Ore
 }
 
@@ -3446,6 +3561,17 @@ vec4 shadeTerrainHit(vec3 ro, vec3 rd, float tHit) {
   vec3 baseCol = topoColor(elev);
   vec3 litCol = baseCol * (0.50 + 0.60 * diff) + vec3(spec);
   float alphaT = clamp(0.32 + 0.14 * rim, 0.30, 0.50);
+  // Depth-occluded analytical elevation isolines (0.2, 0.4, 0.6, 0.8) without non-uniform fwidth()
+  if (span > 0.005 && elev > 0.06 && elev < 0.94) {
+    float cPhase = elev * 5.0;
+    float cDist = abs(fract(cPhase + 0.5) - 0.5);
+    float slopeXy = length(vec2(dzdx, dzdy));
+    float pxWorld = (tHit * uTanHalfFov * 2.0 / 360.0) / max(0.20, abs(dot(nTerr, rd)));
+    float dc = max(0.014, 5.0 * (slopeXy / span) * pxWorld);
+    float cMask = 1.0 - smoothstep(dc * 0.45, dc * 1.15, cDist);
+    litCol = mix(litCol, vec3(0.07, 0.10, 0.16), cMask * 0.44);
+    alphaT = min(0.62, alphaT + cMask * 0.10);
+  }
   return vec4(clamp(litCol, 0.0, 1.0), alphaT);
 }
 
@@ -3494,7 +3620,7 @@ void main() {
   vec3 frontP = ro + rd * tStart;
   float frontEdge = (tNear > 0.0) ? boxEdgeFactor(frontP) * 0.65 : 0.0;
 
-  // Optional active Y-slice plane intersection
+  // Optional active Y-slice plane intersection (clipped against air above terrain)
   float tSlice = -1.0;
   float sliceEdgeAlpha = 0.0;
   if (uShowSlice == 1 && abs(rd.y) > 1e-5) {
@@ -3502,10 +3628,14 @@ void main() {
     if (ts >= tStart && ts <= tEnd) {
       vec3 ps = ro + rd * ts;
       if (abs(ps.x) <= 1.001 && abs(ps.z) <= 0.501) {
-        float b = min(1.0 - abs(ps.x), (0.5 - abs(ps.z)) * 2.0);
-        if (b < 0.028) {
-          tSlice = ts;
-          sliceEdgeAlpha = (1.0 - smoothstep(0.010, 0.028, b)) * 0.78;
+        vec3 uvwS = worldToTex(ps);
+        float terrS = (uShowTerrain == 1) ? texture(uTerrain, uvwS.xy).r : 0.0;
+        if (uShowTerrain == 0 || uvwS.z >= terrS - 0.004) {
+          float b = min(1.0 - abs(ps.x), (0.5 - abs(ps.z)) * 2.0);
+          if (b < 0.028) {
+            tSlice = ts;
+            sliceEdgeAlpha = (1.0 - smoothstep(0.010, 0.028, b)) * 0.78;
+          }
         }
       }
     }
@@ -3518,24 +3648,33 @@ void main() {
   float tPrev = tStart;
   vec3 uvwStart = worldToTex(ro + rd * tStart);
   float prevAirDiff = uvwStart.z - texture(uTerrain, uvwStart.xy).r;
-  bool terrainHit = false;
+  int terrainHits = 0;
+  float tTerrFirst = -1.0;
+  vec4 terrSurfFirst = vec4(0.0);
   if (uShowTerrain == 1 && tNear > 0.0 && abs(uvwStart.z) < 0.008 && abs(prevAirDiff) <= 0.015) {
-    terrainHit = true;
+    terrainHits = 1;
     vec4 tSurf = shadeTerrainHit(ro, rd, tStart);
-    float aT = tSurf.a * (1.0 - accumAlpha);
-    accumCol += tSurf.rgb * aT;
-    accumAlpha += aT;
+    if (uIsMip == 1) {
+      tTerrFirst = tStart;
+      terrSurfFirst = tSurf;
+    } else {
+      float aT = tSurf.a * (1.0 - accumAlpha);
+      accumCol += tSurf.rgb * aT;
+      accumAlpha += aT;
+    }
   }
   vec3 lightDir = normalize(uCamFwd * -0.65 + uCamUp * 0.55 + uCamRight * 0.35);
 
   float mipMaxAbs = 0.0;
   float mipVal = 0.0;
+  float mipPhys = 0.0;
+  float tMip = -1.0;
 
   for (int i = 0; i < 160; ++i) {
     if (i >= nSteps) break;
     float t = tStart + (float(i) + jitter) * dt;
 
-    if (!sliceDrawn && tSlice >= 0.0 && t >= tSlice) {
+    if (uIsMip == 0 && !sliceDrawn && tSlice >= 0.0 && t >= tSlice) {
       float aS = sliceEdgeAlpha * (1.0 - accumAlpha);
       accumCol += uAccentColor * aS;
       accumAlpha += aS;
@@ -3547,31 +3686,36 @@ void main() {
     float terrW = texture(uTerrain, uvw.xy).r;
     float airDiff = uvw.z - terrW;
 
-    if (uShowTerrain == 1 && !terrainHit) {
-      bool crossed = (prevAirDiff < 0.0 && airDiff >= 0.0) || (prevAirDiff > 0.0 && airDiff <= 0.0);
-      if (crossed) {
-        float tHit = t;
-        if (crossed) {
-          float lo = tPrev, hi = t;
-          float fLo = prevAirDiff;
-          for (int b = 0; b < 4; ++b) {
-            float mid = 0.5 * (lo + hi);
-            vec3 uvwM = worldToTex(ro + rd * mid);
-            float fM = uvwM.z - texture(uTerrain, uvwM.xy).r;
-            if ((fLo < 0.0 && fM < 0.0) || (fLo > 0.0 && fM > 0.0)) {
-              lo = mid;
-              fLo = fM;
-            } else {
-              hi = mid;
-            }
+    if (uShowTerrain == 1 && terrainHits < 2) {
+      bool airToGround = (prevAirDiff < 0.0 && airDiff >= 0.0);
+      bool groundToAir = (terrainHits == 0 && prevAirDiff > 0.0 && airDiff <= 0.0);
+      if (airToGround || groundToAir) {
+        float lo = tPrev, hi = t;
+        float fLo = prevAirDiff;
+        for (int b = 0; b < 4; ++b) {
+          float mid = 0.5 * (lo + hi);
+          vec3 uvwM = worldToTex(ro + rd * mid);
+          float fM = uvwM.z - texture(uTerrain, uvwM.xy).r;
+          if ((fLo < 0.0 && fM < 0.0) || (fLo > 0.0 && fM > 0.0)) {
+            lo = mid;
+            fLo = fM;
+          } else {
+            hi = mid;
           }
-          tHit = 0.5 * (lo + hi);
         }
-        terrainHit = true;
+        float tHit = 0.5 * (lo + hi);
+        terrainHits += 1;
         vec4 tSurf = shadeTerrainHit(ro, rd, tHit);
-        float aT = tSurf.a * (1.0 - accumAlpha);
-        accumCol += tSurf.rgb * aT;
-        accumAlpha += aT;
+        if (uIsMip == 1) {
+          if (tTerrFirst < 0.0) {
+            tTerrFirst = tHit;
+            terrSurfFirst = tSurf;
+          }
+        } else {
+          float aT = tSurf.a * (1.0 - accumAlpha);
+          accumCol += tSurf.rgb * aT;
+          accumAlpha += aT;
+        }
       }
     }
     tPrev = t;
@@ -3588,11 +3732,15 @@ void main() {
       if (av > mipMaxAbs) {
         mipMaxAbs = av;
         mipVal = val;
+        mipPhys = (uColormapMode == 1 && uIsDiff == 0) ? readPhys(uvw) : (val * uVmaxDisplay);
+        tMip = t;
       }
       continue;
     }
 
     if (av <= uThresh) continue;
+    float valPhys = (uColormapMode == 1 && uIsDiff == 0) ? readPhys(uvw) : (val * uVmaxDisplay);
+    if (uColormapMode == 1 && uIsDiff == 0 && abs(valPhys) < 0.04) continue;
     float normS = clamp((av - uThresh) / max(0.05, 1.0 - uThresh), 0.0, 1.0);
     float baseA = clamp(pow(normS, 1.15) * uOpacity * 0.48, 0.0, 0.96);
     float stepA = 1.0 - pow(1.0 - baseA, dt * 34.0);
@@ -3600,7 +3748,7 @@ void main() {
     vec3 col = (uIsDiff == 2)
       ? diffVolColor(val)
       : ((uColormapMode == 1 && uIsDiff == 0)
-        ? lithologyColor(val * uVmaxDisplay)
+        ? lithologyColor(valPhys)
         : coolwarmColor(val));
     // Gradient shading along |val|
     float gx = abs(readVal(uvw + vec3(uTexelStep.x, 0.0, 0.0))) - abs(readVal(uvw - vec3(uTexelStep.x, 0.0, 0.0)));
@@ -3621,26 +3769,7 @@ void main() {
     if (accumAlpha > 0.985) break;
   }
 
-  if (uIsMip == 1 && mipMaxAbs > uThresh) {
-    float sM = clamp((mipMaxAbs - uThresh) / max(0.05, 1.0 - uThresh), 0.0, 1.0);
-    float aM = clamp(pow(sM, 0.85) * min(1.0, uOpacity * 0.85), 0.0, 0.98);
-    float wM = aM * (1.0 - accumAlpha);
-    vec3 cM = (uIsDiff == 2)
-      ? diffVolColor(mipVal)
-      : ((uColormapMode == 1 && uIsDiff == 0)
-        ? lithologyColor(mipVal * uVmaxDisplay)
-        : coolwarmColor(mipVal));
-    accumCol += cM * wM;
-    accumAlpha += wM;
-  }
-
-  if (!sliceDrawn && tSlice >= 0.0) {
-    float aS = sliceEdgeAlpha * (1.0 - accumAlpha);
-    accumCol += uAccentColor * aS;
-    accumAlpha += aS;
-  }
-
-  if (uShowTerrain == 1 && !terrainHit && accumAlpha <= 0.985) {
+  if (uShowTerrain == 1 && terrainHits == 0 && accumAlpha <= 0.985) {
     vec3 pEnd = ro + rd * tEnd;
     vec3 uvwEnd = worldToTex(pEnd);
     float endDiff = uvwEnd.z - texture(uTerrain, uvwEnd.xy).r;
@@ -3662,12 +3791,49 @@ void main() {
         }
         tHit = 0.5 * (lo + hi);
       }
-      terrainHit = true;
+      terrainHits = 1;
       vec4 tSurf = shadeTerrainHit(ro, rd, tHit);
-      float aT = tSurf.a * (1.0 - accumAlpha);
-      accumCol += tSurf.rgb * aT;
-      accumAlpha += aT;
+      if (uIsMip == 1) {
+        tTerrFirst = tHit;
+        terrSurfFirst = tSurf;
+      } else {
+        float aT = tSurf.a * (1.0 - accumAlpha);
+        accumCol += tSurf.rgb * aT;
+        accumAlpha += aT;
+      }
     }
+  }
+
+  if (uIsMip == 1) {
+    // Depth-ordered front-to-back compositing of MIP peak, terrain surface, and Y-slice frame
+    float t0 = (mipMaxAbs > uThresh && !(uColormapMode == 1 && uIsDiff == 0 && abs(mipPhys) < 0.04)) ? tMip : 1e9;
+    float sM = clamp((mipMaxAbs - uThresh) / max(0.05, 1.0 - uThresh), 0.0, 1.0);
+    float aM = clamp(pow(sM, 0.85) * min(1.0, uOpacity * 0.85), 0.0, 0.98);
+    vec3 cM = (uIsDiff == 2)
+      ? diffVolColor(mipVal)
+      : ((uColormapMode == 1 && uIsDiff == 0)
+        ? lithologyColor(mipPhys)
+        : coolwarmColor(mipVal));
+    vec4 lay0 = vec4(cM, t0 < 1e8 ? aM : 0.0);
+
+    float t1 = (tTerrFirst >= 0.0) ? tTerrFirst : 1e9;
+    vec4 lay1 = (t1 < 1e8) ? terrSurfFirst : vec4(0.0);
+
+    float t2 = (tSlice >= 0.0) ? tSlice : 1e9;
+    vec4 lay2 = (t2 < 1e8) ? vec4(uAccentColor, sliceEdgeAlpha) : vec4(0.0);
+
+    // 3-element sorting network by front-to-back ray distance
+    if (t0 > t1) { float tt = t0; t0 = t1; t1 = tt; vec4 tl = lay0; lay0 = lay1; lay1 = tl; }
+    if (t1 > t2) { float tt = t1; t1 = t2; t2 = tt; vec4 tl = lay1; lay1 = lay2; lay2 = tl; }
+    if (t0 > t1) { float tt = t0; t0 = t1; t1 = tt; vec4 tl = lay0; lay0 = lay1; lay1 = tl; }
+
+    if (lay0.a > 0.0) { float w0 = lay0.a * (1.0 - accumAlpha); accumCol += lay0.rgb * w0; accumAlpha += w0; }
+    if (lay1.a > 0.0) { float w1 = lay1.a * (1.0 - accumAlpha); accumCol += lay1.rgb * w1; accumAlpha += w1; }
+    if (lay2.a > 0.0) { float w2 = lay2.a * (1.0 - accumAlpha); accumCol += lay2.rgb * w2; accumAlpha += w2; }
+  } else if (!sliceDrawn && tSlice >= 0.0) {
+    float aS = sliceEdgeAlpha * (1.0 - accumAlpha);
+    accumCol += uAccentColor * aS;
+    accumAlpha += aS;
   }
 
   vec3 finalRgb = accumCol + bgBase * max(0.0, 1.0 - accumAlpha);
@@ -3689,15 +3855,24 @@ void main() {
 
     const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
     const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return { unavailable: true };
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      gl3d = { unavailable: true };
+      return gl3d;
+    }
 
     const prog = gl.createProgram();
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       console.error('WebGL2 link error:', gl.getProgramInfoLog(prog));
-      return { unavailable: true };
+      gl.deleteProgram(prog);
+      gl3d = { unavailable: true };
+      return gl3d;
     }
 
     const vao = gl.createVertexArray();
@@ -3719,19 +3894,23 @@ void main() {
       return t;
     }
 
-    const texTerrain = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texTerrain);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    function makeTex2D() {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    }
 
-    const texField = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texField);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // 1x1 dummy textures so unused samplers remain texture-complete
+    const dummy3D = makeTex3D();
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([128]));
+    const dummy2DR8 = makeTex2D();
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+    const dummy2DF16 = makeTex2D();
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, 1, 1, 0, gl.RED, gl.FLOAT, new Float32Array([0]));
 
     const locs = {};
     [
@@ -3747,15 +3926,14 @@ void main() {
       prog,
       vao,
       locs,
-      texVolA: makeTex3D(),
-      texVolB: makeTex3D(),
-      texTerrain,
-      texField,
-      lastRefA: null,
-      lastRefB: null,
-      lastRefTerr: null,
-      lastRefField: null,
-      lastDims: '',
+      makeTex3D,
+      makeTex2D,
+      dummy3D,
+      dummy2DR8,
+      dummy2DF16,
+      volTexPool: new Map(),
+      terrTexPool: new Map(),
+      fieldTexPool: new Map(),
       unavailable: false,
     };
     return gl3d;
@@ -3789,7 +3967,68 @@ void main() {
     ctx.restore();
   }
 
-  function drawVolume3D(targetCanvas, volABytes, volBBytes, terrBytes, nx, ny, nz, vmaxA, vmaxB, vmaxDisp, iySlice, isDiff, steps, showTriad, fieldSurf) {
+  function bindPooledTex3D(r, unit, bytes, nx, ny, nz) {
+    const gl = r.gl;
+    gl.activeTexture(unit);
+    if (!bytes) {
+      gl.bindTexture(gl.TEXTURE_3D, r.dummy3D);
+      return;
+    }
+    const dims = `${nx}x${ny}x${nz}`;
+    const pool = r.volTexPool;
+    const hit = pool.get(bytes);
+    if (hit && hit.dims === dims) {
+      pool.delete(bytes);
+      pool.set(bytes, hit);
+      gl.bindTexture(gl.TEXTURE_3D, hit.tex);
+      return;
+    }
+    if (hit) gl.deleteTexture(hit.tex);
+    const tex = r.makeTex3D();
+    gl.bindTexture(gl.TEXTURE_3D, tex);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, nx, ny, nz, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
+    pool.set(bytes, { tex, dims });
+    while (pool.size > 40) {
+      const oldestKey = pool.keys().next().value;
+      const old = pool.get(oldestKey);
+      if (old) gl.deleteTexture(old.tex);
+      pool.delete(oldestKey);
+    }
+  }
+
+  function bindPooledTex2D(r, pool, maxSize, unit, data, nx, ny, isFloat16) {
+    const gl = r.gl;
+    gl.activeTexture(unit);
+    if (!data) {
+      gl.bindTexture(gl.TEXTURE_2D, isFloat16 ? r.dummy2DF16 : r.dummy2DR8);
+      return;
+    }
+    const dims = `${nx}x${ny}`;
+    const hit = pool.get(data);
+    if (hit && hit.dims === dims) {
+      pool.delete(data);
+      pool.set(data, hit);
+      gl.bindTexture(gl.TEXTURE_2D, hit.tex);
+      return;
+    }
+    if (hit) gl.deleteTexture(hit.tex);
+    const tex = r.makeTex2D();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (isFloat16) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, nx, ny, 0, gl.RED, gl.FLOAT, data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, nx, ny, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+    }
+    pool.set(data, { tex, dims });
+    while (pool.size > maxSize) {
+      const oldestKey = pool.keys().next().value;
+      const old = pool.get(oldestKey);
+      if (old) gl.deleteTexture(old.tex);
+      pool.delete(oldestKey);
+    }
+  }
+
+  function drawVolume3D(targetCanvas, volABytes, volBBytes, terrData, nx, ny, nz, vmaxA, vmaxB, vmaxDisp, iySlice, isDiff, steps, showTriad, fieldSurf) {
     const fieldBytes = fieldSurf ? (fieldSurf.bytes || fieldSurf) : null;
     const surfaceMode = fieldBytes ? ((fieldSurf && fieldSurf.mode) || 1) : 0;
     const r = initWebGL3D();
@@ -3809,57 +4048,18 @@ void main() {
     gl.bindVertexArray(r.vao);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
-    const dimsKey = `${nx}x${ny}x${nz}`;
-    const dimChanged = r.lastDims !== dimsKey;
-    r.lastDims = dimsKey;
-
-    if (volABytes && (dimChanged || r.lastRefA !== volABytes)) {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_3D, r.texVolA);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, nx, ny, nz, 0, gl.RED, gl.UNSIGNED_BYTE, volABytes);
-      r.lastRefA = volABytes;
-    } else {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_3D, r.texVolA);
-    }
-
     const diffMode = (typeof isDiff === 'number') ? isDiff : (isDiff ? 1 : 0);
-    if (diffMode >= 1 && volBBytes && (dimChanged || r.lastRefB !== volBBytes)) {
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_3D, r.texVolB);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, nx, ny, nz, 0, gl.RED, gl.UNSIGNED_BYTE, volBBytes);
-      r.lastRefB = volBBytes;
-    } else {
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_3D, r.texVolB);
-    }
-
-    if (terrBytes && (dimChanged || r.lastRefTerr !== terrBytes)) {
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, r.texTerrain);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, nx, ny, 0, gl.RED, gl.UNSIGNED_BYTE, terrBytes);
-      r.lastRefTerr = terrBytes;
-    } else {
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, r.texTerrain);
-    }
-
-    if (fieldBytes && (dimChanged || r.lastRefField !== fieldBytes)) {
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, r.texField);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, nx, ny, 0, gl.RED, gl.UNSIGNED_BYTE, fieldBytes);
-      r.lastRefField = fieldBytes;
-    } else {
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, r.texField);
-    }
+    bindPooledTex3D(r, gl.TEXTURE0, volABytes, nx, ny, nz);
+    bindPooledTex3D(r, gl.TEXTURE1, diffMode >= 1 ? volBBytes : null, nx, ny, nz);
+    bindPooledTex2D(r, r.terrTexPool, 24, gl.TEXTURE2, terrData, nx, ny, true);
+    bindPooledTex2D(r, r.fieldTexPool, 36, gl.TEXTURE3, fieldBytes, nx, ny, false);
 
     const basis = getCamBasis();
     const pal = getThemePalette();
     const bgRgb = parseHexRgb(pal.surfaceBg);
     const boxRgb = isDarkTheme() ? [0.58, 0.64, 0.74] : [0.28, 0.34, 0.44];
     const accRgb = parseHexRgb(pal.accent);
-    const terrRange = (terrBytes && terr3dRanges.get(terrBytes)) || [0.0, 0.25];
+    const terrRange = (terrData && terr3dRanges.get(terrData)) || [0.0, 0.25];
 
     const L = r.locs;
     gl.uniform1i(L.uVol, 0);
@@ -3882,10 +4082,10 @@ void main() {
     gl.uniform1f(L.uVmaxDisplay, vmaxDisp);
     gl.uniform1f(L.uThresh, vol3dOpts.thresh);
     gl.uniform1f(L.uOpacity, vol3dOpts.opacity);
-    gl.uniform1f(L.uSliceY, ((iySlice || 0) / Math.max(1, ny - 1)) * 2.0 - 1.0);
+    gl.uniform1f(L.uSliceY, (((iySlice || 0) + 0.5) / Math.max(1, ny)) * 2.0 - 1.0);
     gl.uniform1i(L.uIsDiff, diffMode);
     gl.uniform1i(L.uIsMip, vol3dOpts.style === 'mip' ? 1 : 0);
-    gl.uniform1i(L.uShowTerrain, (vol3dOpts.showTerrain && terrBytes) ? 1 : 0);
+    gl.uniform1i(L.uShowTerrain, (vol3dOpts.showTerrain && terrData) ? 1 : 0);
     gl.uniform1i(L.uShowSlice, vol3dOpts.showSlice ? 1 : 0);
     gl.uniform1i(L.uSurfaceMode, surfaceMode);
     gl.uniform1i(L.uColormapMode, colormapMode === 'lithology' ? 1 : 0);
@@ -3896,37 +4096,6 @@ void main() {
     const ctx = targetCanvas.getContext('2d');
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(r.canvas, 0, 0, w, h);
-    if (vol3dOpts.showTerrain && terrBytes && !fieldBytes) {
-      const segs = terr3dContours.get(terrBytes);
-      if (segs && segs.length >= 6) {
-        const tanFov = Math.tan((36.0 * Math.PI / 180.0) * 0.5);
-        const aspect = w / Math.max(1, h);
-        const cp = basis.camPos, cr = basis.camRight, cu = basis.camUp, cf = basis.camFwd;
-        ctx.save();
-        ctx.strokeStyle = isDarkTheme() ? 'rgba(241, 245, 249, 0.34)' : 'rgba(15, 23, 42, 0.36)';
-        ctx.lineWidth = showTriad ? 0.9 : 0.6;
-        ctx.beginPath();
-        for (let i = 0; i < segs.length; i += 6) {
-          const ax = segs[i] - cp[0], ay = segs[i + 1] - cp[1], az = segs[i + 2] - cp[2];
-          const azc = ax * cf[0] + ay * cf[1] + az * cf[2];
-          const bx = segs[i + 3] - cp[0], by = segs[i + 4] - cp[1], bz = segs[i + 5] - cp[2];
-          const bzc = bx * cf[0] + by * cf[1] + bz * cf[2];
-          if (azc <= 0.1 || bzc <= 0.1) continue;
-          const axc = ax * cr[0] + ay * cr[1] + az * cr[2];
-          const ayc = ax * cu[0] + ay * cu[1] + az * cu[2];
-          const bxc = bx * cr[0] + by * cr[1] + bz * cr[2];
-          const byc = bx * cu[0] + by * cu[1] + bz * cu[2];
-          const sx0 = ((axc / (azc * aspect * tanFov)) * 0.5 + 0.5) * w;
-          const sy0 = (0.5 - (ayc / (azc * tanFov)) * 0.5) * h;
-          const sx1 = ((bxc / (bzc * aspect * tanFov)) * 0.5 + 0.5) * w;
-          const sy1 = (0.5 - (byc / (bzc * tanFov)) * 0.5) * h;
-          ctx.moveTo(sx0, sy0);
-          ctx.lineTo(sx1, sy1);
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
     if (showTriad) {
       drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
     }
@@ -3950,6 +4119,7 @@ void main() {
     canvas.addEventListener('pointerdown', e => {
       if (renderMode !== '3d' || e.button !== 0) return;
       dragging = true;
+      isDragging3d = true;
       movedDist = 0;
       lastX = e.clientX;
       lastY = e.clientY;
@@ -3972,8 +4142,10 @@ void main() {
     const endDrag = e => {
       if (!dragging) return;
       dragging = false;
+      isDragging3d = false;
       if (movedDist > 4) suppressCardClickUntil = performance.now() + 180;
       try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (getLayoutCapacity() > 1) scheduleVol3dRender();
     };
     canvas.addEventListener('pointerup', endDrag);
     canvas.addEventListener('pointercancel', endDrag);
@@ -4062,7 +4234,8 @@ void main() {
     const predB64 = (ep3d && Array.isArray(ep3d.pred_field_b64)) ? ep3d.pred_field_b64[sampleIdx] : null;
     const predVmax = (ep3d && Array.isArray(ep3d.pred_field_vmax) && ep3d.pred_field_vmax[sampleIdx]) || 1.0;
     const invObj = predB64 ? decodeFieldI16Cached(`inv:${ep}:${sampleIdx}`, predB64, nx, ny, predVmax) : null;
-    return prepareFieldSurface(`${ep}:${sampleIdx}:${mode}`, obsObj, invObj, mode, nx, ny);
+    const texKey = (mode === 'obs') ? `obs:${sampleIdx}:obs` : `${ep}:${sampleIdx}:${mode}`;
+    return prepareFieldSurface(texKey, obsObj, invObj, mode, nx, ny);
   }
 
   function computeVolDiffRangeCached(cacheKey, pBytes, tBytes, vmaxP, vmaxT) {
@@ -4098,9 +4271,9 @@ void main() {
     ctx.fillRect(0, 0, w, h);
   }
 
-  function updateDiffVolBar(diffRange) {
+  function updateDiffVolBar(diffRange, forceShow = false) {
     if (!diffVolBarRow) return;
-    const show = (renderMode === '3d' && vol3dOpts.predVolMode === 'diff' && Boolean(diffRange));
+    const show = (renderMode === '3d' && (vol3dOpts.predVolMode === 'diff' || forceShow) && Boolean(diffRange));
     diffVolBarRow.style.display = show ? 'flex' : 'none';
     if (!show) return;
     drawDiffVolBar();
@@ -4113,14 +4286,15 @@ void main() {
     }
   }
 
-  function updateFieldScaleBadge(surf) {
+  function updateFieldScaleBadge(surf, altSurf = null) {
+    const primary = surf || altSurf;
     if (bouguerBarRow) {
-      const showBouguerBar = (renderMode === '3d' && vol3dOpts.showTerrain && surf && (surf.mode === 1 || surf.mode === 2));
+      const showBouguerBar = (renderMode === '3d' && vol3dOpts.showTerrain && primary && (primary.mode === 1 || primary.mode === 2));
       bouguerBarRow.style.display = showBouguerBar ? 'flex' : 'none';
       if (showBouguerBar) {
-        drawBouguerBar(surf.mode);
-        if (bbarMin) bbarMin.textContent = surf.mode === 2 ? (-surf.vmax).toFixed(2) : surf.min.toFixed(2);
-        if (bbarMax) bbarMax.textContent = surf.mode === 2 ? `+${surf.vmax.toFixed(2)} mGal` : `${surf.max.toFixed(2)} mGal`;
+        drawBouguerBar(primary.mode);
+        if (bbarMin) bbarMin.textContent = primary.mode === 2 ? (-primary.vmax).toFixed(2) : primary.min.toFixed(2);
+        if (bbarMax) bbarMax.textContent = primary.mode === 2 ? `+${primary.vmax.toFixed(2)} mGal` : `${primary.max.toFixed(2)} mGal`;
       }
     }
     if (!vol3dFieldScale) return;
@@ -4128,12 +4302,15 @@ void main() {
       vol3dFieldScale.textContent = '';
       return;
     }
-    if (!surf) {
+    if (!primary) {
       vol3dFieldScale.textContent = 'topo';
-    } else if (surf.mode === 2) {
-      vol3dFieldScale.textContent = `\u00b1${surf.vmax.toFixed(2)} mGal`;
+    } else if (surf && altSurf && surf.mode !== altSurf.mode) {
+      const fmtS = (s) => s.mode === 2 ? `\u0394 \u00b1${s.vmax.toFixed(2)}` : `${s.min.toFixed(2)}..${s.max.toFixed(2)}`;
+      vol3dFieldScale.textContent = `${fmtS(altSurf)} | ${fmtS(surf)} mGal`;
+    } else if (primary.mode === 2) {
+      vol3dFieldScale.textContent = `\u00b1${primary.vmax.toFixed(2)} mGal`;
     } else {
-      vol3dFieldScale.textContent = `${surf.min.toFixed(2)}..${surf.max.toFixed(2)} mGal`;
+      vol3dFieldScale.textContent = `${primary.min.toFixed(2)}..${primary.max.toFixed(2)} mGal`;
     }
   }
 
@@ -4152,7 +4329,7 @@ void main() {
 
     if (renderMode === '3d') {
       const vMeta = window.VOL3D_META;
-      const ep = entry.epoch || (currentIndex + 1);
+      const ep = entry.epoch != null ? entry.epoch : (currentIndex + 1);
       const ep3dKey = resolveVol3dEpoch(ep);
       const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
       const nx = (vMeta && vMeta.nx) || meta.nx || 64;
@@ -4163,7 +4340,7 @@ void main() {
       const iySlice = (vs && vs.iy != null) ? vs.iy : ((sm && sm.iy != null) ? sm.iy : 30);
 
       const tBytes = (vs && vs.truth_b64) ? decodeVol3dRleCached(`truth:${currentSampleIndex}`, vs.truth_b64, nx, ny, nz) : null;
-      const terrBytes = (vs && vs.terrain_b64) ? decodeTerrainU16ToU8Cached(currentSampleIndex, vs.terrain_b64, nx, ny) : null;
+      const terrData = (vs && vs.terrain_b64) ? decodeTerrainU16ToF32Cached(currentSampleIndex, vs.terrain_b64, nx, ny) : null;
       const pB64 = (ep3d && Array.isArray(ep3d.pred_b64)) ? ep3d.pred_b64[currentSampleIndex] : null;
       const vmaxP = (ep3d && Array.isArray(ep3d.vmax_preds) && ep3d.vmax_preds[currentSampleIndex]) || vmaxT;
       const pBytes = pB64 ? decodeVol3dRleCached(`pred:${ep3dKey}:${currentSampleIndex}`, pB64, nx, ny, nz) : null;
@@ -4175,27 +4352,28 @@ void main() {
 
       updatePredEpochBadge(ep, ep3dKey, Boolean(pBytes));
       updateVol3dStatusPill(ep, ep3dKey, Boolean(pBytes));
-      updateFieldScaleBadge(predSurf || truthSurf);
+      updateFieldScaleBadge(predSurf, truthSurf);
 
       if (tBytes) {
-        drawVolume3D(cvsTruth, tBytes, null, terrBytes, nx, ny, nz, vmaxT, vmaxT, vmaxT, iySlice, false, 112, true, truthSurf);
+        drawVolume3D(cvsTruth, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, iySlice, false, 112, true, truthSurf);
       } else {
         drawPlaceholder(cvsTruth, "No 3D truth volume loaded (vol3d_meta.js)");
       }
 
       if (pBytes) {
         const usePredDiff = (vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
-        const diffRange = usePredDiff
+        const showDiffPanel = Boolean(chkShowDiff && chkShowDiff.checked && tBytes);
+        const diffRange = (usePredDiff || showDiffPanel)
           ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${currentSampleIndex}`, pBytes, tBytes, vmaxP, vmaxT)
           : null;
-        updateDiffVolBar(diffRange);
+        updateDiffVolBar(diffRange, showDiffPanel);
         if (usePredDiff && diffRange) {
-          drawVolume3D(cvsPred, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, 112, true, predSurf);
+          drawVolume3D(cvsPred, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, 112, true, predSurf);
         } else {
-          drawVolume3D(cvsPred, pBytes, null, terrBytes, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, 112, true, predSurf);
+          drawVolume3D(cvsPred, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, 112, true, predSurf);
         }
-        if (chkShowDiff.checked && tBytes) {
-          drawVolume3D(cvsDiff, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, vmaxT * 0.7, iySlice, 2, 112, true, diffSurf);
+        if (showDiffPanel && diffRange) {
+          drawVolume3D(cvsDiff, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, 112, true, diffSurf);
         }
       } else {
         updateDiffVolBar(null);
@@ -4208,7 +4386,7 @@ void main() {
       return;
     }
 
-    const epCur = entry.epoch || (currentIndex + 1);
+    const epCur = entry.epoch != null ? entry.epoch : (currentIndex + 1);
     updateFieldScaleBadge(null);
     updateDiffVolBar(null);
     const sd = getSample2DSliceData(currentSampleIndex, entry);
@@ -4218,15 +4396,16 @@ void main() {
     const terrain = sd.terrain;
     const truthSlice = sd.truthSlice;
     const predSlice = sd.predSlice;
+    const cellM = sd.cell || 50.0;
 
     if (truthSlice.length) {
-      drawVoxelSection(cvsTruth, truthSlice, terrain, vmax, hoverCell, false);
+      drawVoxelSection(cvsTruth, truthSlice, terrain, vmax, hoverCell, false, cellM);
     } else {
       drawPlaceholder(cvsTruth, "No ground truth cross-section available");
     }
 
     if (predSlice.length) {
-      drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false);
+      drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false, cellM);
       if (chkShowDiff.checked && truthSlice.length) {
         const diffSlice = [];
         for (let iz = 0; iz < truthSlice.length; ++iz) {
@@ -4236,15 +4415,15 @@ void main() {
           }
           diffSlice.push(row);
         }
-        drawVoxelSection(cvsDiff, diffSlice, terrain, vmax * 0.7, hoverCell, true);
+        drawVoxelSection(cvsDiff, diffSlice, terrain, vmax * 0.7, hoverCell, true, cellM);
       }
     } else {
       const msg = (currentSampleIndex > 0)
-        ? `No multi-sample predictions recorded for Sample #${currentSampleIndex} in Epoch ${entry.epoch || (currentIndex + 1)}`
-        : `No slice recorded for Epoch ${entry.epoch || (currentIndex + 1)} (slices recorded from Epoch 61)`;
+        ? `No multi-sample predictions recorded for Sample #${currentSampleIndex} in Epoch ${epCur}`
+        : `No slice recorded for Epoch ${epCur} (slices recorded from Epoch 61)`;
       drawPlaceholder(cvsPred, msg);
       if (chkShowDiff.checked) {
-        drawPlaceholder(cvsDiff, `No slice data for Epoch ${entry.epoch || (currentIndex + 1)}`);
+        drawPlaceholder(cvsDiff, `No slice data for Epoch ${epCur}`);
       }
     }
   }
@@ -4256,7 +4435,8 @@ void main() {
     const maxStart = Math.max(0, samples.length - pageSize);
     const start = Math.max(0, Math.min(gridStartIndex, maxStart));
     const end = Math.min(samples.length, start + pageSize);
-    const rangeKey = `${start}:${end}:${layoutRows}x${layoutCols}:${renderMode}:${samples.length}`;
+    const show2dSliceCtrl = (renderMode === '2d') && hasVol3dSamples() && (IS_DEMO_MODE || slice2dSource === '3d');
+    const rangeKey = `${start}:${end}:${layoutRows}x${layoutCols}:${renderMode}:${show2dSliceCtrl ? 1 : 0}:${samples.length}`;
     const miniW = layoutCols <= 2 ? 420 : 320;
     const miniH = renderMode === '3d' ? Math.round(miniW * 10 / 16) : Math.round(miniW / 2);
 
@@ -4269,12 +4449,11 @@ void main() {
         const card = document.createElement('div');
         card.className = 'sample-card-item' + (i === currentSampleIndex ? ' selected' : '');
         card.dataset.index = i;
-        const cardTitle = s.tag ? `#${i} \u00b7 ${s.tag}` : `Sample #${i}`;
-        const show2dSliceCtrl = (renderMode === '2d') && hasVol3dSamples();
+        const cardTitle = escapeHtml(s.tag ? `#${i} \u00b7 ${s.tag}` : `Sample #${i}`);
         const cardSliceHtml = show2dSliceCtrl
           ? `<span style="display:inline-flex;align-items:center;gap:3px;flex-shrink:0;" onclick="event.stopPropagation();">
                <button type="button" class="vol3d-btn" id="cardAxis_${i}" style="padding:0 4px;font-size:0.60rem;line-height:1.35;" title="Toggle E-W / S-N profile for Sample #${i}">E-W</button>
-               <input type="range" id="cardSlice_${i}" min="0" max="63" value="32" style="width:52px;height:12px;margin:0;cursor:pointer;" title="Scroll profiles for Sample #${i}">
+               <input type="range" id="cardSlice_${i}" min="0" max="63" value="32" aria-label="Profile slice index for Sample ${i}" style="width:52px;height:12px;margin:0;cursor:pointer;" title="Scroll profiles for Sample #${i}">
                <span class="tag-pill" id="cardY_${i}">Y=-- km</span>
              </span>`
           : `<span class="tag-pill" id="cardY_${i}">Y=-- km</span>`;
@@ -4345,25 +4524,26 @@ void main() {
 
     if (renderMode === '3d') {
       const vMeta = window.VOL3D_META;
-      const ep = entry.epoch || (currentIndex + 1);
+      const ep = entry.epoch != null ? entry.epoch : (currentIndex + 1);
       const ep3dKey = resolveVol3dEpoch(ep);
       const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
       const nx = (vMeta && vMeta.nx) || meta.nx || 64;
       const ny = (vMeta && vMeta.ny) || meta.ny || 64;
       const nz = (vMeta && vMeta.nz) || meta.nz || 32;
-      const stepsMini = pageSize >= 12 ? 64 : (pageSize >= 6 ? 76 : 92);
+      const baseStepsMini = pageSize >= 12 ? 64 : (pageSize >= 6 ? 76 : 92);
+      const stepsMini = isDragging3d ? Math.min(48, baseStepsMini) : baseStepsMini;
       let anyPred = false;
       for (let i = start; i < end; ++i) {
         const s = samples[i];
         const yTag = document.getElementById(`cardY_${i}`);
-        if (yTag) yTag.textContent = `Y=${s.y_km != null ? s.y_km : '--'} km`;
+        if (yTag && !isDragging3d) yTag.textContent = `Y=${s.y_km != null ? s.y_km : '--'} km`;
         const cvsT = document.getElementById(`miniTruth_${i}`);
         const cvsP = document.getElementById(`miniPred_${i}`);
         const vs = (vMeta && Array.isArray(vMeta.samples) && vMeta.samples[i]) || null;
         const vmaxT = (vs && vs.vmax) || s.vmax || 0.6;
         const iySlice = (vs && vs.iy != null) ? vs.iy : (s.iy != null ? s.iy : 30);
         const tBytes = (vs && vs.truth_b64) ? decodeVol3dRleCached(`truth:${i}`, vs.truth_b64, nx, ny, nz) : null;
-        const terrBytes = (vs && vs.terrain_b64) ? decodeTerrainU16ToU8Cached(i, vs.terrain_b64, nx, ny) : null;
+        const terrData = (vs && vs.terrain_b64) ? decodeTerrainU16ToF32Cached(i, vs.terrain_b64, nx, ny) : null;
         const pB64 = (ep3d && Array.isArray(ep3d.pred_b64)) ? ep3d.pred_b64[i] : null;
         const vmaxP = (ep3d && Array.isArray(ep3d.vmax_preds) && ep3d.vmax_preds[i]) || vmaxT;
         const pBytes = pB64 ? decodeVol3dRleCached(`pred:${ep3dKey}:${i}`, pB64, nx, ny, nz) : null;
@@ -4371,11 +4551,11 @@ void main() {
           ? getSampleFieldSurface(vs, ep3d, ep3dKey, i, nx, ny, 'obs')
           : null;
         const predSurf = getSampleFieldSurface(vs, ep3d, ep3dKey, i, nx, ny, vol3dOpts.predReliefMode || 'inv');
-        if (i === currentSampleIndex) updateFieldScaleBadge(predSurf || truthSurf);
+        if (i === currentSampleIndex) updateFieldScaleBadge(predSurf, truthSurf);
         if (pBytes) anyPred = true;
 
         if (cvsT) {
-          if (tBytes) drawVolume3D(cvsT, tBytes, null, terrBytes, nx, ny, nz, vmaxT, vmaxT, vmaxT, iySlice, false, stepsMini, false, truthSurf);
+          if (tBytes) drawVolume3D(cvsT, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, iySlice, false, stepsMini, false, truthSurf);
           else drawPlaceholder(cvsT, "No 3D");
         }
         if (cvsP) {
@@ -4386,9 +4566,9 @@ void main() {
               : null;
             if (i === currentSampleIndex) updateDiffVolBar(diffRange);
             if (usePredDiff && diffRange) {
-              drawVolume3D(cvsP, pBytes, tBytes, terrBytes, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, stepsMini, false, predSurf);
+              drawVolume3D(cvsP, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, stepsMini, false, predSurf);
             } else {
-              drawVolume3D(cvsP, pBytes, null, terrBytes, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, stepsMini, false, predSurf);
+              drawVolume3D(cvsP, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, stepsMini, false, predSurf);
             }
           } else {
             if (i === currentSampleIndex) updateDiffVolBar(null);
@@ -4402,7 +4582,7 @@ void main() {
       return;
     }
 
-    const epCur = entry.epoch || (currentIndex + 1);
+    const epCur = entry.epoch != null ? entry.epoch : (currentIndex + 1);
     const ep3d2d = (IS_DEMO_MODE || slice2dSource === '3d') ? resolveVol3dEpoch(epCur) : null;
     const has3d2d = ep3d2d != null && Boolean(window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3d2d]);
     updatePredEpochBadge(epCur, ep3d2d, ep3d2d != null ? has3d2d : true);
@@ -4431,13 +4611,14 @@ void main() {
       const terrain = sd.terrain;
       const tSlice = sd.truthSlice;
       const pSlice = sd.predSlice;
+      const cellM = sd.cell || 50.0;
 
       if (cvsT && tSlice.length) {
-        drawVoxelSection(cvsT, tSlice, terrain, vmax, null, false);
+        drawVoxelSection(cvsT, tSlice, terrain, vmax, null, false, cellM);
       }
       if (cvsP) {
         if (pSlice.length) {
-          drawVoxelSection(cvsP, pSlice, terrain, vmax, null, false);
+          drawVoxelSection(cvsP, pSlice, terrain, vmax, null, false, cellM);
         } else {
           drawPlaceholder(cvsP, "No pred");
         }
@@ -4445,13 +4626,14 @@ void main() {
     }
   }
 
-  function drawVoxelSection(canvas, matrix, terrain, vmax, hCell, isDiff) {
+  function drawVoxelSection(canvas, matrix, terrain, vmax, hCell, isDiff, cellMParam) {
     const pal = getThemePalette();
     const ctx = canvas.getContext('2d');
     const cw = canvas.width, ch = canvas.height;
     const nz = matrix.length, nx = matrix[0].length;
     const cellW = cw / nx, cellH = ch / nz;
-    const cellM = 50.0;
+    const meta = getMeta();
+    const cellM = cellMParam || (meta && meta.cell) || 50.0;
     const totalDepth = nz * cellM;
 
     ctx.clearRect(0, 0, cw, ch);
@@ -4466,15 +4648,19 @@ void main() {
       }
     }
 
-    // 2. Air above terrain relief (shaded overlay)
+    // 2. Air above terrain relief (shaded overlay, edge-aligned across [0, cw])
     if (terrain && terrain.length >= nx) {
+      const ty0 = ((terrain[0] || 0.0) / totalDepth) * ch;
+      const tyLast = ((terrain[nx - 1] || 0.0) / totalDepth) * ch;
       ctx.beginPath();
       ctx.moveTo(0, 0);
+      ctx.lineTo(0, ty0);
       for (let ix = 0; ix < nx; ++ix) {
         const tDepth = terrain[ix] || 0.0;
         const ty = (tDepth / totalDepth) * ch;
         ctx.lineTo((ix + 0.5) * cellW, ty);
       }
+      ctx.lineTo(cw, tyLast);
       ctx.lineTo(cw, 0);
       ctx.closePath();
       ctx.fillStyle = pal.airFill;
@@ -4482,12 +4668,13 @@ void main() {
 
       // Terrain surface line
       ctx.beginPath();
+      ctx.moveTo(0, ty0);
       for (let ix = 0; ix < nx; ++ix) {
         const tDepth = terrain[ix] || 0.0;
         const ty = (tDepth / totalDepth) * ch;
-        if (ix === 0) ctx.moveTo(0, ty);
-        else ctx.lineTo((ix + 0.5) * cellW, ty);
+        ctx.lineTo((ix + 0.5) * cellW, ty);
       }
+      ctx.lineTo(cw, tyLast);
       ctx.strokeStyle = pal.terrainLine;
       ctx.lineWidth = 2.0;
       ctx.stroke();
@@ -4585,7 +4772,7 @@ void main() {
     ctx.lineWidth = 2.0;
     ctx.stroke();
 
-    // Predicted forward gravity curve (when provided, e.g. best preview)
+    // Predicted forward gravity curve (when available from vol3d / demo bundle)
     if (predProf.length === N) {
       const predColor = isDarkTheme() ? '#fbbf24' : '#d97706';
       ctx.save();
@@ -4604,7 +4791,10 @@ void main() {
       // Compact top-right legend
       ctx.font = "9px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
       ctx.textAlign = "left";
-      const lx = w - padR - 118, ly = padT + 7;
+      const predLbl = IS_DEMO_MODE
+        ? "Pred (Best)"
+        : (vol3dOpts.epMode === 'best' ? "Pred (Best)" : (vol3dOpts.epMode === 'latest' ? "Pred (Latest)" : "Pred (3D)"));
+      const lx = w - padR - 124, ly = padT + 7;
       ctx.strokeStyle = pal.accent;
       ctx.lineWidth = 2;
       ctx.beginPath(); ctx.moveTo(lx, ly - 3); ctx.lineTo(lx + 14, ly - 3); ctx.stroke();
@@ -4614,7 +4804,7 @@ void main() {
       ctx.strokeStyle = predColor;
       ctx.beginPath(); ctx.moveTo(lx + 48, ly - 3); ctx.lineTo(lx + 62, ly - 3); ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillText("Pred (Best)", lx + 66, ly);
+      ctx.fillText(predLbl, lx + 66, ly);
       ctx.restore();
     }
 
@@ -4646,13 +4836,17 @@ void main() {
     const epochs = getEpochs();
     if (!meta || !epochs.length || currentIndex < 0 || !epochs[currentIndex]) return;
     const entry = epochs[currentIndex];
-    const sd = getSample2DSliceData(currentSampleIndex, entry);
+    const is3dProfileHover = (renderMode === '3d' && e.target === cvsProfile);
+    const sd = is3dProfileHover ? null : getSample2DSliceData(currentSampleIndex, entry);
     const rect = e.target.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const nx = sd.nHoriz, nz = sd.nz;
-    const cellM = sd.cell || 50.0;
-    const totalDepth = nz * cellM;
+    const obsProf = (sd && sd.obsProfile && sd.obsProfile.length) ? sd.obsProfile : ((sm && sm.obs_profile) || (meta && meta.obs_profile) || []);
+    const predProf = (sd && sd.predProfile && sd.predProfile.length) ? sd.predProfile : ((sm && Array.isArray(sm.pred_profile)) ? sm.pred_profile : null);
+    const nx = is3dProfileHover ? (obsProf.length || meta.nx || 64) : sd.nHoriz;
+    const nz = is3dProfileHover ? (meta.nz || 32) : sd.nz;
+    const cellM = (sd && sd.cell) || meta.cell || 50.0;
 
     let ix = Math.min(nx - 1, Math.max(0, Math.floor((x / rect.width) * nx)));
     let iz = Math.min(nz - 1, Math.max(0, Math.floor((y / rect.height) * nz)));
@@ -4665,51 +4859,57 @@ void main() {
     }
 
     hoverCell = { ix, iz };
-
-    const tSlice = sd.truthSlice || [];
-    const pSlice = sd.predSlice || [];
-    const tVal = (tSlice[iz] && tSlice[iz][ix] != null) ? tSlice[iz][ix] : 0.0;
-    const pVal = (pSlice[iz] && pSlice[iz][ix] != null) ? pSlice[iz][ix] : 0.0;
-    const diffVal = pVal - tVal;
-
-    const hAxis = sd.horizAxisChar || 'X';
+    const hAxis = (sd && sd.horizAxisChar) || 'X';
     const xKm = ((ix + 0.5) * cellM / 1000.0).toFixed(2);
-    const zM = Math.round((iz + 0.5) * cellM);
-    const terr = sd.terrain;
+    const terr = (sd && sd.terrain) || (sm && sm.terrain) || meta.terrain;
     const terrM = (terr && terr[ix] != null) ? Math.round(terr[ix]) : 0;
-    const isAir = zM < terrM;
 
-    function getLithologyName(val) {
-      if (val <= -2.10) return 'Air Void (-2.67)';
-      if (val <= -1.60) return 'Water Void (-1.67)';
-      if (val <= -0.82) return 'Coal / Soft Clay';
-      if (val <= -0.05) return 'Sediment / Waste';
-      if (val < 0.10) return 'Host Rock (0.0)';
-      if (val < 0.78) return 'Mafic / Intrusion';
-      return 'High-Grade Ore';
+    if (!is3dProfileHover && sd) {
+      const tSlice = sd.truthSlice || [];
+      const pSlice = sd.predSlice || [];
+      const tVal = (tSlice[iz] && tSlice[iz][ix] != null) ? tSlice[iz][ix] : 0.0;
+      const pVal = (pSlice[iz] && pSlice[iz][ix] != null) ? pSlice[iz][ix] : 0.0;
+      const diffVal = pVal - tVal;
+      const zM = Math.round((iz + 0.5) * cellM);
+      const isAir = (iz * cellM) < terrM;
+
+      function getLithologyName(val) {
+        if (val <= -2.17) return 'Air Void (-2.67)';
+        if (val <= -1.635) return 'Water Void (-1.67)';
+        if (val <= -0.855) return 'Coal / Soft Clay';
+        if (val <= -0.04) return 'Sediment / Waste';
+        if (val < 0.04) return 'Host Rock (0.0)';
+        if (val <= 0.775) return 'Mafic / Intrusion';
+        return 'High-Grade Ore';
+      }
+
+      if (isAir) {
+        voxelHoverPill.textContent = `${hAxis} = ${xKm} km | Depth = ${zM} m (AIR above relief: surface at ${terrM} m)`;
+      } else if (!pSlice.length) {
+        const lithoTag = (colormapMode === 'lithology') ? ` [${getLithologyName(tVal)}]` : '';
+        voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${lithoTag}`;
+      } else {
+        const pLitho = (colormapMode === 'lithology') ? ` [${getLithologyName(pVal)}]` : '';
+        const tLitho = (colormapMode === 'lithology') ? ` [${getLithologyName(tVal)}]` : '';
+        voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Pred: ${pVal > 0 ? '+' : ''}${pVal.toFixed(3)} g/cm\u00b3${pLitho} | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${tLitho} | Diff: ${diffVal > 0 ? '+' : ''}${diffVal.toFixed(3)}`;
+      }
     }
 
-    if (isAir) {
-      voxelHoverPill.textContent = `${hAxis} = ${xKm} km | Depth = ${zM} m (AIR above relief: surface at ${terrM} m)`;
-    } else if (!pSlice.length) {
-      const lithoTag = (colormapMode === 'lithology') ? ` [${getLithologyName(tVal)}]` : '';
-      voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${lithoTag}`;
-    } else {
-      const pLitho = (colormapMode === 'lithology') ? ` [${getLithologyName(pVal)}]` : '';
-      const tLitho = (colormapMode === 'lithology') ? ` [${getLithologyName(tVal)}]` : '';
-      voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Pred: ${pVal > 0 ? '+' : ''}${pVal.toFixed(3)} g/cm\u00b3${pLitho} | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${tLitho} | Diff: ${diffVal > 0 ? '+' : ''}${diffVal.toFixed(3)}`;
-    }
-
-    const obsProf = sd.obsProfile;
-    const predProf = (sd.predProfile && sd.predProfile.length) ? sd.predProfile : null;
     if (obsProf && obsProf.length) {
       const gzVal = obsProf[ix] != null ? obsProf[ix].toFixed(2) : '--';
-      const predTxt = (predProf && predProf[ix] != null) ? ` | Inv gz = ${predProf[ix].toFixed(2)} mGal` : '';
+      const predTxt = (predProf && predProf.length && predProf[ix] != null) ? ` | Inv gz = ${predProf[ix].toFixed(2)} mGal` : '';
       profileHoverVal.textContent = `Profile ${hAxis} = ${xKm} km | Obs gz = ${gzVal} mGal${predTxt} | Relief Depth = ${terrM} m`;
     }
 
-    renderCurrentVoxelData();
+    if (renderMode === '2d') renderCurrentVoxelData();
     renderProfileCanvas();
+  }
+
+  function isGroundReliefVoidsRun() {
+    const meta = getMeta();
+    if (meta && (meta.b3_label === 'GRV' || meta.ground_only)) return true;
+    const epochs = getEpochs();
+    return epochs.some(r => r && (r.b3_label === 'GRV' || r.ground_only));
   }
 
   // --- SVG Convergence Charts (grouped by metric range) ---
@@ -4718,7 +4918,7 @@ void main() {
     if (!el) return;
     el.innerHTML = activeSeries.map(s => {
       const dash = s.dash ? 'background:repeating-linear-gradient(90deg,' + s.color + ' 0 3px,transparent 3px 5px);' : 'background:' + s.color + ';';
-      return `<span class="chart-legend-item"><span class="chart-legend-swatch" style="${dash}"></span>${s.label}</span>`;
+      return `<span class="chart-legend-item"><span class="chart-legend-swatch" style="${dash}"></span>${escapeHtml(s.label)}</span>`;
     }).join('');
   }
 
@@ -4726,20 +4926,24 @@ void main() {
     {
       id: 'Loss', cardId: 'cardLoss', svgId: 'svgLoss', legId: 'legLoss', tbId: 'tbLoss',
       defaultLog: true, compactMin: null, compactMax: null, fmt: 'num',
-      getSeries: (pal) => [
-        { key: 'train_loss', color: pal.lossColor, label: 'Train Loss' },
-        { key: 'val_loss', color: pal.valColor, label: 'Val Loss' },
-        { key: 'val_gc_loss', color: '#059669', label: 'GC Loss', dash: true },
-        { key: 'val_hl_loss', color: '#8b5cf6', label: 'HL Loss', dash: true },
-        { key: 'val_air_loss', color: '#06b6d4', label: 'Air Loss', dash: true },
-        { key: 'val_ma_loss', color: '#f59e0b', label: 'MA Loss', dash: true }
-      ]
+      getSeries: (pal) => {
+        const b3 = isGroundReliefVoidsRun() ? 'GRV' : 'Air';
+        return [
+          { key: 'train_loss', color: pal.lossColor, label: 'Train Loss' },
+          { key: 'val_loss', color: pal.valColor, label: 'Val Loss' },
+          { key: 'val_gc_loss', color: '#059669', label: 'GC Loss', dash: true },
+          { key: 'val_hl_loss', color: '#8b5cf6', label: 'HL Loss', dash: true },
+          { key: 'val_air_loss', color: '#06b6d4', label: `${b3} Loss`, dash: true },
+          { key: 'val_ma_loss', color: '#f59e0b', label: 'MA Loss', dash: true }
+        ];
+      }
     },
     {
       id: 'Misfit', cardId: 'cardMisfit', svgId: 'svgMisfit', legId: 'legMisfit', tbId: 'tbMisfit',
       defaultLog: false, compactMin: 0.0, compactMax: null, fmt: 'num',
       getSeries: (pal) => [
         { key: 'data_rel_misfit', color: pal.misfitColor, label: 'Data Misfit' },
+        { key: 'data_misfit_detrend', color: '#818cf8', label: 'Misfit (Detrend)', dash: true },
         { key: 'body_l1_rel', color: '#f59e0b', label: 'Body Rel L1' },
         { key: 'l1_rel', color: pal.lossColor, label: 'Full Rel L1' },
         { key: 'halo_opp', color: pal.dzColor, label: 'Opp Halo', dash: true },
@@ -4751,25 +4955,30 @@ void main() {
     },
     {
       id: 'IoU', cardId: 'cardIoU', svgId: 'svgIoU', legId: 'legIoU', tbId: 'tbIoU',
-      defaultLog: false, compactMin: 0.0, compactMax: 1.0, fmt: 'num3',
-      getSeries: (pal) => [
-        { key: 'iou', color: pal.valColor, label: '3D IoU' },
-        { key: 'amp_ratio', color: pal.lossColor, label: 'Amp Ratio' },
-        { key: 'keel_mass_ratio', color: '#ec4899', label: 'Keel Ratio' },
-        { key: 'val_gc_iou', color: '#059669', label: 'GC IoU', dash: true },
-        { key: 'val_hl_iou', color: '#8b5cf6', label: 'HL IoU', dash: true },
-        { key: 'val_air_iou', color: '#06b6d4', label: 'Air IoU', dash: true },
-        { key: 'val_ma_iou', color: '#f59e0b', label: 'MA IoU', dash: true }
-      ]
+      defaultLog: false, compactMin: 0.0, compactMax: 1.0, softBounds: true, fmt: 'num3',
+      getSeries: (pal) => {
+        const b3 = isGroundReliefVoidsRun() ? 'GRV' : 'Air';
+        return [
+          { key: 'iou', color: pal.valColor, label: '3D IoU' },
+          { key: 'selection_score', color: '#14b8a6', label: 'Sel Score' },
+          { key: 'amp_ratio', color: pal.lossColor, label: 'Amp Ratio' },
+          { key: 'keel_mass_ratio', color: '#ec4899', label: 'Keel Ratio' },
+          { key: 'val_gc_iou', color: '#059669', label: 'GC IoU', dash: true },
+          { key: 'val_hl_iou', color: '#8b5cf6', label: 'HL IoU', dash: true },
+          { key: 'val_air_iou', color: '#06b6d4', label: `${b3} IoU`, dash: true },
+          { key: 'val_ma_iou', color: '#f59e0b', label: 'MA IoU', dash: true }
+        ];
+      }
     },
     {
       id: 'LithoUnc', cardId: 'cardLithoUnc', svgId: 'svgLithoUnc', legId: 'legLithoUnc', tbId: 'tbLithoUnc',
-      defaultLog: false, compactMin: 0.0, compactMax: 1.0, fmt: 'num3',
+      defaultLog: false, compactMin: 0.0, compactMax: 1.0, softBounds: true, fmt: 'num3',
       getSeries: (pal) => [
         { key: 'sediment_recall', color: '#38bdf8', label: 'Sed Recall' },
         { key: 'mafic_recall', color: '#fb923c', label: 'Mafic Recall' },
         { key: 'fg_1sig_cov', color: pal.valColor, label: 'FG 1\u03c3 Cov' },
-        { key: 'unc_spearman', color: pal.misfitColor, label: 'Unc Spearman' }
+        { key: 'unc_spearman', color: pal.misfitColor, label: 'Unc Spearman' },
+        { key: 'unc_spearman_d3', color: '#c084fc', label: 'Spearman d3', dash: true }
       ]
     },
     {
@@ -4789,6 +4998,15 @@ void main() {
       getSeries: (pal) => [
         { key: 'bd_sig_err_ratio', color: pal.lossColor, label: 'Bd \u03c3/|err|' },
         { key: 'aurc', color: pal.misfitColor, label: 'AURC', dash: true }
+      ]
+    },
+    {
+      id: 'Fgn', cardId: 'cardFgn', svgId: 'svgFgn', legId: 'legFgn', tbId: 'tbFgn',
+      optional: true, defaultLog: true, compactMin: null, compactMax: null, fmt: 'num',
+      getSeries: (pal) => [
+        { key: 'val_crps', color: '#2dd4bf', label: 'Val CRPS' },
+        { key: 'ens_spread', color: pal.lossColor, label: 'Ens Spread', dash: true },
+        { key: 'member_halo_opp', color: pal.dzColor, label: 'Member Halo', dash: true }
       ]
     }
   ];
@@ -4827,8 +5045,8 @@ void main() {
         const sid = def.id;
         tb.innerHTML = `
           <span style="display:inline-flex;align-items:center;gap:4px;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 6px;font-size:0.68rem;" title="Slide to zoom into the last N epochs (rightmost = All)">
-            <span style="color:var(--text-secondary);">Window:</span>
-            <input type="range" id="chartWinSlider_${sid}" min="5" max="100" value="100" style="width:92px;height:14px;margin:0;cursor:pointer;">
+            <label for="chartWinSlider_${sid}" style="color:var(--text-secondary);">Window:</label>
+            <input type="range" id="chartWinSlider_${sid}" min="5" max="100" value="100" aria-label="${sid} chart epoch window" style="width:92px;height:14px;margin:0;cursor:pointer;">
             <span id="chartWinVal_${sid}" style="min-width:48px;text-align:right;font-family:ui-monospace,monospace;font-weight:600;">All</span>
           </span>
           <span style="display:inline-flex;align-items:center;gap:2px;">
@@ -4841,13 +5059,9 @@ void main() {
             <button type="button" id="btnChartAll_${sid}" class="playback-btn" style="padding:1px 5px;font-size:0.66rem;" title="Show all curves">Show All</button>
             <button type="button" id="btnChartNone_${sid}" class="playback-btn" style="padding:1px 5px;font-size:0.66rem;" title="Hide all curves">None</button>
           </span>
-          <span style="display:inline-flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:4px;padding:1px 2px;gap:2px;font-size:0.68rem;">
-            <label id="lblChartLog_${sid}" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Logarithmic Y axis">
-              <input type="radio" name="chartScale_${sid}" value="log" id="radChartLog_${sid}" style="display:none;">Log
-            </label>
-            <label id="lblChartLin_${sid}" style="cursor:pointer;padding:1px 5px;border-radius:3px;" title="Linear Y axis">
-              <input type="radio" name="chartScale_${sid}" value="lin" id="radChartLin_${sid}" style="display:none;">Lin
-            </label>
+          <span class="seg-switch" role="group" aria-label="${sid} Y-axis scale">
+            <button type="button" id="btnChartLog_${sid}" class="seg-opt" aria-pressed="false" title="Logarithmic Y axis">Log</button>
+            <button type="button" id="btnChartLin_${sid}" class="seg-opt" aria-pressed="false" title="Linear Y axis">Lin</button>
           </span>
           <span style="font-size:0.68rem;color:var(--text-secondary);font-weight:400;">Click legend to toggle &bull; Shift/Dbl-click to solo</span>
           <button type="button" class="playback-btn chart-expand-btn" data-expand-chart="${sid}" aria-expanded="true" title="Collapse back to grid (or double-click chart / press Esc)">&#x2921; Collapse</button>
@@ -4877,8 +5091,8 @@ void main() {
           def.getSeries(getThemePalette()).forEach(s => chartStates[sid].hiddenKeys.add(s.key));
           renderChartById(sid);
         });
-        const radLog = document.getElementById(`radChartLog_${sid}`);
-        const radLin = document.getElementById(`radChartLin_${sid}`);
+        const btnLog = document.getElementById(`btnChartLog_${sid}`);
+        const btnLin = document.getElementById(`btnChartLin_${sid}`);
         const applyScale = (useLog) => {
           chartStates[sid].logScale = useLog;
           if (sid === 'Loss' && syncCompactLossScaleFn) {
@@ -4887,8 +5101,8 @@ void main() {
             renderChartById(sid);
           }
         };
-        if (radLog) radLog.addEventListener('change', () => applyScale(true));
-        if (radLin) radLin.addEventListener('change', () => applyScale(false));
+        if (btnLog) btnLog.addEventListener('click', () => applyScale(true));
+        if (btnLin) btnLin.addEventListener('click', () => applyScale(false));
       }
 
       const card = document.getElementById(def.cardId);
@@ -4911,6 +5125,7 @@ void main() {
       if (svg) {
         svg.addEventListener('dblclick', (e) => {
           e.preventDefault();
+          if (svg._seekTimer) { clearTimeout(svg._seekTimer); svg._seekTimer = null; }
           toggleChartExpand(def.id);
         });
       }
@@ -4938,19 +5153,13 @@ void main() {
       tb.querySelectorAll('.chart-win-btn').forEach(btn => {
         const target = parseInt(btn.getAttribute('data-win-last') || '0', 10);
         const isAct = (target === 0 && (st.lastN <= 0 || st.lastN >= totalN)) || (target > 0 && st.lastN === target && target < totalN);
-        btn.style.background = isAct ? '#0284c7' : '';
-        btn.style.color = isAct ? '#fff' : '';
-        btn.style.borderColor = isAct ? '#0369a1' : '';
+        btn.classList.toggle('active', isAct);
       });
     }
-    const radLog = document.getElementById(`radChartLog_${sid}`);
-    const radLin = document.getElementById(`radChartLin_${sid}`);
-    const lblLog = document.getElementById(`lblChartLog_${sid}`);
-    const lblLin = document.getElementById(`lblChartLin_${sid}`);
-    if (radLog) radLog.checked = st.logScale;
-    if (radLin) radLin.checked = !st.logScale;
-    if (lblLog) { lblLog.style.background = st.logScale ? '#0284c7' : 'transparent'; lblLog.style.color = st.logScale ? '#fff' : 'inherit'; }
-    if (lblLin) { lblLin.style.background = st.logScale ? 'transparent' : '#0284c7'; lblLin.style.color = st.logScale ? 'inherit' : '#fff'; }
+    const btnLog = document.getElementById(`btnChartLog_${sid}`);
+    const btnLin = document.getElementById(`btnChartLin_${sid}`);
+    if (btnLog) { btnLog.classList.toggle('active', st.logScale); btnLog.setAttribute('aria-pressed', String(st.logScale)); }
+    if (btnLin) { btnLin.classList.toggle('active', !st.logScale); btnLin.setAttribute('aria-pressed', String(!st.logScale)); }
   }
 
   function renderInteractiveChartLegend(def, activeSeries, epIdx) {
@@ -5036,14 +5245,19 @@ void main() {
     const epochs = getEpochs();
     const allSeries = def.getSeries(pal);
     const activeSeries = allSeries.filter(s => epochs.some(r => r[s.key] != null && isFinite(r[s.key])));
+    if (def.optional) {
+      const card = document.getElementById(def.cardId);
+      if (card) card.style.display = activeSeries.length ? '' : 'none';
+      if (!activeSeries.length) return;
+    }
     if (st.expanded) {
       syncExpandedChartToolbar(def, epochs.length);
       renderInteractiveChartLegend(def, activeSeries, currentIndex);
       const visibleSeries = activeSeries.filter(s => !st.hiddenKeys.has(s.key));
       const startIdx = getWindowStartIdx(epochs.length, st.lastN);
-      renderSvgChart(def.svgId, null, visibleSeries, null, null, st.logScale, 860, 220, true, startIdx);
+      renderSvgChart(def.svgId, null, visibleSeries, null, null, st.logScale, 860, 220, true, startIdx, false);
     } else {
-      renderSvgChart(def.svgId, def.legId, allSeries, def.compactMin, def.compactMax, st.logScale, 420, 125, false, 0);
+      renderSvgChart(def.svgId, def.legId, allSeries, def.compactMin, def.compactMax, st.logScale, 420, 125, false, 0, Boolean(def.softBounds));
     }
   }
 
@@ -5073,6 +5287,7 @@ void main() {
       { key: pfx + 'keel', id: 'keel', color: '#0ea5e9', label: 'Keel' },
       { key: pfx + 'supp', id: 'supp', color: '#d946ef', label: 'Supp FP/FN' },
       { key: pfx + 'occ', id: 'occ', color: '#f472b6', label: 'Occ Gate' },
+      { key: pfx + 'ftg_data', id: 'ftg_data', color: '#16a34a', label: 'FTG Data (v13)' },
       { key: pfx + 'ftg', id: 'ftg', color: '#22c55e', label: 'FTG (MTP)' },
       { key: pfx + 'normal', id: 'normal', color: '#eab308', label: 'Normal (MTP)' },
       { key: pfx + 'denoise', id: 'denoise', color: '#6366f1', label: 'Denoise' },
@@ -5157,9 +5372,7 @@ void main() {
     document.querySelectorAll('.comp-win-btn').forEach(btn => {
       const target = parseInt(btn.getAttribute('data-comp-last') || '0', 10);
       const isAct = (target === 0 && (compLastN <= 0 || compLastN >= totalN)) || (target > 0 && compLastN === target && target < totalN);
-      btn.style.background = isAct ? '#0284c7' : '';
-      btn.style.color = isAct ? '#fff' : '';
-      btn.style.borderColor = isAct ? '#0369a1' : '';
+      btn.classList.toggle('active', isAct);
     });
   }
 
@@ -5183,16 +5396,21 @@ void main() {
   }
 
   function formatChartTick(val, useLog) {
+    const av = Math.abs(val);
     if (useLog) {
-      if (val >= 10) return val.toFixed(0);
-      if (val >= 1) return val.toFixed(1);
-      if (val >= 0.05) return val.toFixed(2);
+      if (av >= 10) return val.toFixed(0);
+      if (av >= 1) return val.toFixed(1);
+      if (av >= 0.05) return val.toFixed(2);
       return val.toFixed(3);
     }
-    return val.toFixed(val < 10 ? 2 : 0);
+    if (av === 0) return '0';
+    if (av < 0.01) return val.toFixed(4);
+    if (av < 0.1) return val.toFixed(3);
+    if (av < 10) return val.toFixed(2);
+    return val.toFixed(0);
   }
 
-  function renderSvgChart(svgId, legendId, series, fixedMin = null, fixedMax = null, useLog = false, w = 420, h = 125, showGrid = false, startIdx = 0) {
+  function renderSvgChart(svgId, legendId, series, fixedMin = null, fixedMax = null, useLog = false, w = 420, h = 125, showGrid = false, startIdx = 0, softBounds = false) {
     const svg = document.getElementById(svgId);
     const allEpochs = getEpochs();
     if (!svg || !allEpochs.length) return;
@@ -5204,26 +5422,32 @@ void main() {
     const padL = 42, padR = 14, padT = 10, padB = 22;
     const pw = w - padL - padR, ph = h - padT - padB;
 
-    let yMin = fixedMin != null ? fixedMin : Infinity;
-    let yMax = fixedMax != null ? fixedMax : -Infinity;
+    let yMin = (fixedMin != null && !softBounds) ? fixedMin : Infinity;
+    let yMax = (fixedMax != null && !softBounds) ? fixedMax : -Infinity;
     const LOG_FLOOR = 1e-4;
 
-    if (fixedMin == null || fixedMax == null) {
+    if (fixedMin == null || fixedMax == null || softBounds) {
       activeSeries.forEach(s => {
         epochs.forEach(r => {
           const v = r[s.key];
           if (v != null && isFinite(v)) {
             const tv = useLog ? Math.max(v, LOG_FLOOR) : v;
-            if (fixedMin == null && (!useLog || v > 0) && tv < yMin) yMin = tv;
-            if (fixedMax == null && tv > yMax) yMax = tv;
+            if ((fixedMin == null || softBounds) && (!useLog || v > 0) && tv < yMin) yMin = tv;
+            if ((fixedMax == null || softBounds) && tv > yMax) yMax = tv;
           }
         });
       });
       if (!isFinite(yMin) || !isFinite(yMax)) {
-        yMin = useLog ? 1e-2 : 0;
-        yMax = 1;
+        yMin = useLog ? 1e-2 : (fixedMin != null ? fixedMin : 0);
+        yMax = fixedMax != null ? fixedMax : 1;
       }
-      if (useLog) {
+      if (softBounds && !useLog) {
+        if (fixedMin != null) yMin = Math.min(fixedMin, yMin);
+        if (fixedMax != null) yMax = Math.max(fixedMax, yMax);
+        const span = yMax - yMin;
+        if (fixedMin != null && yMin < fixedMin) yMin -= span * 0.06;
+        if (fixedMax != null && yMax > fixedMax) yMax += span * 0.06;
+      } else if (useLog) {
         let lMin = Math.log10(Math.max(yMin, LOG_FLOOR));
         let lMax = Math.log10(Math.max(yMax, LOG_FLOOR * 10));
         if (lMax <= lMin) { lMin -= 0.5; lMax += 0.5; }
@@ -5242,9 +5466,9 @@ void main() {
     const lMax = useLog ? Math.log10(Math.max(yMax, LOG_FLOOR * 10)) : 1;
     const xCoord = (idx) => padL + (N > 1 ? (idx / (N - 1)) * pw : pw * 0.5);
     const yCoord = (val) => {
-      if (!useLog) return padT + ph - ((val - yMin) / (yMax - yMin)) * ph;
+      if (!useLog) return padT + ph - ((val - yMin) / Math.max(1e-9, yMax - yMin)) * ph;
       const lv = Math.log10(Math.max(val, yMin));
-      return padT + ph - ((lv - lMin) / (lMax - lMin)) * ph;
+      return padT + ph - ((lv - lMin) / Math.max(1e-9, lMax - lMin)) * ph;
     };
 
     const pal = getThemePalette();
@@ -5257,10 +5481,11 @@ void main() {
       const k0 = Math.ceil(lMin + 1e-6), k1 = Math.floor(lMax - 1e-6);
       for (let k = k0; k <= k1; ++k) {
         const tick = Math.pow(10, k);
-        const gy = yCoord(tick).toFixed(1);
+        const gyNum = yCoord(tick);
+        const gy = gyNum.toFixed(1);
         gridSvg += `<line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="${pal.gridLine}" stroke-width="1" stroke-dasharray="2,2"/>`;
-        if (gy > padT + 14 && gy < padT + ph - 10) {
-          gridSvg += `<text x="${padL - 4}" y="${(+gy + 3).toFixed(1)}" fill="${pal.axisText}" font-size="8" text-anchor="end" font-family="monospace">${formatChartTick(tick, true)}</text>`;
+        if (gyNum > padT + 14 && gyNum < padT + ph - 10) {
+          gridSvg += `<text x="${padL - 4}" y="${(gyNum + 3).toFixed(1)}" fill="${pal.axisText}" font-size="8" text-anchor="end" font-family="monospace">${formatChartTick(tick, true)}</text>`;
         }
       }
       if (showGrid) {
@@ -5278,10 +5503,11 @@ void main() {
       const nTicks = 5;
       for (let t = 1; t < nTicks; ++t) {
         const tick = yMin + (yMax - yMin) * (t / nTicks);
-        const gy = yCoord(tick).toFixed(1);
+        const gyNum = yCoord(tick);
+        const gy = gyNum.toFixed(1);
         gridSvg += `<line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="${pal.gridLine}" stroke-width="1" stroke-dasharray="2,2"/>`;
-        if (gy > padT + 12 && gy < padT + ph - 10) {
-          gridSvg += `<text x="${padL - 4}" y="${(+gy + 3).toFixed(1)}" fill="${pal.axisText}" font-size="8" text-anchor="end" font-family="monospace">${formatChartTick(tick, false)}</text>`;
+        if (gyNum > padT + 12 && gyNum < padT + ph - 10) {
+          gridSvg += `<text x="${padL - 4}" y="${(gyNum + 3).toFixed(1)}" fill="${pal.axisText}" font-size="8" text-anchor="end" font-family="monospace">${formatChartTick(tick, false)}</text>`;
         }
       }
     }
@@ -5292,12 +5518,14 @@ void main() {
         if (i > 0 && i < N - 1) {
           gridSvg += `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${padT + ph}" stroke="${pal.gridLine}" stroke-width="0.8" stroke-opacity="0.6" stroke-dasharray="2,3"/>`;
         }
-        const epNum = epochs[i].epoch != null ? epochs[i].epoch : (i + 1);
+        const epNum = epochs[i].epoch != null ? epochs[i].epoch : (sIdx + i + 1);
         gridSvg += `<text x="${gx}" y="${padT + ph + 13}" fill="${pal.axisText}" font-size="8" text-anchor="middle" font-family="monospace">${epNum}</text>`;
       }
     }
 
+    const clipId = `${svgId}_clip`;
     let content = `
+      <defs><clipPath id="${clipId}"><rect x="${padL}" y="${padT}" width="${pw}" height="${ph}"/></clipPath></defs>
       <rect width="${w}" height="${h}" fill="${pal.surfaceBg}" stroke="${pal.gridLine}" stroke-width="1" rx="4"/>
       ${gridSvg}
       <line x1="${padL}" y1="${padT + ph}" x2="${w - padR}" y2="${padT + ph}" stroke="${pal.axisLine}" stroke-width="1"/>
@@ -5306,14 +5534,19 @@ void main() {
       <text x="${padL - 4}" y="${padT + ph}" fill="${pal.axisText}" font-size="9" text-anchor="end" font-family="monospace">${formatChartTick(yMin, useLog)}</text>
     `;
 
-    // Polylines (split segments across missing or non-positive values in log scale)
+    // Polylines & isolated points (clipped strictly to plot area)
+    let plotShapes = '';
     activeSeries.forEach(s => {
       const dashAttr = s.dash ? ' stroke-dasharray="4,3"' : '';
       const sw = s.dash ? '1.3' : '1.8';
       let seg = [];
       const flushSeg = () => {
-        if (seg.length) {
-          content += `<polyline fill="none" stroke="${s.color}" stroke-width="${sw}"${dashAttr} points="${seg.join(' ')}"/>`;
+        if (seg.length === 1) {
+          const [cx, cy] = seg[0].split(',');
+          plotShapes += `<circle cx="${cx}" cy="${cy}" r="2.6" fill="${s.color}"/>`;
+          seg = [];
+        } else if (seg.length > 1) {
+          plotShapes += `<polyline fill="none" stroke="${s.color}" stroke-width="${sw}"${dashAttr} points="${seg.join(' ')}"/>`;
           seg = [];
         }
       };
@@ -5327,6 +5560,7 @@ void main() {
       });
       flushSeg();
     });
+    content += `<g clip-path="url(#${clipId})">${plotShapes}</g>`;
 
     // Vertical Scrubber Line
     const localCur = currentIndex - sIdx;
@@ -5338,12 +5572,27 @@ void main() {
     svg.innerHTML = content;
 
     svg.onclick = (e) => {
-      const rect = svg.getBoundingClientRect();
-      const clickX = e.clientX - rect.left;
-      const frac = Math.max(0, Math.min(1, (clickX - (padL / w * rect.width)) / ((pw / w) * rect.width)));
+      if (e.detail > 1 || epochs.length <= 1) return;
+      let svgX = padL;
+      const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+      if (ctm && typeof svg.createSVGPoint === 'function') {
+        const pt = svg.createSVGPoint();
+        pt.x = e.clientX;
+        pt.y = e.clientY;
+        svgX = pt.matrixTransform(ctm.inverse()).x;
+      } else {
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width) return;
+        svgX = ((e.clientX - rect.left) / rect.width) * w;
+      }
+      const frac = Math.max(0, Math.min(1, (svgX - padL) / Math.max(1, pw)));
       const targetIdx = sIdx + Math.round(frac * (epochs.length - 1));
-      stopPlayback();
-      showEpoch(targetIdx);
+      if (svg._seekTimer) clearTimeout(svg._seekTimer);
+      svg._seekTimer = setTimeout(() => {
+        svg._seekTimer = null;
+        stopPlayback();
+        showEpoch(targetIdx);
+      }, 170);
     };
   }
 
@@ -5523,10 +5772,25 @@ class TrainingMonitor:
         y_km = np.arange(NY) * CELL / 1000.0
         z_m = np.arange(NZ) * CELL
 
+        cur_ep = rec.get("epoch")
+        restarted = (
+            cur_ep is not None
+            and (int(cur_ep) <= 1 or any((r.get("epoch") or -1) >= cur_ep for r in self.hist))
+        )
         existing_samples = (self.meta or {}).get("samples") or []
+        tags_changed = (
+            sample_labels is not None
+            and len(existing_samples) == n_samples
+            and any(
+                existing_samples[i].get("tag") != (str(sample_labels[i]) if i < len(sample_labels) else None)
+                for i in range(n_samples)
+            )
+        )
         needs_meta = (
             self.meta is None
             or len(existing_samples) != n_samples
+            or restarted
+            or tags_changed
             or (sample_labels is not None and any("tag" not in s for s in existing_samples))
         )
         if needs_meta:
@@ -5536,15 +5800,18 @@ class TrainingMonitor:
                 obs_map_s = vx[s_idx, 0].detach().cpu().numpy()
                 terr_m_s = vx[s_idx, 1].detach().cpu().numpy() * (NZ * CELL)
                 iz_pk_s, ix_pk_s, iy_pk_s = np.unravel_index(np.argmax(np.abs(t_vol_s)), t_vol_s.shape)
+                vmax_vol_s = round(max(0.1, float(np.abs(t_vol_s).max())), 3)
                 item = {
                     "id": s_idx,
                     "iy": int(iy_pk_s),
                     "y_km": round(float(y_km[iy_pk_s]), 2),
-                    "vmax": round(float(np.abs(t_vol_s[:, :, iy_pk_s]).max()), 3),
+                    "vmax": vmax_vol_s,
                     "truth_slice": np.round(t_vol_s[:, :, iy_pk_s], 3).tolist(),
                     "terrain": np.round(terr_m_s[:, iy_pk_s], 1).tolist(),
                     "obs_profile": np.round(obs_map_s[:, iy_pk_s], 3).tolist(),
                 }
+                if float(np.abs(obs_map_s).max()) < 1e-6 and float(np.abs(t_vol_s).max()) > 1e-3:
+                    item["modality"] = "ftg_only"
                 if sample_labels is not None and s_idx < len(sample_labels):
                     item["tag"] = str(sample_labels[s_idx])
                 samples_meta.append(item)
@@ -5561,6 +5828,12 @@ class TrainingMonitor:
                 "obs_profile": samples_meta[0]["obs_profile"],
                 "samples": samples_meta,
             }
+        if rec.get("b3_label"):
+            self.meta["b3_label"] = str(rec["b3_label"])
+        elif rec.get("ground_only"):
+            self.meta["b3_label"] = "GRV"
+        if "ground_only" in rec:
+            self.meta["ground_only"] = bool(rec["ground_only"])
 
         # Pick validation sample 0 for matplotlib figures & legacy fields
         t_vol = vtrue[0, 0].detach().cpu().numpy()                 # (nz, nx, ny)
@@ -5650,11 +5923,17 @@ class TrainingMonitor:
         ax[0, 0].legend(fontsize=8)
 
         # 2. 3D IoU & Amplitude Recovery
+        is_grv = (
+            (self.meta or {}).get("b3_label") == "GRV"
+            or bool((self.meta or {}).get("ground_only", False))
+            or any(r.get("b3_label") == "GRV" or r.get("ground_only") for r in self.hist)
+        )
         ax[0, 1].plot(ep, [_num(r, "iou") for r in self.hist], "o-", color="#10b981", label="3D Volumetric IoU")
         for bkey, bcol, blbl in (
             ("val_gc_iou", "#059669", "Ground-Clean IoU"),
             ("val_hl_iou", "#8b5cf6", "Hard/Large IoU"),
-            ("val_air_iou", "#06b6d4", "Airborne Drape IoU"),
+            ("val_air_iou", "#06b6d4", "Ground Relief/Voids IoU" if is_grv else "Airborne Drape IoU"),
+            ("val_ma_iou", "#f59e0b", "Multi-Aspect IoU"),
         ):
             if any(r.get(bkey) is not None for r in self.hist):
                 ax[0, 1].plot(ep, [_num(r, bkey) for r in self.hist], ":", color=bcol, label=blbl)
@@ -5710,7 +5989,9 @@ class TrainingMonitor:
             self.fig.colorbar(im, ax=a, fraction=0.046)
 
         out_png = os.path.join(self.save_dir, "training_monitor.png")
-        self.fig.savefig(out_png, dpi=130)
+        tmp_png = out_png + ".tmp.png"
+        self.fig.savefig(tmp_png, format="png", dpi=130)
+        os.replace(tmp_png, out_png)
 
         if self.gui:
             self.fig.canvas.draw_idle()

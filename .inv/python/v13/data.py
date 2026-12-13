@@ -86,7 +86,7 @@ def _sample_airborne_ftg_clearance(b: int, nx: int, ny: int, dev, dtype) -> torc
     low = 15.0 + 25.0 * torch.rand((b, 1, 1), device=dev, dtype=dtype)
     std = 40.0 + 100.0 * torch.rand((b, 1, 1), device=dev, dtype=dtype)
     base = torch.where(u_tier < 0.20, low, std)
-    # Mild smooth height variation (+/-5 m) mimicking real terrain-drape flight lines
+    # Constant terrain-drape flight clearance plane per survey
     return base.expand(b, nx, ny).contiguous()
 
 
@@ -198,9 +198,10 @@ def prepare_v13_batch(
             vm_ftg[i].zero_()
             ftg_obs[i].zero_()
         elif u < c1:
-            # FTG-only
+            # FTG-only (zero all gz input channels including clearance_gz to match eval & C++ neural_prior)
             vm[i].zero_()
             obs[i].zero_()
+            clr[i].zero_()
             if clean_obs is not None:
                 clean_obs[i].zero_()
                 clean_vm[i].zero_()
@@ -279,6 +280,7 @@ def attach_v13_ftg_to_buckets(
         "ground_clean": "gz_only",
         "ground_hard_large_detrend": "joint",
         "airborne_relief_drape": "ftg_only",
+        "ground_relief_voids": "joint",
         "multi_aspect": "joint",
     }
     ratios = list(ASPECT_MULTI)

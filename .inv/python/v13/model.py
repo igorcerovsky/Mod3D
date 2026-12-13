@@ -66,6 +66,34 @@ V13_SIZE_PRESETS = {
     for sz, cfg in V5_SIZE_PRESETS.items()
 }
 
+V13_GROUND_SIZE_PRESETS = {
+    sz: {
+        "variant": "v13_ground",
+        "model_size": sz,
+        "embed_dim": cfg["embed_dim"],
+        "num_heads": cfg["num_heads"],
+        "depth": cfg["depth"],
+        "ch_mid": cfg["ch_mid"],
+        "ch_vox": _V13_CH_VOX[sz],
+        "n_sub": cfg["n_sub"],
+        "dec_depth": cfg["dec_depth"],
+        "num_classes": cfg["num_classes"],
+        "dropout": cfg["dropout"],
+        "in_channels": 6,
+        "fgn_dim": 32,
+        "use_eq_denoiser": True,
+        "use_deriv_stem": False,
+        "use_stage2_pd2": False,
+        "use_amp_proj": True,
+        "use_metric_z_bias": True,
+        "use_stage1_xy_attn": True,
+        "use_spatial_fgn": True,
+        "eq_n_steps": 4,
+        "eq_dz_m": 25.0,
+    }
+    for sz, cfg in V5_SIZE_PRESETS.items()
+}
+
 
 class PotentialFieldTransformer3DV13(nn.Module):
     """V13 modality-masked joint gravity (g_z) + analytical Pohanka airborne FTG 3D transformer.
@@ -468,13 +496,15 @@ class PotentialFieldTransformer3DV13(nn.Module):
     def encode_2d(self, x: torch.Tensor) -> dict:
         b = x.shape[0]
         gz, terr, valid_mask, log_aspect, clearance, detrend_mode, ftg, valid_ftg, clearance_ftg = self._unpack_input(x)
+        has_gz = (valid_mask.mean(dim=(2, 3), keepdim=True) * 20.0).clamp(0.0, 1.0)
+        has_ftg = (valid_ftg.mean(dim=(2, 3), keepdim=True) * 20.0).clamp(0.0, 1.0)
+        clearance = clearance * has_gz
+        clearance_ftg = clearance_ftg * has_ftg
         clr_s = clearance / (clearance + 1.0)
         clr_ftg_s = (clearance_ftg / (clearance_ftg + 1.0)) * valid_ftg
         aspect = torch.exp(log_aspect.mean(dim=(2, 3), keepdim=True)).clamp(0.55, 1.40)
         clr_mean = clearance.mean(dim=(2, 3), keepdim=True)
         clr_ftg_mean = clearance_ftg.mean(dim=(2, 3), keepdim=True)
-        has_gz = (valid_mask.mean(dim=(2, 3), keepdim=True) * 20.0).clamp(0.0, 1.0)
-        has_ftg = (valid_ftg.mean(dim=(2, 3), keepdim=True) * 20.0).clamp(0.0, 1.0)
         w_bp = (detrend_mode.mean(dim=(2, 3), keepdim=True) * 5.0).clamp(0.0, 1.0)
 
         s_raw = _abs_coreml(gz).amax(dim=(2, 3), keepdim=True).clamp_min(1e-4)
@@ -525,7 +555,7 @@ class PotentialFieldTransformer3DV13(nn.Module):
             terr.mean(dim=(2, 3)).reshape(b, 1) * 4.0,
             terr.std(dim=(2, 3)).reshape(b, 1) * 8.0,
             log_aspect.mean(dim=(2, 3)).reshape(b, 1),
-            torch.log1p(clearance.mean(dim=(2, 3)).reshape(b, 1)),
+            torch.log1p((clearance * has_gz).mean(dim=(2, 3)).reshape(b, 1)),
             detrend_mode.mean(dim=(2, 3)).reshape(b, 1),
             hf_ratio.mean(dim=(2, 3)).reshape(b, 1),
             torch.log(s_eff_slab + 1e-4) * 0.25,
@@ -841,6 +871,15 @@ def create_v13_model(nx: int = 64, ny: int = 64, nz: int = 32, model_size: str =
     cfg.update(overrides)
     cfg["variant"] = "v13"
     return PotentialFieldTransformer3DV13(nx, ny, nz, **cfg)
+
+
+def create_v13_ground_model(nx: int = 64, ny: int = 64, nz: int = 32, model_size: str = "heavy", **overrides):
+    """Instantiate a 6-channel ground-gz drop-in v13_ground model (pruned v13 backbone, no FTG)."""
+    from v12.model import PotentialFieldTransformer3DV12
+    cfg = dict(V13_GROUND_SIZE_PRESETS[model_size])
+    cfg.update(overrides)
+    cfg["variant"] = "v13_ground"
+    return PotentialFieldTransformer3DV12(nx, ny, nz, **cfg)
 
 
 def load_v12_to_v13_warmstart(

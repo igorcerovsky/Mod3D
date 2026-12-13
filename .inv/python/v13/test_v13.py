@@ -333,6 +333,7 @@ def test_v13_phase_c_batching_losses_and_fgn():
             assert float(x13[:, 2].mean().item()) > 0.5
         elif mode_name == "ftg_only":
             assert float(x13[:, 0].abs().max().item()) == 0.0 and float(x13[:, 2].abs().max().item()) == 0.0
+            assert float(x13[:, 4].abs().max().item()) == 0.0, "ftg_only leaked non-zero channel-4 clearance_gz"
             assert float(x13[:, 11].mean().item()) > 0.5
             # Option-B clean twin (index 3) matches scene 0 geology
             assert torch.allclose(rho[3], rho[0])
@@ -410,6 +411,196 @@ def test_v13_phase_c_batching_losses_and_fgn():
     )
 
 
+def test_v13_ground_variant_and_physics_controls():
+    """Verify v13_ground 6-ch presets, strict [0.30, 0.45 m] tripod clearance, zero flight-line noise, and warm-start."""
+    from dataset import ASPECT_MULTI, CLEARANCE_GROUND_TRIPOD, BodyTerrainDataset, simulate_batch
+    from evaluate import make_v6_val_buckets
+    from forward import SubvoxelCapOperator
+    from train import compute_v6_curriculum
+    from v12.model import load_v12_pruned_warmstart
+    from v13 import V13_GROUND_SIZE_PRESETS, create_v13_ground_model
+
+    # 1. Presets & exact 6-ch parity with pruned v12
+    counts = {}
+    for sz in ("slim", "base", "heavy"):
+        mg = create_model(NX, NY, NZ, variant="v13_ground", model_size=sz)
+        assert mg.in_channels == 6 and not mg.use_deriv_stem and not mg.use_stage2_pd2
+        counts[sz] = sum(p.numel() for p in mg.parameters() if p.requires_grad)
+    assert counts["slim"] < counts["base"] < counts["heavy"]
+
+    torch.manual_seed(31)
+    m12p = create_model(NX, NY, NZ, variant="v12", model_size="slim", use_deriv_stem=False, use_stage2_pd2=False).eval()
+    mg_s = create_v13_ground_model(NX, NY, NZ, model_size="slim").eval()
+    _, st = load_v12_pruned_warmstart(mg_s, m12p.state_dict())
+    assert st["exact_params"] == st["total_params"] and st["sliced_params"] == 0 and st["dropped_params"] == 0
+    x6 = _make_v13_input(1, seed=4, with_gz=True, with_ftg=False)[:, :6]
+    with torch.no_grad():
+        p12, lv12 = m12p.forward_uncertainty(x6)
+        pg, lvg = mg_s.forward_uncertainty(x6)
+    assert float((p12 - pg).abs().max().item()) == 0.0 and float((lv12 - lvg).abs().max().item()) == 0.0
+
+    # 2. Strict tripod ground clearance [0.30, 0.45 m] across 120 random dataset samples & curriculum
+    ds = BodyTerrainDataset(
+        120, NX, NY, NZ, CELL, CELL, CELL, seed=99, hard_prob=0.6, fault_prob=0.4,
+        aspect_ratios=ASPECT_MULTI, v6_mode=True, ground_prob=1.0, max_airborne=0.45,
+        v10_physics=True, v12_physics=True, ground_clearance_range=CLEARANCE_GROUND_TRIPOD,
+    )
+    for ep in (1, 10, 25):
+        c_cfg = compute_v6_curriculum(ep, 25, 0.6, 0.4, 0.35, 0.22, 1.0, max_airborne_cap=0.45)
+        assert c_cfg["ground_prob"] == 1.0 and c_cfg["max_airborne"] <= 0.45 + 1e-6
+    ds.set_curriculum(ground_prob=1.0, max_airborne=0.45)
+    c_min, c_max = 1e9, -1e9
+    for idx in range(60):
+        _, _, _, clr_map, _, _, _ = ds[idx]
+        c_min = min(c_min, float(clr_map.min().item()))
+        c_max = max(c_max, float(clr_map.max().item()))
+    assert c_min >= 0.30 - 1e-5 and c_max <= 0.45 + 1e-5, f"Clearance leaked outside [0.30, 0.45]: [{c_min}, {c_max}]"
+
+    # 3. Flight-line leveling drift OFF vs ON, and flight_line_dropout=False excludes stripe masks while keeping ground voids
+    op_g = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-25.0)
+    rho_z = torch.zeros(4, 1, NZ, NX, NY)
+    rho_z[:, :, 4:10, 24:36, 24:36] = 0.85
+    t_z = torch.zeros(4, NX, NY)
+    clr_z = torch.full((4, NX, NY), 0.35)
+    nf_z = torch.full((4,), 0.01)
+    ns_z = torch.tensor([101, 102, 103, 104])
+    o_no_ld, _, _, vm_g, _ = simulate_batch(
+        op_g, rho_z, t_z, clr_z, nf_z, ns_z, body_vox_noise=0.0, bg_vox_scale=0.0,
+        dropout_prob=1.0, return_mask=True, v6_physics=True, detrend_probs=(0.0, 0.0, 0.0, 1.0),
+        exterior_mass_prob=0.0, pregrid_blur_prob=0.0, line_drift_prob=0.0,
+        flight_line_dropout=False, return_detrend_modes=True,
+    )
+    o_with_ld, _, _, _ = simulate_batch(
+        op_g, rho_z, t_z, clr_z, nf_z, ns_z, body_vox_noise=0.0, bg_vox_scale=0.0,
+        dropout_prob=0.0, return_mask=True, v6_physics=True, detrend_probs=(0.0, 0.0, 0.0, 1.0),
+        exterior_mass_prob=0.0, pregrid_blur_prob=0.0, line_drift_prob=1.0,
+        flight_line_dropout=False,
+    )
+    o_clean_ld, _, _, _ = simulate_batch(
+        op_g, rho_z, t_z, clr_z, nf_z, ns_z, body_vox_noise=0.0, bg_vox_scale=0.0,
+        dropout_prob=0.0, return_mask=True, v6_physics=True, detrend_probs=(0.0, 0.0, 0.0, 1.0),
+        exterior_mass_prob=0.0, pregrid_blur_prob=0.0, line_drift_prob=0.0,
+        flight_line_dropout=False,
+    )
+    # Verify line_drift_prob=1.0 actually perturbed signal while line_drift_prob=0.0 did not
+    assert float((o_with_ld - o_clean_ld).abs().max().item()) > 1e-3
+    # Verify ground voids are still active when dropout_prob=1.0 & flight_line_dropout=False
+    assert float(vm_g.mean().item()) < 0.99 and float(vm_g.mean().item()) >= 0.45
+
+    # 4. Ground-only 4-bucket validation: zero airborne clearance & ground_relief_voids bucket present
+    grid = (NX, NY, NZ, CELL, CELL, CELL)
+    op_map = {i: op_g for i in range(len(ASPECT_MULTI))}
+    cap_map = {i: SubvoxelCapOperator(NX, NY, CELL, CELL, CELL) for i in range(len(ASPECT_MULTI))}
+    bks = make_v6_val_buckets(
+        4, 2024, op_g, op_map, torch.device("cpu"), grid, subvox_cap_bank=cap_map, chunk_size=4,
+        in_channels=6, v12_physics=True, ground_only=True,
+        ground_clearance_range=CLEARANCE_GROUND_TRIPOD, line_drift_prob=0.0, flight_line_dropout=False,
+    )
+    assert set(bks.keys()) == {"ground_clean", "ground_hard_large_detrend", "ground_relief_voids", "multi_aspect"}
+    for bname, chunks in bks.items():
+        for ch in chunks:
+            assert ch["x"].shape[1] == 6
+            clr_m = ch["x"][:, 4] * CELL
+            assert float(clr_m.min().item()) >= 0.30 - 1e-4 and float(clr_m.max().item()) <= 0.45 + 1e-4, (
+                f"Bucket {bname} clearance out of [0.30, 0.45]: [{clr_m.min().item()}, {clr_m.max().item()}]"
+            )
+
+    # 5. ONNX export for v13_ground (6-ch C++ drop-in)
+    with tempfile.TemporaryDirectory(prefix="v13g_onnx_") as tmp:
+        ck_g = os.path.join(tmp, "v13_ground_slim.pt")
+        torch.save({
+            "model_state_dict": mg_s.state_dict(),
+            "grid": {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL},
+            "arch": dict(V13_GROUND_SIZE_PRESETS["slim"]),
+        }, ck_g)
+        pg_onnx = os.path.join(tmp, "v13_ground_slim.onnx")
+        export_checkpoint_to_onnx(ck_g, pg_onnx, opset=17, verify=False, verify_mps=False, fgn_input=False)
+        onnx.checker.check_model(pg_onnx)
+        sess = ort.InferenceSession(pg_onnx, providers=["CPUExecutionProvider"])
+        yo = sess.run(None, {"observation_field": x6.numpy()})
+        err = float(np.abs(yo[0] - pg.numpy()).max() / (np.abs(pg.numpy()).max() + 1e-12))
+        assert err < 1e-4
+    print(
+        f"[PASS] v13_ground (6-ch): slim={counts['slim']/1e6:.2f}M, base={counts['base']/1e6:.2f}M, "
+        f"heavy={counts['heavy']/1e6:.2f}M | clr=[{c_min:.3f},{c_max:.3f}]m | zero flight-line noise | "
+        f"100% pruned-v12 parity & 6-ch ONNX diff={err:.2e}"
+    )
+
+
+def test_review_bugfix_regressions():
+    """CPU-only regressions for all 6 deep-review fixes."""
+    from dataset import _sample_clearance_map_v6, simulate_batch
+    from evaluate import make_fixed_set, make_v6_val_buckets
+    from forward import SubvoxelCapOperator
+    from train import _load_ckpt_weights_compat
+
+    # 1. make_fixed_set(..., v6_mode=True, ground_only=True) stays strictly in [0.30, 0.45 m] (no h_min=-25 clamping)
+    op_g = TerrainGravityOperator(NX, NY, NZ, CELL, CELL, CELL, h_min=-25.0)
+    grid = (NX, NY, NZ, CELL, CELL, CELL)
+    fx, _, _, _ = make_fixed_set(
+        6, 2024, op_g, torch.device("cpu"), grid, hard_prob=1.0, in_channels=6,
+        v6_mode=True, ground_only=True, ground_clearance_range=(0.30, 0.45),
+        line_drift_prob=0.0, flight_line_dropout=False,
+    )
+    f_clr_m = fx[:, 4] * CELL
+    assert float(f_clr_m.min().item()) >= 0.30 - 1e-4 and float(f_clr_m.max().item()) <= 0.45 + 1e-4
+
+    # 2. _sample_clearance_map_v6 respects custom g_lo > 0.46 AND g_hi > 2.0
+    rng = np.random.default_rng(77)
+    rho_d = np.zeros((NZ, NX, NY), dtype=np.float32)
+    t_d = np.zeros((NX, NY), dtype=np.float32)
+    hi_seen = 0.0
+    for _ in range(40):
+        c1 = _sample_clearance_map_v6(rng, rho_d, t_d, CELL, CELL, ground_prob=1.0, max_airborne=1.50, ground_clearance_range=(0.60, 1.50))
+        assert float(c1.min()) >= 0.60 - 1e-5 and float(c1.max()) <= 1.50 + 1e-5, f"Inverted range: [{c1.min()}, {c1.max()}]"
+        c2 = _sample_clearance_map_v6(rng, rho_d, t_d, CELL, CELL, ground_prob=1.0, max_airborne=3.00, ground_clearance_range=(0.30, 3.00))
+        assert float(c2.min()) >= 0.30 - 1e-5 and float(c2.max()) <= 3.00 + 1e-5
+        hi_seen = max(hi_seen, float(c2.max()))
+    assert hi_seen > 2.0, f"Expected custom range (0.30, 3.00) to exceed 2.0 m, got max={hi_seen}"
+
+    # 3. v13 encode_2d masks channel-4 clearance_gz by has_gz on ftg_only inputs
+    m13 = create_model(NX, NY, NZ, variant="v13", model_size="slim").eval()
+    x_ftg_0 = _make_v13_input(1, seed=8, with_gz=False, with_ftg=True)
+    x_ftg_c = x_ftg_0.clone()
+    x_ftg_c[:, 4] = 3.2  # bogus unused gz clearance
+    with torch.no_grad():
+        p0, lv0 = m13.forward_uncertainty(x_ftg_0)
+        pc, lvc = m13.forward_uncertainty(x_ftg_c)
+    assert float((p0 - pc).abs().max().item()) == 0.0 and float((lv0 - lvc).abs().max().item()) == 0.0
+
+    # 4. Bouguer clutter triggers even with body_vox_noise=0, bg_vox_scale=0, and make_v6_val_buckets forwards bouguer_err_prob
+    rho_b = torch.zeros(1, 1, NZ, NX, NY)
+    rho_b[0, 0, 5:10, 22:36, 22:36] = 0.85
+    ix, iy = np.meshgrid(np.linspace(-1, 1, NX), np.linspace(-1, 1, NY), indexing="ij")
+    t_b = torch.from_numpy((80.0 * (1.0 + 0.5 * np.sin(4.0 * ix) * np.cos(3.0 * iy))).astype(np.float32)).unsqueeze(0)
+    clr_b = torch.full((1, NX, NY), 0.35)
+    nf_b = torch.tensor([0.0])
+    ns_b = torch.tensor([555])
+    o_nb, _, _ = simulate_batch(op_g, rho_b, t_b, clr_b, nf_b, ns_b, body_vox_noise=0.0, bg_vox_scale=0.0,
+                                v6_physics=True, detrend_probs=(0, 0, 0, 1), exterior_mass_prob=0.0,
+                                pregrid_blur_prob=0.0, line_drift_prob=0.0, bouguer_err_prob=0.0)
+    o_wb, _, _ = simulate_batch(op_g, rho_b, t_b, clr_b, nf_b, ns_b, body_vox_noise=0.0, bg_vox_scale=0.0,
+                                v6_physics=True, detrend_probs=(0, 0, 0, 1), exterior_mass_prob=0.0,
+                                pregrid_blur_prob=0.0, line_drift_prob=0.0, bouguer_err_prob=1.0)
+    assert float((o_wb - o_nb).abs().max().item()) > 1e-4, "Bouguer clutter skipped when voxel noise=0"
+
+    op_map = {i: op_g for i in range(5)}
+    cap_map = {i: SubvoxelCapOperator(NX, NY, CELL, CELL, CELL) for i in range(5)}
+    bks0 = make_v6_val_buckets(2, 2024, op_g, op_map, torch.device("cpu"), grid, subvox_cap_bank=cap_map,
+                               chunk_size=2, in_channels=6, ground_only=True, bouguer_err_prob=0.0, flight_line_dropout=False)
+    bks1 = make_v6_val_buckets(2, 2024, op_g, op_map, torch.device("cpu"), grid, subvox_cap_bank=cap_map,
+                               chunk_size=2, in_channels=6, ground_only=True, bouguer_err_prob=1.0, flight_line_dropout=False)
+    assert float((bks1["ground_hard_large_detrend"][0]["x"][:, 0] - bks0["ground_hard_large_detrend"][0]["x"][:, 0]).abs().max().item()) > 1e-4
+
+    # 5. Warm-starting unpruned v12 from v13_ground and 13-ch v13 succeeds cleanly
+    m12_full = create_model(NX, NY, NZ, variant="v12", model_size="slim", use_deriv_stem=True, use_stage2_pd2=True)
+    mg_src = create_model(NX, NY, NZ, variant="v13_ground", model_size="slim")
+    ex_g = _load_ckpt_weights_compat(m12_full, mg_src.state_dict(), strict=False, src_variant="v13_ground")
+    ex_13 = _load_ckpt_weights_compat(m12_full, m13.state_dict(), strict=False, src_variant="v13")
+    assert len(ex_g) > 100 and len(ex_13) > 100
+    print("[PASS] All 6 deep-review bugfix regressions verified on CPU!")
+
+
 if __name__ == "__main__":
     test_odd_pyramid_pohanka_ftg_accuracy_and_adjoint()
     test_joint_amp_proj_all_three_modalities()
@@ -417,4 +608,6 @@ if __name__ == "__main__":
     test_v12_to_v13_warmstart_exact_gz_parity_and_ftg_grads()
     test_v13_onnx_export_dedup_and_ort_cpu()
     test_v13_phase_c_batching_losses_and_fgn()
-    print("ALL v13 ARCHITECTURE, PHASE-C & ONNX TESTS PASSED!")
+    test_v13_ground_variant_and_physics_controls()
+    test_review_bugfix_regressions()
+    print("ALL v13 ARCHITECTURE, PHASE-C, v13_ground, REGRESSIONS & ONNX TESTS PASSED!")

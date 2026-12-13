@@ -414,25 +414,54 @@ def compute_calibration_metrics(pred, truth, log_var, terrain=None, dz=50.0, log
 
 def make_fixed_set(n, seed, op, device, grid, hard_prob=0.0, in_channels=2,
                    fault_prob=0.0, clearance_range=None, dropout_prob=0.0,
-                   clearance_clamp=4.0, v6_mode=False, return_detrend_modes=False):
+                   clearance_clamp=4.0, v6_mode=False, return_detrend_modes=False,
+                   ground_only: bool = False, ground_clearance_range=None,
+                   line_drift_prob: float | None = None, flight_line_dropout: bool = True,
+                   bouguer_err_prob: float | None = None):
     """Deterministic validation tensors on ``device``: obs (B,C,H,W), truth, clean, z_obs."""
     from dataset import (
-        CLEARANCE, BodyTerrainDataset, build_v5_input, build_v7_input, simulate_batch, terrain_channel,
+        CLEARANCE, CLEARANCE_AIRBORNE_V6, CLEARANCE_GROUND_TRIPOD, GROUND_PROB_V6,
+        BodyTerrainDataset, build_v5_input, build_v7_input, simulate_batch, terrain_channel,
     )
     nx, ny, nz, dx, dy, dz = grid
-    cr = CLEARANCE if clearance_range is None else clearance_range
-    ds = BodyTerrainDataset(n, nx, ny, nz, dx, dy, dz, seed=seed, hard_prob=hard_prob,
-                            fault_prob=fault_prob, clearance_range=cr, v6_mode=v6_mode)
+    g_rng = (
+        CLEARANCE_GROUND_TRIPOD if ground_clearance_range is None
+        else (float(ground_clearance_range[0]), float(ground_clearance_range[1]))
+    ) if ground_only else (
+        (0.30, 2.0) if ground_clearance_range is None
+        else (float(ground_clearance_range[0]), float(ground_clearance_range[1]))
+    )
+    cr = (g_rng if ground_only else CLEARANCE) if clearance_range is None else clearance_range
+    ds = BodyTerrainDataset(
+        n, nx, ny, nz, dx, dy, dz, seed=seed, hard_prob=hard_prob,
+        fault_prob=fault_prob, clearance_range=cr, v6_mode=v6_mode,
+        ground_prob=(1.0 if ground_only else GROUND_PROB_V6),
+        max_airborne=(max(g_rng[0], g_rng[1]) if ground_only else CLEARANCE_AIRBORNE_V6[1]),
+        ground_clearance_range=g_rng,
+    )
     items = [ds[i] for i in range(n)]
     if v6_mode:
         rho, _uid, t, c, nf, ns = (torch.stack([it[k] for it in items]) for k in range(6))
     else:
         rho, t, c, nf, ns = (torch.stack([it[k] for it in items]) for k in range(5))
     rho, t, c, nf = rho.to(device), t.to(device), c.to(device), nf.to(device)
+    sim_extra = {}
+    if ground_only:
+        sim_extra["line_drift_prob"] = 0.0 if line_drift_prob is None else max(0.0, float(line_drift_prob))
+        sim_extra["flight_line_dropout"] = bool(flight_line_dropout)
+        if bouguer_err_prob is not None:
+            sim_extra["bouguer_err_prob"] = max(0.0, float(bouguer_err_prob))
+    else:
+        if line_drift_prob is not None:
+            sim_extra["line_drift_prob"] = max(0.0, float(line_drift_prob))
+        if not flight_line_dropout:
+            sim_extra["flight_line_dropout"] = False
+        if bouguer_err_prob is not None:
+            sim_extra["bouguer_err_prob"] = max(0.0, float(bouguer_err_prob))
     if in_channels >= 6:
         obs, clean, z_obs, vm, dmodes = simulate_batch(
             op, rho, t, c, nf, ns, dropout_prob=dropout_prob, return_mask=True,
-            v6_physics=v6_mode, return_detrend_modes=True,
+            v6_physics=v6_mode, return_detrend_modes=True, **sim_extra,
         )
         x = build_v7_input(
             obs, t, nz * dz, valid_mask=vm, aspect=dz / dx, clearance=c,
@@ -442,12 +471,12 @@ def make_fixed_set(n, seed, op, device, grid, hard_prob=0.0, in_channels=2,
         if v6_mode:
             obs, clean, z_obs, vm, dmodes = simulate_batch(
                 op, rho, t, c, nf, ns, dropout_prob=dropout_prob, return_mask=True,
-                v6_physics=True, return_detrend_modes=True,
+                v6_physics=True, return_detrend_modes=True, **sim_extra,
             )
         else:
             obs, clean, z_obs, vm = simulate_batch(
                 op, rho, t, c, nf, ns, dropout_prob=dropout_prob, return_mask=True,
-                v6_physics=False,
+                v6_physics=False, **sim_extra,
             )
             dmodes = ["raw"] * n
         if in_channels >= 5:
@@ -460,10 +489,10 @@ def make_fixed_set(n, seed, op, device, grid, hard_prob=0.0, in_channels=2,
     else:
         if v6_mode:
             obs, clean, z_obs, dmodes = simulate_batch(
-                op, rho, t, c, nf, ns, v6_physics=True, return_detrend_modes=True,
+                op, rho, t, c, nf, ns, v6_physics=True, return_detrend_modes=True, **sim_extra,
             )
         else:
-            obs, clean, z_obs = simulate_batch(op, rho, t, c, nf, ns)
+            obs, clean, z_obs = simulate_batch(op, rho, t, c, nf, ns, **sim_extra)
             dmodes = ["raw"] * n
         x = torch.cat([obs, terrain_channel(t, nz * dz)], dim=1)
     if return_detrend_modes:
@@ -550,45 +579,90 @@ def make_v6_val_buckets(
     in_channels: int = 5,
     v10_physics: bool = False,
     v12_physics: bool = False,
+    ground_only: bool = False,
+    ground_clearance_range: tuple[float, float] | None = None,
+    line_drift_prob: float | None = None,
+    flight_line_dropout: bool = True,
+    bouguer_err_prob: float | None = None,
 ):
-    """Build 4 stratified v6/v7 validation buckets matching primary ground + large + airborne + multi-aspect:
+    """Build 4 stratified v6/v7 validation buckets matching primary ground + large + airborne + multi-aspect.
 
-      - ``ground_clean``: primary ground ``[0.30..2.0 m]``, clean/moderate anomalies, raw/mild clutter
-      - ``ground_hard_large_detrend``: primary ground, hard faults + large landfills/basins + Mod3D detrending
-      - ``airborne_relief_drape``: secondary relief-drape airborne ``[2..160+ m]`` + line drift + oblique masks
-      - ``multi_aspect``: mixed ground/airborne across all ``ASPECT_MULTI`` ratios ``[0.55..1.40]``
+    When ``ground_only=True``, all 4 buckets evaluate strict ground-survey clearances
+    (default tripod ``[0.30..0.45 m]``) with zero flight-line leveling drift and no flight traverse
+    masks, replacing ``airborne_relief_drape`` with ``ground_relief_voids``.
     """
-    from dataset import ASPECT_MULTI, CLEARANCE_AIRBORNE_V6
+    from dataset import ASPECT_MULTI, CLEARANCE_AIRBORNE_V6, CLEARANCE_GROUND_TRIPOD
 
     ratios = tuple(ASPECT_MULTI if aspect_ratios is None else aspect_ratios)
     canon_idx = ratios.index(1.0) if 1.0 in ratios else 0
     canon_op_map = {0: canonical_op}
     canon_cap_map = None if subvox_cap_bank is None else {0: subvox_cap_bank.get(canon_idx)}
 
-    specs = (
-        ("ground_clean", 0, (1.0,), canon_op_map, canon_cap_map, 0,
-         {"hard_prob": 0.15, "fault_prob": 0.10, "large_prob": 0.05, "ground_prob": 1.0, "max_airborne": 2.0},
-         {"dropout_prob": 0.08, "v6_physics": True, "detrend_probs": (0.0, 0.0, 0.0, 1.0),
-          "exterior_mass_prob": 0.0, "pregrid_blur_prob": 0.0, "line_drift_prob": 0.0,
-          "bouguer_err_prob": 0.0, "subvox_cap_prob": 0.0}),
-        ("ground_hard_large_detrend", 1000, (1.0,), canon_op_map, canon_cap_map, 0,
-         {"hard_prob": 0.78, "fault_prob": 0.55, "large_prob": 0.45, "ground_prob": 1.0, "max_airborne": 2.0},
-         {"dropout_prob": 0.35, "v6_physics": True, "detrend_probs": (0.45, 0.35, 0.20, 0.0),
-          "exterior_mass_prob": 0.50, "pregrid_blur_prob": 0.25, "line_drift_prob": 0.25,
-          "bouguer_err_prob": 0.0, "subvox_cap_prob": 0.0}),
-        ("airborne_relief_drape", 2000, (1.0,), canon_op_map, canon_cap_map, 0,
-         {"hard_prob": 0.45, "fault_prob": 0.35, "large_prob": 0.25, "ground_prob": 0.0,
-          "max_airborne": CLEARANCE_AIRBORNE_V6[1]},
-         {"dropout_prob": 0.35, "v6_physics": True, "detrend_probs": (0.35, 0.30, 0.15, 0.20),
-          "exterior_mass_prob": 0.40, "pregrid_blur_prob": 0.20, "line_drift_prob": 0.45,
-          "bouguer_err_prob": 0.0, "subvox_cap_prob": 0.0}),
-        ("multi_aspect", 3000, ratios, op_bank, subvox_cap_bank, None,
-         {"hard_prob": 0.55, "fault_prob": 0.40, "large_prob": 0.25, "ground_prob": 0.67,
-          "max_airborne": CLEARANCE_AIRBORNE_V6[1]},
-         {"dropout_prob": 0.30, "v6_physics": True, "detrend_probs": (0.35, 0.25, 0.15, 0.25),
-          "exterior_mass_prob": 0.35, "pregrid_blur_prob": 0.20, "line_drift_prob": 0.30,
-          "bouguer_err_prob": 0.0, "subvox_cap_prob": 0.0}),
-    )
+    if ground_only:
+        g_rng = CLEARANCE_GROUND_TRIPOD if ground_clearance_range is None else (
+            float(ground_clearance_range[0]), float(ground_clearance_range[1]),
+        )
+        g_hi = max(g_rng[0], g_rng[1])
+        ld_p = 0.0 if line_drift_prob is None else max(0.0, float(line_drift_prob))
+        bg_p = 0.25 if bouguer_err_prob is None else max(0.0, float(bouguer_err_prob))
+        fld = bool(flight_line_dropout)
+        specs = (
+            ("ground_clean", 0, (1.0,), canon_op_map, canon_cap_map, 0,
+             {"hard_prob": 0.15, "fault_prob": 0.10, "large_prob": 0.05, "ground_prob": 1.0,
+              "max_airborne": g_hi, "ground_clearance_range": g_rng},
+             {"dropout_prob": 0.08, "v6_physics": True, "detrend_probs": (0.0, 0.0, 0.0, 1.0),
+              "exterior_mass_prob": 0.0, "pregrid_blur_prob": 0.0, "line_drift_prob": 0.0,
+              "flight_line_dropout": fld, "bouguer_err_prob": 0.0, "subvox_cap_prob": 0.0}),
+            ("ground_hard_large_detrend", 1000, (1.0,), canon_op_map, canon_cap_map, 0,
+             {"hard_prob": 0.78, "fault_prob": 0.55, "large_prob": 0.45, "ground_prob": 1.0,
+              "max_airborne": g_hi, "ground_clearance_range": g_rng},
+             {"dropout_prob": 0.35, "v6_physics": True, "detrend_probs": (0.45, 0.35, 0.20, 0.0),
+              "exterior_mass_prob": 0.50, "pregrid_blur_prob": 0.25, "line_drift_prob": ld_p,
+              "flight_line_dropout": fld, "bouguer_err_prob": bg_p, "subvox_cap_prob": 0.0}),
+            ("ground_relief_voids", 2000, (1.0,), canon_op_map, canon_cap_map, 0,
+             {"hard_prob": 0.55, "fault_prob": 0.45, "large_prob": 0.25, "ground_prob": 1.0,
+              "max_airborne": g_hi, "ground_clearance_range": g_rng},
+             {"dropout_prob": 0.45, "v6_physics": True, "detrend_probs": (0.35, 0.30, 0.15, 0.20),
+              "exterior_mass_prob": 0.40, "pregrid_blur_prob": 0.20, "line_drift_prob": ld_p,
+              "flight_line_dropout": fld, "bouguer_err_prob": bg_p, "subvox_cap_prob": 0.0}),
+            ("multi_aspect", 3000, ratios, op_bank, subvox_cap_bank, None,
+             {"hard_prob": 0.55, "fault_prob": 0.40, "large_prob": 0.25, "ground_prob": 1.0,
+              "max_airborne": g_hi, "ground_clearance_range": g_rng},
+             {"dropout_prob": 0.30, "v6_physics": True, "detrend_probs": (0.35, 0.25, 0.15, 0.25),
+              "exterior_mass_prob": 0.35, "pregrid_blur_prob": 0.20, "line_drift_prob": ld_p,
+              "flight_line_dropout": fld, "bouguer_err_prob": bg_p, "subvox_cap_prob": 0.0}),
+        )
+    else:
+        g_rng_opt = {} if ground_clearance_range is None else {"ground_clearance_range": ground_clearance_range}
+        bg_p = 0.0 if bouguer_err_prob is None else max(0.0, float(bouguer_err_prob))
+        fld = bool(flight_line_dropout)
+        specs = (
+            ("ground_clean", 0, (1.0,), canon_op_map, canon_cap_map, 0,
+             {"hard_prob": 0.15, "fault_prob": 0.10, "large_prob": 0.05, "ground_prob": 1.0, "max_airborne": 2.0, **g_rng_opt},
+             {"dropout_prob": 0.08, "v6_physics": True, "detrend_probs": (0.0, 0.0, 0.0, 1.0),
+              "exterior_mass_prob": 0.0, "pregrid_blur_prob": 0.0, "line_drift_prob": 0.0,
+              "flight_line_dropout": fld, "bouguer_err_prob": 0.0, "subvox_cap_prob": 0.0}),
+            ("ground_hard_large_detrend", 1000, (1.0,), canon_op_map, canon_cap_map, 0,
+             {"hard_prob": 0.78, "fault_prob": 0.55, "large_prob": 0.45, "ground_prob": 1.0, "max_airborne": 2.0, **g_rng_opt},
+             {"dropout_prob": 0.35, "v6_physics": True, "detrend_probs": (0.45, 0.35, 0.20, 0.0),
+              "exterior_mass_prob": 0.50, "pregrid_blur_prob": 0.25,
+              "line_drift_prob": (0.25 if line_drift_prob is None else float(line_drift_prob)),
+              "flight_line_dropout": fld, "bouguer_err_prob": bg_p, "subvox_cap_prob": 0.0}),
+            ("airborne_relief_drape", 2000, (1.0,), canon_op_map, canon_cap_map, 0,
+             {"hard_prob": 0.45, "fault_prob": 0.35, "large_prob": 0.25, "ground_prob": 0.0,
+              "max_airborne": CLEARANCE_AIRBORNE_V6[1], **g_rng_opt},
+             {"dropout_prob": 0.35, "v6_physics": True, "detrend_probs": (0.35, 0.30, 0.15, 0.20),
+              "exterior_mass_prob": 0.40, "pregrid_blur_prob": 0.20,
+              "line_drift_prob": (0.45 if line_drift_prob is None else float(line_drift_prob)),
+              "flight_line_dropout": fld, "bouguer_err_prob": bg_p, "subvox_cap_prob": 0.0}),
+            ("multi_aspect", 3000, ratios, op_bank, subvox_cap_bank, None,
+             {"hard_prob": 0.55, "fault_prob": 0.40, "large_prob": 0.25, "ground_prob": 0.67,
+              "max_airborne": CLEARANCE_AIRBORNE_V6[1], **g_rng_opt},
+             {"dropout_prob": 0.30, "v6_physics": True, "detrend_probs": (0.35, 0.25, 0.15, 0.25),
+              "exterior_mass_prob": 0.35, "pregrid_blur_prob": 0.20,
+              "line_drift_prob": (0.30 if line_drift_prob is None else float(line_drift_prob)),
+              "flight_line_dropout": fld, "bouguer_err_prob": bg_p, "subvox_cap_prob": 0.0}),
+        )
 
     out = {}
     for name, s_off, r_tuple, o_map, c_map, f_idx, d_kw, s_kw in specs:
@@ -609,7 +683,11 @@ def make_v6_val_buckets(
 
 def make_category_showcase(op, device, grid, seed=4024, max_tries=120, in_channels=2,
                            clearance_clamp=4.0, samples_per_category=1, random_val=False,
-                           v6_physics=False, return_detrend_modes=False):
+                           v6_physics=False, return_detrend_modes=False,
+                           ground_only: bool = False,
+                           ground_clearance_range: tuple[float, float] | None = None,
+                           line_drift_prob: float | None = None,
+                           flight_line_dropout: bool = True):
     """Curate showcase samples spanning all lithology & hard-scene categories.
 
     Returns ``(obs_x, truth, clean, z_obs, labels)`` with ``8 * samples_per_category`` samples
@@ -679,7 +757,10 @@ def make_category_showcase(op, device, grid, seed=4024, max_tries=120, in_channe
                 else:
                     rho = random_bodies(rng, t, nz, dz, dx, hard_prob=0.0,
                                         scene_type=scene_type if can_hard else None)
-                if v6_physics:
+                if ground_only:
+                    g_lo, g_hi = (0.30, 0.45) if ground_clearance_range is None else ground_clearance_range
+                    c = np.float32(rng.uniform(g_lo, max(g_lo, g_hi)))
+                elif v6_physics:
                     c = np.float32(rng.uniform(0.30, 2.0) if rng.random() < GROUND_PROB_V6
                                    else float(np.exp(rng.uniform(np.log(CLEARANCE_AIRBORNE_V6[0]),
                                                                  np.log(CLEARANCE_AIRBORNE_V6[1])))))
@@ -702,10 +783,16 @@ def make_category_showcase(op, device, grid, seed=4024, max_tries=120, in_channe
     clear_t = torch.stack(clearances).to(device)
     nf_t = torch.stack(noise_fracs).to(device)
     ns_t = torch.stack(noise_seeds)
+    show_sim_kw = {}
+    if ground_only:
+        show_sim_kw["line_drift_prob"] = 0.0 if line_drift_prob is None else max(0.0, float(line_drift_prob))
+        show_sim_kw["flight_line_dropout"] = bool(flight_line_dropout)
+    elif line_drift_prob is not None:
+        show_sim_kw["line_drift_prob"] = max(0.0, float(line_drift_prob))
     if in_channels >= 6:
         obs, clean, z_obs, dmodes = simulate_batch(
             op, rho_t, terr_t, clear_t, nf_t, ns_t, v6_physics=v6_physics,
-            return_detrend_modes=True,
+            return_detrend_modes=True, **show_sim_kw,
         )
         x = build_v7_input(
             obs, terr_t, nz * dz, aspect=dz / dx, clearance=clear_t,
@@ -715,6 +802,7 @@ def make_category_showcase(op, device, grid, seed=4024, max_tries=120, in_channe
         if v6_physics:
             obs, clean, z_obs, dmodes = simulate_batch(
                 op, rho_t, terr_t, clear_t, nf_t, ns_t, v6_physics=True, return_detrend_modes=True,
+                **show_sim_kw,
             )
         else:
             obs, clean, z_obs = simulate_batch(op, rho_t, terr_t, clear_t, nf_t, ns_t, v6_physics=False)
@@ -767,7 +855,10 @@ def _infer_eval_model_cfg(model, clearance_clamp=None):
 
 
 @torch.no_grad()
-def export_examples_figure(model, op, device, grid, out_path, epoch=None, clearance_clamp=None):
+def export_examples_figure(model, op, device, grid, out_path, epoch=None, clearance_clamp=None,
+                           ground_only: bool = False, ground_clearance_range=None,
+                           line_drift_prob: float | None = None, flight_line_dropout: bool = True,
+                           bouguer_err_prob: float | None = None):
     """Render the 16 dashboard validation & showcase X-Z cross-sections in ``training_monitor.png`` style.
 
     Arranges the 16 pairs (4 Std, 4 Hard, 8 curated category showcase) in an 8-row by 2-pair
@@ -783,9 +874,13 @@ def export_examples_figure(model, op, device, grid, out_path, epoch=None, cleara
     z_m = np.arange(nz) * dz
     _, _, in_ch, clr_clamp = _infer_eval_model_cfg(model, clearance_clamp=clearance_clamp)
 
-    sx, st, _, _ = make_fixed_set(4, 2024, op, device, grid, hard_prob=0.0, in_channels=in_ch, clearance_clamp=clr_clamp)
-    hx, ht, _, _ = make_fixed_set(4, 3024, op, device, grid, hard_prob=1.0, in_channels=in_ch, clearance_clamp=clr_clamp)
-    cx, ct, _, _, show_labels = make_category_showcase(op, device, grid, seed=4024, in_channels=in_ch, clearance_clamp=clr_clamp)
+    g_kw = dict(
+        ground_only=ground_only, ground_clearance_range=ground_clearance_range,
+        line_drift_prob=line_drift_prob, flight_line_dropout=flight_line_dropout,
+    )
+    sx, st, _, _ = make_fixed_set(4, 2024, op, device, grid, hard_prob=0.0, in_channels=in_ch, clearance_clamp=clr_clamp, bouguer_err_prob=bouguer_err_prob, **g_kw)
+    hx, ht, _, _ = make_fixed_set(4, 3024, op, device, grid, hard_prob=1.0, in_channels=in_ch, clearance_clamp=clr_clamp, bouguer_err_prob=bouguer_err_prob, **g_kw)
+    cx, ct, _, _, show_labels = make_category_showcase(op, device, grid, seed=4024, in_channels=in_ch, clearance_clamp=clr_clamp, **g_kw)
 
     all_x = torch.cat([sx, hx, cx], dim=0)
     all_t = torch.cat([st, ht, ct], dim=0)
@@ -868,6 +963,11 @@ def export_vol3d_snapshot(
     include_base=True,
     seed=4024,
     v6_physics=None,
+    ground_only: bool = False,
+    ground_clearance_range=None,
+    line_drift_prob: float | None = None,
+    flight_line_dropout: bool = True,
+    bouguer_err_prob: float | None = None,
 ):
     """Evaluate dashboard validation/showcase samples and write 3D volume sidecars."""
     nx, ny, nz, _, _, dz = grid
@@ -876,18 +976,28 @@ def export_vol3d_snapshot(
     if v6_physics is not None:
         is_v6 = bool(v6_physics)
 
+    g_kw = dict(
+        ground_only=ground_only, ground_clearance_range=ground_clearance_range,
+        line_drift_prob=line_drift_prob, flight_line_dropout=flight_line_dropout,
+    )
     cx, ct, _, cz, show_labels, c_dmodes = make_category_showcase(
         op, device, grid, seed=seed, in_channels=in_ch, clearance_clamp=clr_clamp,
         samples_per_category=samples_per_category, random_val=random_val, v6_physics=is_v6,
-        return_detrend_modes=True,
+        return_detrend_modes=True, **g_kw,
     )
 
     if include_base:
         n_base = max(4, int(samples_per_category)) if int(samples_per_category) > 1 else 4
         s_seed = None if random_val else (seed - 2000 if seed else 2024)
         h_seed = None if random_val else (seed - 1000 if seed else 3024)
-        sx, st, _, sz, s_dmodes = make_fixed_set(n_base, s_seed, op, device, grid, hard_prob=0.0, in_channels=in_ch, clearance_clamp=clr_clamp, v6_mode=is_v6, return_detrend_modes=True)
-        hx, ht, _, hz, h_dmodes = make_fixed_set(n_base, h_seed, op, device, grid, hard_prob=1.0, in_channels=in_ch, clearance_clamp=clr_clamp, v6_mode=is_v6, return_detrend_modes=True)
+        sx, st, _, sz, s_dmodes = make_fixed_set(
+            n_base, s_seed, op, device, grid, hard_prob=0.0, in_channels=in_ch, clearance_clamp=clr_clamp,
+            v6_mode=is_v6, return_detrend_modes=True, bouguer_err_prob=bouguer_err_prob, **g_kw,
+        )
+        hx, ht, _, hz, h_dmodes = make_fixed_set(
+            n_base, h_seed, op, device, grid, hard_prob=1.0, in_channels=in_ch, clearance_clamp=clr_clamp,
+            v6_mode=is_v6, return_detrend_modes=True, bouguer_err_prob=bouguer_err_prob, **g_kw,
+        )
         all_x = torch.cat([sx, hx, cx], dim=0)
         all_t = torch.cat([st, ht, ct], dim=0)
         all_z = torch.cat([sz, hz, cz], dim=0)
@@ -966,12 +1076,24 @@ def main():
     ap.add_argument("--showcase-only", action="store_true", help="omit standard/base set and export only category showcase")
     ap.add_argument("--fgn-k", type=int, default=1,
                     help="v11 FGN ensemble draws per scene (1 = deterministic z=0; >=2 = ensemble mean + Fair CRPS + spread)")
-    ap.add_argument("--ftg-mode", type=str, default="joint", choices=["joint", "ftg_only", "gz_only", "mixed"],
-                    help="v13 evaluation modality: joint (gz + airborne FTG), ftg_only, gz_only, or mixed")
+    ap.add_argument("--ftg-mode", type=str, default=None, choices=["joint", "ftg_only", "gz_only", "mixed"],
+                    help="v13 evaluation modality: joint, ftg_only, gz_only, or mixed (default: gz_only when --ground-only, else joint)")
     ap.add_argument("--ftg-height-m", type=float, default=80.0,
                     help="v13 airborne FTG drape height AGL [m] (default: 80.0)")
     ap.add_argument("--ftg-noise-e", type=float, default=3.0,
                     help="v13 airborne FTG noise RMS [Eotvos] (default: 3.0)")
+    ap.add_argument("--ground-only", action="store_true",
+                    help="evaluate on strict ground-only buckets (no aerial clearance, no flight-profile noise; auto-enabled for v13_ground checkpoints)")
+    ap.add_argument("--ground-clearance-min", type=float, default=None,
+                    help="minimum ground tripod clearance [m] in ground-only evaluation (default: 0.30)")
+    ap.add_argument("--ground-clearance-max", type=float, default=None,
+                    help="maximum ground tripod clearance [m] in ground-only evaluation (default: 0.45)")
+    ap.add_argument("--line-drift-prob", type=float, default=None,
+                    help="override 1D flight-line leveling drift probability in bucket evaluation (default: 0.0 when --ground-only)")
+    ap.add_argument("--flight-line-dropout", action=argparse.BooleanOptionalAction, default=None,
+                    help="include axis-aligned & oblique flight traverse-line dropout masks (default: disabled when --ground-only, enabled otherwise)")
+    ap.add_argument("--bouguer-err-prob", type=float, default=None,
+                    help="override relief-correlated Bouguer terrain clutter probability in bucket evaluation")
     default_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--device", default=default_dev)
     args = ap.parse_args()
@@ -984,17 +1106,60 @@ def main():
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
     model.load_state_dict(ck["model_state_dict"])
     model.to(args.device).eval()
+    is_v13_ground = variant == "v13_ground"
     is_v13 = variant == "v13"
-    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
-    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13")
-    h_min = -220.0 if is_v6_family else -85.0
+    is_v7 = variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
+    is_v6_family = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
+    ck_gcfg_raw = ck.get("ground_config") or {}
+    eval_ground_only = bool(args.ground_only or is_v13_ground or ck_gcfg_raw.get("ground_only", False))
+    # Only inherit ck_gcfg defaults when checkpoint regime matches eval_ground_only (avoid leaking mixed defaults into --ground-only)
+    ck_gcfg = ck_gcfg_raw if (ck_gcfg_raw and bool(ck_gcfg_raw.get("ground_only", False)) == eval_ground_only) else {}
+    g_clr_lo = float(
+        args.ground_clearance_min
+        if args.ground_clearance_min is not None
+        else (ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[0] if ck_gcfg else 0.30)
+    )
+    g_clr_hi = float(
+        args.ground_clearance_max
+        if args.ground_clearance_max is not None
+        else (
+            ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[1]
+            if ck_gcfg
+            else (0.45 if eval_ground_only else 2.0)
+        )
+    )
+    eval_g_range = (g_clr_lo, max(g_clr_lo, g_clr_hi)) if (
+        eval_ground_only or args.ground_clearance_min is not None or args.ground_clearance_max is not None
+    ) else None
+    eval_ld = (
+        float(args.line_drift_prob) if args.line_drift_prob is not None
+        else (float(ck_gcfg.get("line_drift_prob", 0.0)) if eval_ground_only else (
+            float(ck_gcfg["line_drift_prob"]) if "line_drift_prob" in ck_gcfg else None
+        ))
+    )
+    eval_fld = (
+        bool(args.flight_line_dropout) if args.flight_line_dropout is not None
+        else (bool(ck_gcfg.get("flight_line_dropout", False)) if eval_ground_only else bool(ck_gcfg.get("flight_line_dropout", True)))
+    )
+    eval_bg = (
+        float(args.bouguer_err_prob) if args.bouguer_err_prob is not None
+        else (
+            float(ck_gcfg["bouguer_err_prob"]) if "bouguer_err_prob" in ck_gcfg
+            else (0.25 if (eval_ground_only and (is_v13 or is_v13_ground)) else (0.0 if eval_ground_only else None))
+        )
+    )
+    h_min = (-max(25.0, g_clr_hi + 5.0)) if eval_ground_only else (-220.0 if is_v6_family else -85.0)
     op = TerrainGravityOperator(*grid, h_min=h_min).to(args.device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_family else 4.0
     in_ch = 13 if is_v13 else (int(getattr(model, "in_channels", 6)) if is_v7 else (5 if variant in ("v5", "v6") else 2))
     if args.export_examples or args.export_vol3d:
+        g_exp_kw = dict(
+            ground_only=eval_ground_only, ground_clearance_range=eval_g_range,
+            line_drift_prob=eval_ld, flight_line_dropout=eval_fld, bouguer_err_prob=eval_bg,
+        )
         if args.export_examples:
             out_p = export_examples_figure(model, op, args.device, grid, args.export_examples,
-                                           epoch=ck.get("epoch"), clearance_clamp=clr_clamp)
+                                           epoch=ck.get("epoch"), clearance_clamp=clr_clamp, **g_exp_kw)
             print(f"Exported examples grid to {out_p}")
         if args.export_vol3d:
             out_d = export_vol3d_snapshot(
@@ -1003,12 +1168,13 @@ def main():
                 samples_per_category=args.samples_per_category,
                 random_val=args.random_val,
                 include_base=not args.showcase_only,
+                **g_exp_kw,
             )
             print(f"Exported 3D volume sidecars to {out_d}")
         return
     if args.v6_buckets or is_v6_family:
         n_pb = max(4, args.samples // 4)
-        op_bank = {i: TerrainGravityOperator(g["nx"], g["ny"], g["nz"], g["cell"], g["cell"], g["cell"] * a, h_min=-220.0).to(args.device)
+        op_bank = {i: TerrainGravityOperator(g["nx"], g["ny"], g["nz"], g["cell"], g["cell"], g["cell"] * a, h_min=h_min).to(args.device)
                    for i, a in enumerate(ASPECT_MULTI)}
         cap_bank = {
             i: SubvoxelCapOperator(g["nx"], g["ny"], g["cell"], g["cell"], g["cell"] * a).to(args.device)
@@ -1018,8 +1184,14 @@ def main():
             n_pb, args.seed, op, op_bank, args.device, grid,
             subvox_cap_bank=cap_bank, in_channels=in_ch,
             v10_physics=bool(args.v10_physics), v12_physics=bool(args.v12_physics),
+            ground_only=eval_ground_only,
+            ground_clearance_range=eval_g_range,
+            line_drift_prob=eval_ld,
+            flight_line_dropout=eval_fld,
+            bouguer_err_prob=eval_bg,
         )
         if is_v13:
+            eff_ftg_mode = args.ftg_mode if args.ftg_mode is not None else ("gz_only" if eval_ground_only else "joint")
             from v13.data import attach_v13_ftg_to_buckets
             from v13.pohanka import TerrainPohankaFTGOperator
             ftg_bank = {
@@ -1028,7 +1200,7 @@ def main():
             }
             ftg_canon = ftg_bank[list(ASPECT_MULTI).index(1.0)] if 1.0 in ASPECT_MULTI else ftg_bank[0]
             attach_v13_ftg_to_buckets(
-                buckets, ftg_bank, ftg_canon, mode=args.ftg_mode,
+                buckets, ftg_bank, ftg_canon, mode=eff_ftg_mode,
                 air_clearance_m=float(args.ftg_height_m), noise_e=float(args.ftg_noise_e),
                 seed=7024 + int(args.seed),
             )

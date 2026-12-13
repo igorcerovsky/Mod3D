@@ -4062,6 +4062,11 @@ def create_model(nx=64, ny=64, nz=32, **arch):
         from v13.model import PotentialFieldTransformer3DV13, V13_SIZE_PRESETS
         presets = V13_SIZE_PRESETS
         cls = PotentialFieldTransformer3DV13
+    elif variant == "v13_ground":
+        from v12.model import PotentialFieldTransformer3DV12
+        from v13.model import V13_GROUND_SIZE_PRESETS
+        presets = V13_GROUND_SIZE_PRESETS
+        cls = PotentialFieldTransformer3DV12
     elif variant == "v12":
         from v12.model import PotentialFieldTransformer3DV12, V12_SIZE_PRESETS
         presets = V12_SIZE_PRESETS
@@ -4089,9 +4094,9 @@ def create_model(nx=64, ny=64, nz=32, **arch):
             merged.pop("model_size", None)
             merged.update(cfg)
             cfg = merged
-        if variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13"):
+        if variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground"):
             cfg["variant"] = variant
-        if model_size is not None and variant in ("v12", "v13"):
+        if model_size is not None and variant in ("v12", "v13", "v13_ground"):
             cfg["model_size"] = model_size
         return cls(nx, ny, nz, **cfg)
     if variant == "v4":
