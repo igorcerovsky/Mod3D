@@ -10,7 +10,13 @@ int instrumented_work(int x) {
     PROFILE_FUNCTION();
     {
         PROFILE_SCOPE("inner_disabled_scope");
-        return x * 2 + 1;
+        PROFILE_BYTES(4096);
+        PROFILE_ALLOC(1024);
+        PROFILE_FREE(1024);
+        {
+            PROFILE_SCOPE_BYTES("disabled_bw_scope", 8192);
+            return x * 2 + 1;
+        }
     }
 }
 
@@ -19,6 +25,8 @@ int instrumented_work(int x) {
 TEST(ProfilerDisabledTest, MacrosCompileOutWithZeroRecording) {
     EXPECT_FALSE(profiler::is_compile_time_enabled());
     EXPECT_FALSE(profiler::is_trace_compile_time_enabled());
+    EXPECT_FALSE(profiler::is_memory_compile_time_enabled());
+    EXPECT_FALSE(profiler::is_hw_counters_compile_time_enabled());
 
     std::ostringstream dump_stream;
     {

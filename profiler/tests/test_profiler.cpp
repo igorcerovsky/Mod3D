@@ -17,6 +17,16 @@ void cross_tu_work(int iterations);
 
 namespace {
 
+// Constructed before main() (and before Profiler::instance()), so destroyed AFTER
+// Profiler::~Profiler() during process teardown. Guards against static teardown UAF.
+struct EarlyStaticTeardownGuard {
+    ~EarlyStaticTeardownGuard() {
+        PROFILE_SCOPE("static_teardown_probe");
+        PROFILE_BYTES(128);
+    }
+};
+EarlyStaticTeardownGuard g_early_static_guard;
+
 void spin_us(int us) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
     while (std::chrono::steady_clock::now() < end) {
@@ -97,6 +107,24 @@ void direct_recursive(int depth) {
         direct_recursive(depth - 1);
     } else {
         leaf_fast();
+    }
+}
+
+void recursive_with_reset(int depth) {
+    PROFILE_FUNCTION();
+    spin_us(50);
+    if (depth == 1) {
+        PROFILE_RESET();
+        recursive_with_reset(0);
+    }
+}
+
+void recursive_with_bytes(int depth) {
+    PROFILE_FUNCTION();
+    PROFILE_BYTES(1024);
+    spin_us(20);
+    if (depth > 0) {
+        recursive_with_bytes(depth - 1);
     }
 }
 
@@ -512,8 +540,9 @@ TEST_F(ProfilerTest, FormattingOptionsAsciiMarkdownCsvAndFilters) {
     const std::string ascii_report = profiler::report(ascii_opts);
     EXPECT_NE(ascii_report.find("|- "), std::string::npos);
     EXPECT_NE(ascii_report.find("us"), std::string::npos);
-    for (unsigned char c : ascii_report) {
-        EXPECT_LT(c, 128u) << "Non-ASCII byte found in use_unicode=false output";
+    for (char ch : ascii_report) {
+        EXPECT_LT(static_cast<unsigned char>(ch), 128u)
+            << "Non-ASCII byte found in use_unicode=false output";
     }
 
     // Sorting by Calls puts leaf_fast (2 calls) before parent_workload (1 call)
@@ -618,6 +647,84 @@ TEST_F(ProfilerTest, ChromeTraceJsonExportAndEscaping) {
     ifs.close();
     std::remove(trace_path.c_str());
     EXPECT_NE(fcontent.str().find("\"leaf_fast\""), std::string::npos);
+
+    // Verify export_chrome_trace restores ostream format flags and precision
+    std::ostringstream fmt_ss;
+    fmt_ss << std::scientific << std::setprecision(5);
+    const auto flags_before = fmt_ss.flags();
+    const auto prec_before = fmt_ss.precision();
+    ASSERT_TRUE(profiler::export_chrome_trace(fmt_ss));
+    EXPECT_EQ(fmt_ss.flags(), flags_before);
+    EXPECT_EQ(fmt_ss.precision(), prec_before);
+}
+
+TEST_F(ProfilerTest, TraceRingBufferWraparoundConcurrentExport) {
+    // Exceed PROFILING_TRACE_BUFFER_SIZE (default 16384) concurrently while exporting
+    std::atomic<bool> done{false};
+    std::thread writer([&done]() {
+        PROFILE_THREAD("TraceFlooder");
+        for (int i = 0; i < 20000; ++i) {
+            PROFILE_SCOPE("flood_scope");
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    int exports = 0;
+    while (!done.load(std::memory_order_acquire) || exports < 3) {
+        std::ostringstream oss;
+        ASSERT_TRUE(profiler::export_chrome_trace(oss));
+        EXPECT_NE(oss.str().find("\"traceEvents\""), std::string::npos);
+        ++exports;
+        if (exports > 20) {
+            break;
+        }
+    }
+    writer.join();
+}
+
+TEST_F(ProfilerTest, ResetInsideActiveRecursionPreservesInvariants) {
+    recursive_with_reset(1);
+
+    const auto snap = profiler::snapshot();
+    const auto* node = find_node(snap.merged_roots, "recursive_with_reset");
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->calls, 1u);
+    EXPECT_EQ(node->recursive_calls, 0u);
+    EXPECT_GT(node->inclusive_ns, 0u);
+    EXPECT_EQ(sum_self_ns(snap.merged_roots), snap.total_profiled_ns);
+}
+
+TEST_F(ProfilerTest, BandwidthBytesUnderRecursionNotDoubleCounted) {
+    recursive_with_bytes(3); // 4 calls x 1024 bytes = 4096 bytes
+
+    const auto snap = profiler::snapshot();
+    const auto* node = find_node(snap.merged_roots, "recursive_with_bytes");
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->calls, 4u);
+    EXPECT_EQ(node->bytes_processed, 4096u);
+    EXPECT_GT(node->bandwidth_gb_s(), 0.0);
+}
+
+TEST_F(ProfilerTest, LongScopeNameTruncationAndAtexitToggle) {
+    const std::string long_name(90, 'a');
+    {
+        PROFILE_SCOPE(long_name);
+        spin_us(30);
+    }
+    const std::string rep = profiler::report();
+    EXPECT_NE(rep.find("..."), std::string::npos);
+
+    // Markdown cell escaping of backticks and backslashes
+    {
+        PROFILE_SCOPE("bad`name\\pipe|test");
+        spin_us(30);
+    }
+    const std::string md = profiler::report_markdown();
+    EXPECT_NE(md.find("bad'name\\\\pipe\\|test"), std::string::npos);
+
+    // Atexit registration + disabling is safe and does not crash
+    profiler::enable_atexit_dump("should_not_be_created.txt");
+    profiler::disable_atexit_dump();
 }
 
 TEST_F(ProfilerTest, OverheadCalibrationDoesNotPolluteHistory) {
@@ -633,4 +740,136 @@ TEST_F(ProfilerTest, OverheadCalibrationDoesNotPolluteHistory) {
     const auto after = profiler::snapshot();
     EXPECT_EQ(after.flat_entries.size(), 1u);
     EXPECT_EQ(find_flat(after.flat_entries, "calibration_scope"), nullptr);
+}
+
+TEST_F(ProfilerTest, ProcessMemoryRssReported) {
+    const auto mem = profiler::current_process_memory();
+    EXPECT_GT(mem.rss_bytes, 0u);
+    EXPECT_GE(mem.peak_rss_bytes, mem.rss_bytes);
+
+    leaf_fast();
+    const auto snap = profiler::snapshot();
+    EXPECT_GT(snap.process_memory.rss_bytes, 0u);
+
+    const std::string rep = profiler::report();
+    EXPECT_NE(rep.find("RSS:"), std::string::npos);
+}
+
+TEST_F(ProfilerTest, ManualMemoryAllocFreeAndNesting) {
+    EXPECT_TRUE(profiler::is_memory_compile_time_enabled());
+
+    {
+        PROFILE_SCOPE("mem_parent");
+        PROFILE_ALLOC(1024);
+        {
+            PROFILE_SCOPE("mem_child_balanced");
+            PROFILE_ALLOC(4096);
+            spin_us(50);
+            PROFILE_FREE(4096);
+        }
+        {
+            PROFILE_SCOPE("mem_child_retained");
+            PROFILE_ALLOC(2048);
+            spin_us(50);
+        }
+    }
+
+    const auto snap = profiler::snapshot(profiler::SortBy::AllocBytes);
+    const auto* parent = find_node(snap.merged_roots, "mem_parent");
+    ASSERT_NE(parent, nullptr);
+    EXPECT_EQ(parent->allocs, 3u);
+    EXPECT_EQ(parent->frees, 1u);
+    EXPECT_EQ(parent->alloc_bytes, 1024u + 4096u + 2048u);
+    EXPECT_EQ(parent->free_bytes, 4096u);
+    EXPECT_EQ(parent->net_bytes(), static_cast<std::int64_t>(1024 + 2048));
+    EXPECT_EQ(parent->self_allocs, 1u);
+    EXPECT_EQ(parent->self_alloc_bytes, 1024u);
+
+    const auto* balanced = find_node(parent->children, "mem_child_balanced");
+    ASSERT_NE(balanced, nullptr);
+    EXPECT_EQ(balanced->allocs, 1u);
+    EXPECT_EQ(balanced->alloc_bytes, 4096u);
+    EXPECT_EQ(balanced->net_bytes(), 0);
+
+    const auto* retained = find_node(parent->children, "mem_child_retained");
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(retained->net_bytes(), 2048);
+
+    // Report and CSV include memory columns when memory stats are present
+    const std::string rep = profiler::report();
+    EXPECT_NE(rep.find("Allocs"), std::string::npos);
+    EXPECT_NE(rep.find("Alloc"), std::string::npos);
+    EXPECT_NE(rep.find("Net"), std::string::npos);
+
+    const std::string md = profiler::report_markdown();
+    EXPECT_NE(md.find("| Allocs |"), std::string::npos);
+
+    const std::string csv = profiler::report_csv();
+    EXPECT_NE(csv.find("allocs,alloc_bytes,free_bytes,net_bytes"), std::string::npos);
+}
+
+TEST_F(ProfilerTest, BandwidthAnnotationPropagationAndCalibration) {
+    // Small buffer for fast unit test
+    const auto bw = profiler::calibrate_bandwidth(2U * 1024U * 1024U, 2);
+    EXPECT_GT(bw.copy_gb_s, 0.0);
+    EXPECT_GT(bw.triad_gb_s, 0.0);
+    EXPECT_DOUBLE_EQ(bw.peak_gb_s, std::max(bw.copy_gb_s, bw.triad_gb_s));
+    EXPECT_DOUBLE_EQ(profiler::peak_bandwidth_gb_s(), bw.peak_gb_s);
+    // Calibration must not pollute global history
+    EXPECT_TRUE(profiler::snapshot().flat_entries.empty());
+
+    constexpr std::uint64_t kChunk = 1024ULL * 1024ULL;
+    {
+        PROFILE_SCOPE("bw_parent");
+        for (int i = 0; i < 3; ++i) {
+            PROFILE_SCOPE_BYTES("bw_child", kChunk);
+            spin_us(100);
+        }
+    }
+
+    const auto snap = profiler::snapshot(profiler::SortBy::Bandwidth);
+    EXPECT_DOUBLE_EQ(snap.peak_bandwidth_gb_s, bw.peak_gb_s);
+
+    const auto* parent = find_node(snap.merged_roots, "bw_parent");
+    ASSERT_NE(parent, nullptr);
+    EXPECT_EQ(parent->bytes_processed, 3ULL * kChunk);
+    EXPECT_GT(parent->bandwidth_gb_s(), 0.0);
+
+    const auto* child = find_node(parent->children, "bw_child");
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->bytes_processed, 3ULL * kChunk);
+    EXPECT_GT(child->bandwidth_gb_s(), 0.0);
+
+    const std::string rep = profiler::report();
+    EXPECT_NE(rep.find("Peak BW:"), std::string::npos);
+    EXPECT_NE(rep.find("GB/s"), std::string::npos);
+
+    // Clean up peak bandwidth setting for subsequent tests
+    profiler::set_peak_bandwidth_gb_s(0.0);
+}
+
+TEST_F(ProfilerTest, HardwareCountersCompileAndDegradeGracefully) {
+    EXPECT_TRUE(profiler::is_hw_counters_compile_time_enabled());
+    const bool avail = profiler::is_hw_counters_available();
+
+    {
+        PROFILE_SCOPE("hw_counter_work");
+        spin_us(200);
+    }
+
+    const auto snap = profiler::snapshot(profiler::SortBy::CacheMisses);
+    const auto* node = find_node(snap.merged_roots, "hw_counter_work");
+    ASSERT_NE(node, nullptr);
+
+#if !defined(__linux__)
+    EXPECT_FALSE(avail);
+    EXPECT_EQ(node->hw_cycles, 0u);
+    EXPECT_DOUBLE_EQ(node->ipc(), 0.0);
+    EXPECT_DOUBLE_EQ(node->cache_miss_rate_percent(), 0.0);
+#else
+    if (avail) {
+        EXPECT_GT(node->hw_cycles, 0u);
+        EXPECT_GE(node->ipc(), 0.0);
+    }
+#endif
 }

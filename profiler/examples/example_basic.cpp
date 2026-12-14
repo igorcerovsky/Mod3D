@@ -32,6 +32,23 @@ double recursive_divide_and_conquer(int depth) {
     return v + recursive_divide_and_conquer(depth - 1);
 }
 
+// Memory-bound streaming kernel demonstrating PROFILE_BYTES + heap allocation tracking
+double stream_transform(std::size_t elem_count) {
+    PROFILE_FUNCTION();
+    std::vector<double> src(elem_count, 1.25);
+    std::vector<double> dst(elem_count, 0.0);
+
+    {
+        // Annotate total bytes moved: read src + write dst = 2 * elem_count * sizeof(double)
+        PROFILE_SCOPE_BYTES("vector_saxpy_pass", 2U * elem_count * sizeof(double));
+        for (std::size_t i = 0; i < elem_count; ++i) {
+            dst[i] = 2.5 * src[i] + 1.0;
+        }
+    }
+
+    return dst[elem_count / 2];
+}
+
 double process_batch(int batch_id) {
     PROFILE_FUNCTION();
     double total = 0.0;
@@ -48,6 +65,8 @@ double process_batch(int batch_id) {
         }
         total += recursive_divide_and_conquer(3);
     }
+
+    total += stream_transform(128U * 1024U); // 1 MB per vector
 
     {
         PROFILE_SCOPE("post_process");
@@ -98,16 +117,25 @@ void run_pipeline() {
 } // namespace
 
 int main() {
-    std::cout << "Compile-time profiling enabled: "
-              << (profiler::is_compile_time_enabled() ? "YES" : "NO (zero-overhead mode)")
+    std::cout << "Compile-time profiling enabled:   "
+              << (profiler::is_compile_time_enabled() ? "YES" : "NO (zero-overhead mode)") << "\n"
+              << "Memory allocation tracking:       "
+              << (profiler::is_memory_compile_time_enabled() ? "YES" : "NO") << "\n"
+              << "Hardware PMU counters (Linux):    "
+              << (profiler::is_hw_counters_available() ? "ACTIVE" : "unavailable/disabled")
               << "\n";
 
-    // Measure profiler overhead on this device without polluting global history
+    // Measure profiler overhead & device peak memory bandwidth without polluting global history
     if (profiler::is_compile_time_enabled()) {
         const auto cal = profiler::measure_overhead(20000);
         std::cout << "Self-calibration (" << cal.iterations << " iterations): "
                   << cal.ns_per_scope << " ns/scope (steady_clock read: "
-                  << cal.ns_per_clock_read << " ns)\n\n";
+                  << cal.ns_per_clock_read << " ns)\n";
+
+        const auto bw = profiler::calibrate_bandwidth(16U * 1024U * 1024U, 3);
+        std::cout << "Memory bandwidth calibration:     "
+                  << "Copy " << bw.copy_gb_s << " GB/s | Triad " << bw.triad_gb_s
+                  << " GB/s | Peak " << bw.peak_gb_s << " GB/s\n\n";
     }
 
     // Optional RAII auto-dump guard: constructed first so it prints AFTER run_pipeline() ends

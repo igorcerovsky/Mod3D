@@ -39,6 +39,9 @@ if(PROFILER_BUILD_EXAMPLES)
     target_compile_definitions(profiler_example PRIVATE
         PROFILING_ENABLED
         PROFILING_TRACE_ENABLED
+        PROFILING_MEMORY_ENABLED
+        PROFILING_DEFINE_GLOBAL_NEW_DELETE
+        PROFILING_HW_COUNTERS_ENABLED
     )
     if(MSVC)
         target_compile_options(profiler_example PRIVATE /W4 /permissive- /utf-8)
