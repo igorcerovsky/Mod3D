@@ -416,7 +416,7 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
 
     def _stage1_coarse_step(
         self, u, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
-        z_obs_mid_m, aspect, mask_mid, d_gate_mid, d1_mid_safe, g_mid_geom,
+        z_obs_mid_m, aspect, mask_mid, d_gate_mid, d1_mid_safe, g_mid_geom, has_gz, has_gz_5d,
         ftg_mid_n3, valid_ftg_mid, z_obs_ftg_mid_m, s_ftg, d1_ftg_mid_safe, ftg_mid_geom, has_ftg_5d,
         occ_head, rho_head, gate_param, ftg_gate_param,
     ):
@@ -430,21 +430,22 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
         coarse_pred = coarse_occ * coarse_body * mask_mid
 
         g_coarse_mgal = self.g_mid(coarse_pred.squeeze(1), z_obs_mid_m, aspect, geom=g_mid_geom)
-        g_hat_mid = g_coarse_mgal / s
+        g_hat_mid = (g_coarse_mgal / s) * has_gz
         g_hat_mid_eff = ((1.0 - w_bp) * g_hat_mid + w_bp * self.bp_mid(g_hat_mid)) * valid_mid
         r_mid_raw = gn_mid_eff - g_hat_mid_eff
         d_nuis_mid, w_d_mid = self.dual_mid(
             torch.cat([gn_mid_eff, g_hat_mid_eff.detach(), r_mid_raw.detach(), valid_mid, detrend_mid, hf_mid], dim=1),
             valid_mid,
         )
-        r_mid = w_d_mid * (r_mid_raw - d_nuis_mid)
+        d_nuis_mid = d_nuis_mid * has_gz
+        r_mid = w_d_mid * (r_mid_raw - d_nuis_mid) * has_gz
         bp_mid_raw = self.g_mid.adjoint(r_mid, z_obs_mid_m, aspect, geom=g_mid_geom) * mask_mid.squeeze(1)
         bp_mid_norm = (bp_mid_raw / d1_mid_safe).unsqueeze(1)
 
         res_2d = self.res_feedback_2d(torch.cat([gn_mid, g_hat_mid, r_mid, valid_mid, detrend_mid], dim=1)).unsqueeze(2)
         bp_cat = torch.cat([bp_mid_norm, coarse_pred], dim=1).reshape(b, 2, nz_mid * nx_mid, ny_mid)
         res_bp_3d = self.res_bp_mid(bp_cat).reshape(b, self.ch_mid, nz_mid, nx_mid, ny_mid)
-        u_next = u + gate_param.tanh() * ((res_2d + res_bp_3d) * d_gate_mid * mask_mid)
+        u_next = u + has_gz_5d * gate_param.tanh() * ((res_2d + res_bp_3d) * d_gate_mid * mask_mid)
 
         r_gzz_mid = torch.zeros((b, 1, nx_mid, ny_mid), device=u.device, dtype=u.dtype)
         if self.use_ftg_physics:
@@ -467,7 +468,9 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
         gz, terr, valid_mask, log_aspect, clearance, detrend_mode, ftg, valid_ftg, clearance_ftg = self._unpack_input(x)
         has_gz = (valid_mask.mean(dim=(2, 3), keepdim=True) * 20.0).clamp(0.0, 1.0)
         has_ftg = (valid_ftg.mean(dim=(2, 3), keepdim=True) * 20.0).clamp(0.0, 1.0)
+        gz = gz * has_gz
         clearance = clearance * has_gz
+        detrend_mode = detrend_mode * has_gz
         clearance_ftg = clearance_ftg * has_ftg
         clr_s = clearance / (clearance + 1.0)
         clr_ftg_s = (clearance_ftg / (clearance_ftg + 1.0)) * valid_ftg
@@ -619,6 +622,7 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
         g_64_geom, d1_64_safe, w_bp_z = enc["g_64_geom"], enc["d1_64_safe"], enc["w_bp_z"]
         ftg_64_geom, d1_ftg_64_safe = enc["ftg_64_geom"], enc["d1_ftg_64_safe"]
         b = se.shape[0]
+        has_gz_5d = has_gz.unsqueeze(2)    # (B, 1, 1, 1, 1)
         has_ftg_5d = has_ftg.unsqueeze(2)  # (B, 1, 1, 1, 1)
 
         cond = se if z_noise is None else (se + self.fgn_mlp(z_noise))
@@ -636,7 +640,7 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
 
         u, coarse_pred_1, _, _, _ = self._stage1_coarse_step(
             u, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
-            z_obs_mid_m, aspect, mask_mid, d_gate_mid, d1_mid_safe, g_mid_geom,
+            z_obs_mid_m, aspect, mask_mid, d_gate_mid, d1_mid_safe, g_mid_geom, has_gz, has_gz_5d,
             ftg_mid_n3, valid_ftg_mid, z_obs_ftg_mid_m, s_ftg, d1_ftg_mid_safe, ftg_mid_geom, has_ftg_5d,
             self.coarse_occ_head, self.coarse_rho_head, self.res_mid_gate, fg1,
         )
@@ -644,7 +648,7 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
         u_mid = self.stage1_cla(u_mid, cond, aspect, eff_clr_mean)
         u_mid, coarse_pred, d_nuis_mid, r_mid_last, r_gzz_mid_last = self._stage1_coarse_step(
             u_mid, gn_mid_eff, gn_mid, valid_mid, detrend_mid, hf_mid, w_bp, s,
-            z_obs_mid_m, aspect, mask_mid, d_gate_mid, d1_mid_safe, g_mid_geom,
+            z_obs_mid_m, aspect, mask_mid, d_gate_mid, d1_mid_safe, g_mid_geom, has_gz, has_gz_5d,
             ftg_mid_n3, valid_ftg_mid, z_obs_ftg_mid_m, s_ftg, d1_ftg_mid_safe, ftg_mid_geom, has_ftg_5d,
             self.coarse_occ_head2, self.coarse_rho_head2, self.res_mid_gate2, fg2,
         )
@@ -664,7 +668,7 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
         rho_init, _, _, _, _, _ = self._decode_density(
             hv, cond, p_head_init, d_surf, mask, self.rock_head_init, self.res_head_init, dp_bias=dp_bias,
         )
-        g_step_hat = self.g_64(rho_init.squeeze(1), z_obs_m, aspect, geom=g_64_geom) / s
+        g_step_hat = (self.g_64(rho_init.squeeze(1), z_obs_m, aspect, geom=g_64_geom) / s) * has_gz
         g_step_hat_eff = ((1.0 - w_bp) * g_step_hat + w_bp * self.bp_64(g_step_hat)) * valid_mask
         r_raw = gn_eff - g_step_hat_eff
         if self.use_dual_64:
@@ -672,10 +676,11 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
                 torch.cat([gn_eff, g_step_hat_eff.detach(), r_raw.detach(), valid_mask, detrend_mode, hf_ratio], dim=1),
                 valid_mask,
             )
-            r_64 = w_d * (r_raw - d_nuis_64)
+            d_nuis_64 = d_nuis_64 * has_gz
+            r_64 = w_d * (r_raw - d_nuis_64) * has_gz
         else:
             d_nuis_64 = None
-            r_64 = r_raw
+            r_64 = r_raw * has_gz
         bp_raw = self.g_64.adjoint(r_64, z_obs_m, aspect, geom=g_64_geom) * mask.squeeze(1)
         bp_64_norm = (bp_raw / d1_64_safe).unsqueeze(1)
         bp_z = bp_64_norm * w_bp_z
@@ -683,7 +688,7 @@ class PotentialFieldTransformer3DV13(_V12V13SharedMixin, nn.Module):
         f_2d = self.res_vox_2d(torch.cat([gn, g_step_hat, r_64, r_mid_up, valid_mask, detrend_mode], dim=1)).unsqueeze(2)
         vox_cat = torch.cat([bp_z, rho_init], dim=1).reshape(b, 2, self.nz * self.nx, self.ny)
         f_3d = self.res_vox_3d(vox_cat).reshape(b, self.ch_vox, self.nz, self.nx, self.ny)
-        hv = hv + torch.tanh(self.res_vox_gate) * (f_2d + f_3d) * mask
+        hv = hv + has_gz_5d * torch.tanh(self.res_vox_gate) * (f_2d + f_3d) * mask
 
         r_gzz_64 = torch.zeros_like(r_64)
         bp_gzz_norm = torch.zeros_like(bp_64_norm)

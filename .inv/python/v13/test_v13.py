@@ -870,6 +870,84 @@ def test_clean_twin_consistency_loss():
     print("[PASS] Clean-twin consistency loss (stop-grad, enc_t2, paired-batch, FGN-mean & v13/v13_ground) verified!")
 
 
+def test_amp_proj_scale_invariance_and_ftg_only_isolation():
+    """Regressions for scale-invariant amp_proj (no det clamp suppression) and 13-ch v13 ftg_only zero-leak."""
+    from model_swin3d import BorderProjectorConv, OddPyramidGravity
+    from v12.blocks import PolarityAmplitudeProjector
+
+    torch.manual_seed(99)
+    # 1. Compact single-polarity body (tiny e_ref ~ 0.005): old clamp_min(1e-4) crushed da_p by ~8-11x
+    g_op = OddPyramidGravity(NX, NY, NZ, cell_xy=CELL, dz_ref=CELL)
+    bp_op = BorderProjectorConv(NX, NY)
+    amp_v12 = PolarityAmplitudeProjector(init_gate=0.99, reg=0.08, max_delta=0.40).eval()
+    amp_v13 = JointGravityFTGAmplitudeProjector(init_gate=0.99, reg=0.08, max_delta=0.40).eval()
+
+    rho_true = torch.zeros(1, 1, NZ, NX, NY)
+    rho_true[0, 0, 2:5, 30:35, 30:35] = 0.80  # very compact single-polarity body
+    z_obs = torch.full((1, NX, NY), -0.35)
+    aspect = torch.ones(1, 1, 1, 1)
+    mask = torch.ones_like(rho_true)
+    vm = torch.ones(1, 1, NX, NY)
+    w_bp = torch.zeros(1, 1, 1, 1)
+
+    with torch.no_grad():
+        g_true = g_op(rho_true.squeeze(1), z_obs, aspect)
+        s_gz = g_true.abs().amax(dim=(2, 3), keepdim=True).clamp_min(1e-4)
+        gn_eff = g_true / s_gz
+        e_ref_val = float((gn_eff * gn_eff).mean().item())
+        assert e_ref_val < 0.02, f"Expected compact anomaly (e_ref < 0.02), got {e_ref_val:.4f}"
+
+        # Exact match invariance
+        p_exact = amp_v12(rho_true, g_op, bp_op, gn_eff, None, s_gz, w_bp, vm, z_obs, aspect, mask)
+        assert float((p_exact - rho_true).abs().max()) < 1e-6
+
+        # 0.75x under-predicted compact body: true optimal boost is +0.333 (Ridge ~ +0.29 with reg=0.08)
+        pred_under = 0.75 * rho_true
+        p_boost = amp_v12(pred_under, g_op, bp_op, gn_eff, None, s_gz, w_bp, vm, z_obs, aspect, mask)
+        ratio = float(p_boost.max() / pred_under.max())
+        assert ratio > 1.24, f"Compact single-polarity amp_proj still suppressed! boost ratio={ratio:.4f}"
+
+        # v13 gz-only parity with v12
+        p_boost_13 = amp_v13(
+            pred_under, g_op, bp_op, gn_eff, None, s_gz, w_bp, vm, z_obs,
+            None, None, None, None, None, aspect, mask,
+        )
+        assert float((p_boost_13 - p_boost).abs().max()) < 1e-6
+
+        # Extreme 100x over-prediction stays finite even in FP16
+        p_over = amp_v12(
+            (100.0 * rho_true).half(), g_op.half(), bp_op.half(), gn_eff.half(), None,
+            s_gz.half(), w_bp.half(), vm.half(), z_obs.half(), aspect.half(), mask.half(),
+        )
+        assert torch.isfinite(p_over).all(), "FP16 overflow on extreme over-prediction in amp_proj!"
+
+    # 2. 13-ch v13 in ftg_only mode: zero leak from bogus gz/clearance/detrend_mode AND Stage-1/2 gravity residual blocks
+    m13 = create_model(NX, NY, NZ, variant="v13", model_size="slim").eval()
+    x_ftg_clean = _make_v13_input(1, seed=19, with_gz=False, with_ftg=True)
+    x_ftg_dirty = x_ftg_clean.clone()
+    x_ftg_dirty[:, 0] = 9.5   # bogus gz
+    x_ftg_dirty[:, 4] = 4.2   # bogus clearance_gz
+    x_ftg_dirty[:, 5] = 1.0   # bogus detrend_mode
+
+    with torch.no_grad():
+        p0, lv0 = m13.forward_uncertainty(x_ftg_clean)
+        pd, lvd = m13.forward_uncertainty(x_ftg_dirty)
+        _, aux0 = m13(x_ftg_clean, return_aux=True)
+    assert float((p0 - pd).abs().max()) == 0.0 and float((lv0 - lvd).abs().max()) == 0.0
+    assert float(aux0["d_nuis_mid"].abs().max()) == 0.0
+    if aux0["d_nuis_64"] is not None:
+        assert float(aux0["d_nuis_64"].abs().max()) == 0.0
+
+    # Perturb Stage-1 & Stage-2 gravity-only residual convs -> must produce exact 0.0 change on ftg_only!
+    with torch.no_grad():
+        for mod in (m13.res_feedback_2d, m13.res_bp_mid, m13.res_vox_2d, m13.res_vox_3d):
+            for par in mod.parameters():
+                par.add_(3.5)
+        p_after, lv_after = m13.forward_uncertainty(x_ftg_clean)
+    assert float((p0 - p_after).abs().max()) == 0.0 and float((lv0 - lv_after).abs().max()) == 0.0
+    print(f"[PASS] amp_proj scale-invariant boost (e_ref={e_ref_val:.4f}, ratio={ratio:.3f}, FP16 finite) & v13 ftg_only zero-leak verified!")
+
+
 if __name__ == "__main__":
     test_odd_pyramid_pohanka_ftg_accuracy_and_adjoint()
     test_joint_amp_proj_all_three_modalities()
@@ -882,4 +960,5 @@ if __name__ == "__main__":
     test_option_b_surgical_pruning_and_fgn_loss()
     test_tier_a_operator_cache_and_loss_parity()
     test_clean_twin_consistency_loss()
-    print("ALL v13 ARCHITECTURE, PHASE-C, v13_ground, PRUNING, TIER-A, CLEAN-CONS, REGRESSIONS & ONNX TESTS PASSED!")
+    test_amp_proj_scale_invariance_and_ftg_only_isolation()
+    print("ALL v13 ARCHITECTURE, PHASE-C, v13_ground, PRUNING, TIER-A, CLEAN-CONS, AMP-PROJ, FTG-ISOLATION & ONNX TESTS PASSED!")

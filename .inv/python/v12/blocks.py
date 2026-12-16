@@ -242,13 +242,20 @@ def project_polarity_amplitude(
         b2 = b2 + w_f * (fn * r_ftg).mean(dim=(1, 2, 3), keepdim=True)
         e_ref = e_ref + w_f * (f_tgt * f_tgt).mean(dim=(1, 2, 3), keepdim=True)
 
-    e_ref = e_ref.clamp_min(1e-3)
-    lam = reg * e_ref + 1e-3
-    d11 = a11 + lam
-    d22 = a22 + lam
-    det = (d11 * d22 - a12 * a12).clamp_min(1e-4)
-    da_p = ((d22 * b1 - a12 * b2) / det).clamp(-max_delta, max_delta)
-    da_n = ((d11 * b2 - a12 * b1) / det).clamp(-max_delta, max_delta)
+    # Scale-invariant 2x2 normal equations: normalize by max(e_ref, 0.5*(a11+a22)) so
+    # compact single-polarity bodies never underflow det (det_n >= reg^2 = 6.4e-3 >> 1e-4)
+    # and extreme over-predictions never overflow FP16 (d11_n*d22_n <= 5 << 65504).
+    scale = torch.maximum(e_ref, 0.5 * (a11 + a22)).clamp_min(1e-4)
+    a11_n = a11 / scale
+    a22_n = a22 / scale
+    a12_n = a12 / scale
+    b1_n = b1 / scale
+    b2_n = b2 / scale
+    d11 = a11_n + reg
+    d22 = a22_n + reg
+    det = (d11 * d22 - a12_n * a12_n).clamp_min(1e-4)
+    da_p = ((d22 * b1_n - a12_n * b2_n) / det).clamp(-max_delta, max_delta)
+    da_n = ((d11 * b2_n - a12_n * b1_n) / det).clamp(-max_delta, max_delta)
 
     gate = torch.sigmoid(gate_logit)
     alpha_p = (1.0 + gate * da_p).unsqueeze(2)
