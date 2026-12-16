@@ -2748,6 +2748,31 @@ __DATA_SCRIPTS_HTML__
     return `rgb(${r},${g},${b})`;
   }
 
+  function getDiffVolColor(val, vmax) {
+    // Matches WebGL2 diffVolColor() & cvsDiffVolBar:
+    // Deep Teal (-1) -> Bright Cyan (-0.5) -> Neutral (0) -> Warm Amber (+0.5) -> Vivid Magenta (+1)
+    const u = Math.max(-1.0, Math.min(1.0, vmax > 0 ? val / vmax : 0.0));
+    const zero = [242, 242, 242];
+    let c0, c1, s;
+    if (u < 0.0) {
+      const t = -u;
+      const mid = [13, 204, 209];
+      const max = [0, 92, 122];
+      if (t < 0.5) { c0 = zero; c1 = mid; s = t * 2.0; }
+      else { c0 = mid; c1 = max; s = (t - 0.5) * 2.0; }
+    } else {
+      const t = u;
+      const mid = [250, 166, 26];
+      const max = [217, 20, 158];
+      if (t < 0.5) { c0 = zero; c1 = mid; s = t * 2.0; }
+      else { c0 = mid; c1 = max; s = (t - 0.5) * 2.0; }
+    }
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * s);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * s);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * s);
+    return `rgb(${r},${g},${b})`;
+  }
+
   function getLithologyColor(val) {
     // 7 Physical Lithology Classes aligned with losses.py (is_v6) & dataset.py:
     // 1: Air Cavity: <= -2.17 (nominal -2.67) -> Deep Navy
@@ -3135,9 +3160,11 @@ __DATA_SCRIPTS_HTML__
       const pB64 = (ep3d && Array.isArray(ep3d.pred_b64)) ? ep3d.pred_b64[sampleIdx] : null;
       const vmaxP = (ep3d && Array.isArray(ep3d.vmax_preds) && ep3d.vmax_preds[sampleIdx]) || vmax;
       let predSlice = [];
+      let diffRange = null;
       if (pB64) {
         const pBytes = decodeVol3dRleCached(`pred:${ep3dKey}:${sampleIdx}`, pB64, nx, ny, nz);
         predSlice = extractVol3dSlice2d(pBytes, nx, ny, nz, vmaxP, axis, sliceIdx);
+        diffRange = computeVolDiffRangeCached(`vdiff:${ep3dKey}:${sampleIdx}`, pBytes, tBytes, vmaxP, vmax);
       } else if (axis === 'ew' && sliceIdx === st.defaultEw && entry) {
         predSlice = findPredSliceForEntry(entry, sampleIdx);
       }
@@ -3166,6 +3193,7 @@ __DATA_SCRIPTS_HTML__
         nz,
         cell,
         vmax,
+        diffRange,
         truthSlice,
         predSlice,
         terrain,
@@ -4273,7 +4301,7 @@ void main() {
 
   function updateDiffVolBar(diffRange, forceShow = false) {
     if (!diffVolBarRow) return;
-    const show = (renderMode === '3d' && (vol3dOpts.predVolMode === 'diff' || forceShow) && Boolean(diffRange));
+    const show = (((renderMode === '3d' && (vol3dOpts.predVolMode === 'diff' || forceShow)) || (renderMode === '2d' && forceShow)) && Boolean(diffRange));
     diffVolBarRow.style.display = show ? 'flex' : 'none';
     if (!show) return;
     drawDiffVolBar();
@@ -4282,7 +4310,8 @@ void main() {
     if (dbarCaption) {
       const sMin = diffRange.min.toFixed(2);
       const sMax = `${diffRange.max >= 0 ? '+' : ''}${diffRange.max.toFixed(2)}`;
-      dbarCaption.innerHTML = `g/cm&sup3; (Pred &minus; Truth 3D Difference, range [${sMin}, ${sMax}]: Teal/Cyan = Min [&minus;] &bull; Neutral = 0 &bull; Amber/Magenta = Max [+])`;
+      const modeLabel = (renderMode === '3d') ? '3D Difference' : 'Difference';
+      dbarCaption.innerHTML = `g/cm&sup3; (Pred &minus; Truth ${modeLabel}, range [${sMin}, ${sMax}]: Teal/Cyan = Min [&minus;] &bull; Neutral = 0 &bull; Amber/Magenta = Max [+])`;
     }
   }
 
@@ -4408,14 +4437,22 @@ void main() {
       drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false, cellM);
       if (chkShowDiff.checked && truthSlice.length) {
         const diffSlice = [];
+        let mn = 0.0, mx = 0.0;
         for (let iz = 0; iz < truthSlice.length; ++iz) {
           const row = [];
           for (let ix = 0; ix < truthSlice[0].length; ++ix) {
-            row.push((predSlice[iz] ? predSlice[iz][ix] : 0) - truthSlice[iz][ix]);
+            const d = (predSlice[iz] ? predSlice[iz][ix] : 0) - truthSlice[iz][ix];
+            row.push(d);
+            if (d < mn) mn = d;
+            if (d > mx) mx = d;
           }
           diffSlice.push(row);
         }
-        drawVoxelSection(cvsDiff, diffSlice, terrain, vmax * 0.7, hoverCell, true, cellM);
+        const diffRange = (sd.from3d && sd.diffRange)
+          ? sd.diffRange
+          : { min: mn, max: mx, vmax: Math.max(0.05, Math.abs(mn), Math.abs(mx)) };
+        drawVoxelSection(cvsDiff, diffSlice, terrain, diffRange.vmax, hoverCell, true, cellM);
+        updateDiffVolBar(diffRange, true);
       }
     } else {
       const msg = (currentSampleIndex > 0)
@@ -4643,7 +4680,9 @@ void main() {
     for (let iz = 0; iz < nz; ++iz) {
       for (let ix = 0; ix < nx; ++ix) {
         const v = matrix[iz][ix];
-        ctx.fillStyle = useLitho ? getLithologyColor(v) : getCoolwarmColor(v, vmax);
+        ctx.fillStyle = isDiff
+          ? getDiffVolColor(v, vmax)
+          : (useLitho ? getLithologyColor(v) : getCoolwarmColor(v, vmax));
         ctx.fillRect(ix * cellW, iz * cellH, cellW + 0.5, cellH + 0.5);
       }
     }
