@@ -4131,7 +4131,11 @@ def create_model(nx=64, ny=64, nz=32, **arch):
     """Instantiate v13, v12, v11.1, v11, v9.2, v9.1, v9, v8, v7, v6, v5, v4, v3, v2, or legacy v1 from checkpoint ``arch``."""
     cfg = dict(arch)
     variant = cfg.pop("variant", "v1")
-    if variant == "v13":
+    if variant == "v14":
+        from v14.model import PotentialFieldTransformer3DV14, V14_SIZE_PRESETS
+        presets = V14_SIZE_PRESETS
+        cls = PotentialFieldTransformer3DV14
+    elif variant == "v13":
         from v13.model import PotentialFieldTransformer3DV13, V13_SIZE_PRESETS
         presets = V13_SIZE_PRESETS
         cls = PotentialFieldTransformer3DV13
@@ -4167,9 +4171,9 @@ def create_model(nx=64, ny=64, nz=32, **arch):
             merged.pop("model_size", None)
             merged.update(cfg)
             cfg = merged
-        if variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground"):
+        if variant in ("v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14"):
             cfg["variant"] = variant
-        if model_size is not None and variant in ("v12", "v13", "v13_ground"):
+        if model_size is not None and variant in ("v12", "v13", "v13_ground", "v14"):
             cfg["model_size"] = model_size
         return cls(nx, ny, nz, **cfg)
     if variant == "v4":

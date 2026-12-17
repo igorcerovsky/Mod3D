@@ -1828,13 +1828,13 @@ def sample_geometry_v6(rng, nx=NX, ny=NY, nz=NZ, dx=CELL, dy=CELL, dz=CELL,
                        hard_prob=0.50, fault_prob=0.40, large_prob=LARGE_BODY_PROB_V6,
                        ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
                        scene_type=None, v10_physics: bool = False, v12_physics: bool = False,
-                       ground_clearance_range=(0.30, 2.0)):
+                       ground_clearance_range=(0.30, 2.0), return_meta: bool = False):
     """Draw one v6/v10/v12 geometry + 2D spatial clearance sample ``(rho, unit_id, t, clearance_map, noise_frac)``."""
     max_tries = 5 if v12_physics else 1
     best_fallback = None
     for _ in range(max_tries):
         t = random_terrain(rng, nx, ny, nz * dz)
-        rho, unit_id, _ = random_bodies_v6(
+        rho, unit_id, meta_b = random_bodies_v6(
             rng, t, nz, dz, dx,
             hard_prob=hard_prob, fault_prob=fault_prob, large_prob=large_prob,
             scene_type=scene_type, return_meta=True,
@@ -1845,17 +1845,18 @@ def sample_geometry_v6(rng, nx=NX, ny=NY, nz=NZ, dx=CELL, dy=CELL, dz=CELL,
             rng, rho, t, dx, dz, ground_prob=ground_prob, max_airborne=max_airborne,
             ground_clearance_range=ground_clearance_range,
         )
+        st_name = meta_b.get("scene_type", "isolated") if isinstance(meta_b, dict) else "isolated"
         if not v12_physics:
             noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
-            return rho, unit_id, t, clr_map, noise_frac
+            return (rho, unit_id, t, clr_map, noise_frac, st_name) if return_meta else (rho, unit_id, t, clr_map, noise_frac)
         rho_f, uid_f, ok = _enforce_physical_resolvability_v12(rho, unit_id, t, clr_map, dz, dx)
         if ok:
             noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
-            return rho_f, uid_f, t, clr_map, noise_frac
-        best_fallback = (rho, unit_id, t, clr_map)
-    rho, unit_id, t, clr_map = best_fallback
+            return (rho_f, uid_f, t, clr_map, noise_frac, st_name) if return_meta else (rho_f, uid_f, t, clr_map, noise_frac)
+        best_fallback = (rho, unit_id, t, clr_map, st_name)
+    rho, unit_id, t, clr_map, st_name = best_fallback
     noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
-    return rho, unit_id, t, clr_map, noise_frac
+    return (rho, unit_id, t, clr_map, noise_frac, st_name) if return_meta else (rho, unit_id, t, clr_map, noise_frac)
 
 
 def compute_max_resolvable_clearance(rho, t_cells, dx, dz, scene_type="isolated",
@@ -1951,8 +1952,11 @@ class BodyTerrainDataset(Dataset):
                  ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
                  v10_physics: bool = False, v12_physics: bool = False,
                  v12_physics_prob: float | None = None,
-                 ground_clearance_range=(0.30, 2.0)):
+                 ground_clearance_range=(0.30, 2.0),
+                 return_prior: bool = False, prior_dropout: float = 0.35):
         self.n, self.seed, self.hard_prob = n_samples, seed, float(hard_prob)
+        self.return_prior = bool(return_prior)
+        self.prior_dropout = float(prior_dropout)
         self.fault_prob = float(fault_prob)
         self.clearance_range = tuple(clearance_range)
         self.ground_clearance_range = (float(ground_clearance_range[0]), float(ground_clearance_range[1]))
@@ -2024,14 +2028,30 @@ class BodyTerrainDataset(Dataset):
                 self.v12_physics
                 and (self.v12_physics_prob >= 1.0 or rng.random() < self.v12_physics_prob)
             )
-            rho, unit_id, t, clr_map, nf = sample_geometry_v6(
-                rng, nx, ny, nz, dx, dy, dz_cur,
-                hard_prob=cur_hard, fault_prob=cur_fault,
-                large_prob=cur_large, ground_prob=cur_ground,
-                max_airborne=cur_air_max, v10_physics=self.v10_physics,
-                v12_physics=use_v12_phys,
-                ground_clearance_range=self.ground_clearance_range,
-            )
+            if self.return_prior:
+                from v14.priors import sample_training_prior_vec
+                rho, unit_id, t, clr_map, nf, st_name = sample_geometry_v6(
+                    rng, nx, ny, nz, dx, dy, dz_cur,
+                    hard_prob=cur_hard, fault_prob=cur_fault,
+                    large_prob=cur_large, ground_prob=cur_ground,
+                    max_airborne=cur_air_max, v10_physics=self.v10_physics,
+                    v12_physics=use_v12_phys,
+                    ground_clearance_range=self.ground_clearance_range,
+                    return_meta=True,
+                )
+                prior_vec = sample_training_prior_vec(
+                    rng, rho, scene_type=st_name, prior_dropout=self.prior_dropout,
+                )
+            else:
+                rho, unit_id, t, clr_map, nf = sample_geometry_v6(
+                    rng, nx, ny, nz, dx, dy, dz_cur,
+                    hard_prob=cur_hard, fault_prob=cur_fault,
+                    large_prob=cur_large, ground_prob=cur_ground,
+                    max_airborne=cur_air_max, v10_physics=self.v10_physics,
+                    v12_physics=use_v12_phys,
+                    ground_clearance_range=self.ground_clearance_range,
+                )
+                prior_vec = None
             noise_seed = int(rng.integers(0, 2**31 - 1))
             items = (
                 torch.from_numpy(rho)[None],
@@ -2042,6 +2062,7 @@ class BodyTerrainDataset(Dataset):
                 torch.tensor(noise_seed),
             )
         else:
+            prior_vec = None
             rho, t, c, nf = sample_geometry(
                 rng, nx, ny, nz, dx, dy, dz_cur,
                 hard_prob=cur_hard, fault_prob=cur_fault,
@@ -2051,7 +2072,9 @@ class BodyTerrainDataset(Dataset):
             items = (torch.from_numpy(rho)[None], torch.from_numpy(t), torch.tensor(c), torch.tensor(nf),
                      torch.tensor(noise_seed))
         if self.aspect_ratios is not None:
-            return items + (torch.tensor(aspect_idx, dtype=torch.long),)
+            items = items + (torch.tensor(aspect_idx, dtype=torch.long),)
+        if prior_vec is not None:
+            items = items + (torch.from_numpy(prior_vec),)
         return items
 
 

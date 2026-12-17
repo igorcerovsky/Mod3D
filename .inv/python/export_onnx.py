@@ -55,6 +55,28 @@ class _V11FgnUncertaintyExportWrapper(nn.Module):
         return self.core.forward_uncertainty(x, z_noise=z_noise)
 
 
+class _V14PriorExportWrapper(nn.Module):
+    """Exports v14 with explicit ``(observation_field, prior_vec)`` inputs."""
+
+    def __init__(self, core):
+        super().__init__()
+        self.core = core
+
+    def forward(self, x: torch.Tensor, prior_vec: torch.Tensor):
+        return self.core.forward_uncertainty(x, prior=prior_vec)
+
+
+class _V14FgnPriorExportWrapper(nn.Module):
+    """Exports v14 with explicit ``(observation_field, z_noise, prior_vec)`` inputs for FGN + priors."""
+
+    def __init__(self, core):
+        super().__init__()
+        self.core = core
+
+    def forward(self, x: torch.Tensor, z_noise: torch.Tensor, prior_vec: torch.Tensor):
+        return self.core.forward_uncertainty(x, z_noise=z_noise, prior=prior_vec)
+
+
 def deduplicate_onnx_constants(model_path: str, min_bytes: int = 1024) -> tuple[int, int]:
     """Share identical large ``Constant`` tensors across repeated ops (e.g. ``OddPyramidGravity``).
 
@@ -133,7 +155,7 @@ def deduplicate_onnx_constants(model_path: str, min_bytes: int = 1024) -> tuple[
 
 def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, verify: bool = True,
                               variant: str | None = None, verify_mps: bool = True,
-                              fgn_input: bool = False):
+                              fgn_input: bool = False, prior_input: bool | None = None):
     os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
     ck = torch.load(checkpoint, map_location="cpu")
     g = ck.get("grid", {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL})
@@ -145,15 +167,16 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
     model.eval()
 
     resolved_variant = arch.get("variant")
+    is_v14 = type(model).__name__ == "PotentialFieldTransformer3DV14" or resolved_variant == "v14"
     is_v13 = type(model).__name__ == "PotentialFieldTransformer3DV13" or resolved_variant == "v13"
-    is_v11 = isinstance(model, (PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v11", "v11.1", "v12", "v13", "v13_ground") or is_v13
-    is_v7 = isinstance(model, (PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground") or is_v13
+    is_v11 = isinstance(model, (PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v11", "v11.1", "v12", "v13", "v13_ground", "v14") or is_v13 or is_v14
+    is_v7 = isinstance(model, (PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14") or is_v13 or is_v14
     is_v5_or_v6 = (
         isinstance(model, (PotentialFieldTransformer3DV5, PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12))
-        or resolved_variant in ("v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground")
-        or is_v13
+        or resolved_variant in ("v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14")
+        or is_v13 or is_v14
     )
-    is_v6 = isinstance(model, (PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground") or is_v13
+    is_v6 = isinstance(model, (PotentialFieldTransformer3DV6, PotentialFieldTransformer3DV7, PotentialFieldTransformer3DV9, PotentialFieldTransformer3DV11, PotentialFieldTransformer3DV12)) or resolved_variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14") or is_v13 or is_v14
     in_ch = 13 if is_v13 else (6 if is_v7 else (5 if is_v5_or_v6 else 2))
     x = torch.zeros(1, in_ch, g["nx"], g["ny"])
     xx, yy = np.meshgrid(np.arange(g["nx"]) - 0.5 * g["nx"], np.arange(g["ny"]) - 0.5 * g["ny"], indexing="ij")
@@ -173,7 +196,29 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
         x[0, 12] = 80.0 / g.get("cell", CELL)
 
     use_fgn_io = bool(fgn_input and is_v11)
-    if use_fgn_io:
+    use_prior_io = bool((is_v14 if prior_input is None else prior_input) and is_v14)
+    prior_vec = None
+    if use_prior_io:
+        prior_dim = int(getattr(model, "prior_dim", 7))
+        prior_vec = torch.zeros(1, prior_dim, dtype=x.dtype)
+        prior_vec[0, 0] = 1.0
+        prior_vec[0, 1] = -2.67 / 2.67
+        prior_vec[0, 2] = -2.20 / 2.67
+        prior_vec[0, 3] = 1.0
+    if use_fgn_io and use_prior_io:
+        fgn_dim = int(getattr(model, "fgn_dim", 32))
+        z_noise = torch.randn(1, fgn_dim, generator=torch.Generator().manual_seed(42))
+        export_mod = _V14FgnPriorExportWrapper(model).eval()
+        export_inputs = (x, z_noise, prior_vec)
+        input_names = ["observation_field", "z_noise", "prior_vec"]
+        feed_dict = {"observation_field": x.numpy(), "z_noise": z_noise.numpy(), "prior_vec": prior_vec.numpy()}
+    elif use_prior_io:
+        z_noise = None
+        export_mod = _V14PriorExportWrapper(model).eval()
+        export_inputs = (x, prior_vec)
+        input_names = ["observation_field", "prior_vec"]
+        feed_dict = {"observation_field": x.numpy(), "prior_vec": prior_vec.numpy()}
+    elif use_fgn_io:
         fgn_dim = int(getattr(model, "fgn_dim", 32))
         z_noise = torch.randn(1, fgn_dim, generator=torch.Generator().manual_seed(42))
         export_mod = _V11FgnUncertaintyExportWrapper(model).eval()
@@ -246,14 +291,17 @@ def export_checkpoint_to_onnx(checkpoint: str, output: str, opset: int = 17, ver
             m16 = create_model(g["nx"], g["ny"], g["nz"], **arch).to("mps").half().eval()
             m16.load_state_dict(ck["model_state_dict"])
             z16 = None if z_noise is None else z_noise.to("mps").half()
+            p16 = None if prior_vec is None else prior_vec.to("mps").half()
             with torch.no_grad():
                 for clr_v in (0.007, 4.0, 8.0):
                     x16 = x.clone().to("mps").half()
                     x16[:, 4] = clr_v
-                    d16, lv16 = (
-                        m16.forward_uncertainty(x16, z_noise=z16) if use_fgn_io
-                        else m16.forward_uncertainty(x16)
-                    )
+                    if use_prior_io:
+                        d16, lv16 = m16.forward_uncertainty(x16, z_noise=z16, prior=p16)
+                    elif use_fgn_io:
+                        d16, lv16 = m16.forward_uncertainty(x16, z_noise=z16)
+                    else:
+                        d16, lv16 = m16.forward_uncertainty(x16)
                     assert torch.isfinite(d16).all() and torch.isfinite(lv16).all(), (
                         f"V6/V7/V11 FP16 produced NaN/Inf at clearance={clr_v}"
                     )
@@ -285,15 +333,18 @@ def main():
     ap.add_argument("--checkpoint", default="./checkpoints/best_swin3d.pt")
     ap.add_argument("--output", default="./models/inv_swin3d.onnx")
     ap.add_argument("--opset", type=int, default=17)
-    ap.add_argument("--variant", default=None, choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground"])
+    ap.add_argument("--variant", default=None, choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14"])
     ap.add_argument("--fgn-input", action="store_true",
-                    help="v11 only: expose z_noise (1, fgn_dim) as a 2nd ONNX input for CoreML FGN ensembles")
+                    help="v11+ only: expose z_noise (1, fgn_dim) as an ONNX input for CoreML FGN ensembles")
+    ap.add_argument("--prior-input", action=argparse.BooleanOptionalAction, default=None,
+                    help="v14 only: expose prior_vec (1, 7) as an ONNX input (default: enabled for v14; --no-prior-input exports 1-input blind drop-in)")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--no-mps", action="store_true")
     args = ap.parse_args()
     export_checkpoint_to_onnx(
         args.checkpoint, args.output, opset=args.opset, verify=not args.no_verify,
         variant=args.variant, verify_mps=not args.no_mps, fgn_input=args.fgn_input,
+        prior_input=args.prior_input,
     )
 
 
