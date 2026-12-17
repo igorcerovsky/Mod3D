@@ -109,14 +109,14 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     metrics_html = (
         "" if demo_mode else
         """<div class="metrics-grid">
-  <div class="metric-card"><div class="metric-name">Train Loss</div><div class="metric-value" id="mTrainLoss">--</div></div>
-  <div class="metric-card"><div class="metric-name">Val Loss</div><div class="metric-value" id="mValLoss">--</div></div>
-  <div class="metric-card" style="display:none;"><div class="metric-name">Selection Score</div><div class="metric-value" id="mSelScore" style="color:var(--green);">--</div></div>
-  <div class="metric-card"><div class="metric-name">Data Misfit</div><div class="metric-value" id="mDataMisfit" style="color:var(--purple);">--</div></div>
-  <div class="metric-card"><div class="metric-name">3D IoU (50%)</div><div class="metric-value" id="mIoU" style="color:var(--green);">--</div></div>
-  <div class="metric-card"><div class="metric-name">Centroid dz</div><div class="metric-value" id="mCentroidDz" style="color:var(--red);">--</div></div>
-  <div class="metric-card"><div class="metric-name">Amp Ratio</div><div class="metric-value" id="mAmpRatio" style="color:var(--accent);">--</div></div>
-  <div class="metric-card"><div class="metric-name">Opp Halo</div><div class="metric-value" id="mHaloOpp" style="color:var(--amber);">--</div></div>
+  <div class="metric-card" title="Total weighted training objective (lower is better).&#10;Minimizes the combined 3D density residual, surface gravity misfit, boundaries, and regularization."><div class="metric-name">Train Loss <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mTrainLoss">--</div></div>
+  <div class="metric-card" title="Total weighted validation objective across stratified buckets (lower is better).&#10;Tracks overall generalization of 3D residual error and surface data fit."><div class="metric-name">Val Loss <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mValLoss">--</div></div>
+  <div class="metric-card" style="display:none;" title="Composite checkpoint selection score balancing 3D IoU, depth accuracy, amplitude, and calibration (higher is better)."><div class="metric-name">Selection Score <span class="metric-dir">&uarr;</span></div><div class="metric-value" id="mSelScore" style="color:var(--green);">--</div></div>
+  <div class="metric-card" title="Relative L2 surface gravity misfit: ||Pred gz - Obs gz|| / ||Obs gz|| (lower is better).&#10;Tracks the 2D Surface Gravity Residual map (not 3D voxels directly)."><div class="metric-name">Data Misfit <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mDataMisfit" style="color:var(--purple);">--</div></div>
+  <div class="metric-card" title="3D Intersection-over-Union of |Pred| > 0.04 vs |Truth| > 0.04 g/cm^3 (higher is better).&#10;Tracks spatial support error in the residual map: misplaced edges, missing bottoms, and extra lobes."><div class="metric-name">3D IoU (50%) <span class="metric-dir">&uarr;</span></div><div class="metric-value" id="mIoU" style="color:var(--green);">--</div></div>
+  <div class="metric-card" title="Absolute vertical centroid offset |z_pred - z_true| in meters (lower is better).&#10;Tracks vertical dipoles in the residual map (Teal above + Amber below, or vice versa)."><div class="metric-name">Centroid |dz| <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mCentroidDz" style="color:var(--red);">--</div></div>
+  <div class="metric-card" title="Predicted vs. true signed mass ratio inside bodies (target -> 1.0).&#10;Tracks under- or over-estimated density amplitude lighting up body cores in the residual map."><div class="metric-name">Amp Ratio <span class="metric-dir">&rarr;1</span></div><div class="metric-value" id="mAmpRatio" style="color:var(--accent);">--</div></div>
+  <div class="metric-card" title="Opposite-sign halo mass outside true bodies relative to true mass (lower is better).&#10;Tracks ghost rings and opposite-sign ringing halos in the residual map."><div class="metric-name">Opp Halo <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mHaloOpp" style="color:var(--amber);">--</div></div>
 </div>"""
     )
     vol3d_ep_html = (
@@ -1049,12 +1049,25 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    cursor: help;
+    border-bottom: 1px dotted transparent;
   }
+  .chart-legend-item[title]:hover {
+    border-bottom-color: var(--text-secondary);
+  }
+  .metric-dir {
+    opacity: 0.78;
+    font-weight: 700;
+    font-size: 0.92em;
+    margin-left: 1px;
+  }
+  .metric-card[title] { cursor: help; }
   .chart-legend-item.interactive {
     cursor: pointer;
     user-select: none;
     padding: 1px 4px;
     border-radius: 3px;
+    border-bottom: none;
   }
   .chart-legend-item.interactive:hover {
     background: var(--surface-inset);
@@ -5619,12 +5632,107 @@ void main() {
   }
 
   // --- SVG Convergence Charts (grouped by metric range) ---
+  const METRIC_META = {
+    // Loss chart
+    train_loss: { dir: '\u2193', tip: 'Total weighted training loss (lower is better).\\nMinimizes combined 3D voxel residual, gravity misfit, boundaries, and regularization.' },
+    val_loss: { dir: '\u2193', tip: 'Total weighted validation loss across stratified buckets (lower is better).\\nTracks overall generalization of 3D residual error and surface data fit.' },
+    val_gc_loss: { dir: '\u2193', tip: 'Validation loss on Ground Clean scenes (lower is better).\\nTracks residual accuracy on clean ground-survey targets.' },
+    val_hl_loss: { dir: '\u2193', tip: 'Validation loss on Hard Large Detrended scenes (lower is better).\\nTracks residual accuracy on complex large bodies under regional detrending.' },
+    val_air_loss: { dir: '\u2193', tip: 'Validation loss on Relief-Drape / Ground Relief Voids bucket (lower is better).\\nTracks residual error under strong topography or airborne clearance.' },
+    val_ma_loss: { dir: '\u2193', tip: 'Validation loss on Multi-Aspect non-cubic voxel scenes (lower is better).\\nTracks residual accuracy across varying dz/dx aspect ratios.' },
+    val_blind_loss: { dir: '\u2193', tip: 'v14 validation loss with auto/zero prior (lower is better).\\nTracks blind inversion residual accuracy without geological priors.' },
+    val_prior_loss: { dir: '\u2193', tip: 'v14 validation loss with preset geological prior (lower is better).\\nTracks residual error reduction when density/style prior is provided.' },
+
+    // Misfit & Relative Errors chart
+    data_rel_misfit: { dir: '\u2193', tip: 'Formula: ||Pred gz - Obs gz|| / ||Obs gz|| (lower is better).\\nResidual map: Tracks the 2D surface gravity residual (not 3D voxels directly).' },
+    data_misfit_detrend: { dir: '\u2193', tip: 'Formula: Detrended ||Pred gz - Obs gz|| / ||Obs gz|| (lower is better).\\nResidual map: Tracks 2D surface gravity residual after removing linear regional trend.' },
+    body_l1_rel: { dir: '\u2193', tip: 'Formula: mean(|Pred - Truth| / |Truth|) inside true bodies (lower is better).\\nResidual map: Tracks interior density amplitude & shape error inside real geological bodies.' },
+    l1_rel: { dir: '\u2193', tip: 'Formula: mean(|Pred - Truth|) / mean(|Truth|) over full 3D volume (lower is better).\\nResidual map: Tracks overall 3D residual energy (both body errors and host-rock false positives).' },
+    halo_opp: { dir: '\u2193', tip: 'Formula: Opposite-sign halo mass outside bodies / true mass (lower is better).\\nResidual map: Tracks ghost rings and opposite-sign ringing halos around bodies.' },
+    gap_leak: { dir: '\u2193', tip: 'Formula: Spurious density mass leaked into gaps between separate bodies (lower is better).\\nResidual map: Tracks smearing/bridging artifacts connecting nearby bodies.' },
+    far_fp_frac: { dir: '\u2193', tip: 'Formula: False-positive mass >7 cells away from any true body (lower is better).\\nResidual map: Tracks far-field background leakage and spurious lobes.' },
+    val_coherence: { dir: '\u2193', tip: 'Validation lithology-boundary coherence penalty (lower is better).\\nResidual map: Tracks smeared class transitions and noisy body interiors.' },
+    train_coherence: { dir: '\u2193', tip: 'Training lithology-boundary coherence penalty (lower is better).\\nResidual map: Minimizes noisy class transitions inside and around bodies.' },
+
+    // 3D IoU & Amplitude Recovery chart
+    iou: { dir: '\u2191', tip: 'Formula: 3D overlap of |Pred| > 0.04 vs |Truth| > 0.04 g/cm^3 (higher is better).\\nResidual map: Tracks spatial support error (misplaced edges, missing bottoms, extra lobes).' },
+    selection_score: { dir: '\u2191', tip: 'Composite model selection score combining IoU, misfit, depth, and calibration (higher is better).\\nResidual map: Balances geometric support, amplitude, and depth accuracy.' },
+    amp_ratio: { dir: '\u21921', tip: 'Formula: sum(Pred * sign(Truth)) / sum(|Truth|) inside true bodies (target -> 1.0).\\nResidual map: Tracks under-/over-estimated amplitude lighting up body cores.' },
+    keel_mass_ratio: { dir: '\u2191', tip: 'Formula: Recovered mass fraction in the deep bottom/keel of bodies (higher is better).\\nResidual map: Tracks deep bottom under-prediction (root fadeout).' },
+    val_gc_iou: { dir: '\u2191', tip: '3D IoU on Ground Clean scenes (higher is better).\\nResidual map: Spatial support overlap on clean ground-survey targets.' },
+    val_hl_iou: { dir: '\u2191', tip: '3D IoU on Hard Large Detrended scenes (higher is better).\\nResidual map: Spatial support overlap on large/complex bodies.' },
+    val_air_iou: { dir: '\u2191', tip: '3D IoU on Relief-Drape / GRV bucket (higher is better).\\nResidual map: Spatial support overlap under strong relief or voids.' },
+    val_ma_iou: { dir: '\u2191', tip: '3D IoU on Multi-Aspect scenes (higher is better).\\nResidual map: Spatial support overlap across non-cubic cell ratios.' },
+    val_prior_iou: { dir: '\u2191', tip: 'v14 3D IoU with preset geological prior (higher is better).\\nResidual map: Spatial support improvement when density/style prior is active.' },
+
+    // Lithology Recall & Uncertainty Calibration chart
+    sediment_recall: { dir: '\u2191', tip: 'Recall of negative-contrast sediment/cavity voxels (higher is better).\\nResidual map: Tracks missed negative-contrast bodies.' },
+    mafic_recall: { dir: '\u2191', tip: 'Recall of positive-contrast mafic/ore voxels (higher is better).\\nResidual map: Tracks missed dense positive-contrast intrusions.' },
+    fg_1sig_cov: { dir: '\u21920.68', tip: 'Fraction of foreground voxels with |Pred - Truth| <= 1 sigma (Gaussian target -> 0.68).\\nResidual map: Checks whether predicted uncertainty bars match actual voxel residuals.' },
+    unc_spearman: { dir: '\u2191', tip: 'Spearman rank correlation between predicted sigma and |Pred - Truth| (higher is better).\\nResidual map: High values mean high uncertainty reliably pinpoints largest residual errors.' },
+    unc_spearman_d3: { dir: '\u2191', tip: 'Spearman rank correlation of uncertainty vs |Pred - Truth| in deep zone d3 (higher is better).\\nResidual map: Checks if deep residual errors are properly flagged as uncertain.' },
+
+    // Centroid Depth Error chart
+    centroid_dz: { dir: '\u2193', tip: 'Formula: |z_pred - z_true| vertical centroid offset in meters (lower is better).\\nResidual map: Tracks vertical dipoles (Teal above + Amber below, or vice versa).' },
+    val_prior_dz: { dir: '\u2193', tip: 'v14 vertical centroid error |dz| with preset geological prior [m] (lower is better).\\nResidual map: Tracks vertical dipole reduction when geological prior is provided.' },
+    hard_dz: { dir: '\u2193', tip: 'Absolute vertical centroid error |dz| on hard large scenes [m] (lower is better).\\nResidual map: Tracks vertical depth shift dipoles on complex large bodies.' },
+    signed_centroid_dz: { dir: '\u21920', tip: 'Formula: mean(z_pred - z_true) [m] (+ too deep, - too shallow; target -> 0).\\nResidual map: Reveals systematic downward/upward depth bias.' },
+    pos_centroid_dz: { dir: '\u21920', tip: 'Signed centroid depth bias for positive-contrast bodies [m] (target -> 0).\\nResidual map: Tracks whether dense intrusions droop too deep (+dz) or float shallow (-dz).' },
+    neg_centroid_dz: { dir: '\u21920', tip: 'Signed centroid depth bias for negative-contrast bodies [m] (target -> 0).\\nResidual map: Tracks vertical bias on cavities, salt domes, and sediments.' },
+
+    // Ratio & AURC chart
+    bd_sig_err_ratio: { dir: '\u21921', tip: 'Formula: mean(sigma / |Pred - Truth|) near body boundaries (target -> 1.0).\\nResidual map: Checks whether boundary uncertainty matches true edge residual magnitude.' },
+    aurc: { dir: '\u2193', tip: 'Area Under Risk-Coverage curve (lower is better).\\nResidual map: Measures remaining residual error when filtering out high-uncertainty voxels.' },
+
+    // FGN Ensemble chart
+    val_crps: { dir: '\u2193', tip: 'Formula: E|member - truth| - 0.5*E|member_i - member_j| (lower is better).\\nResidual map: Directly minimizes expected voxel residual while calibrating ensemble spread.' },
+    ens_spread: { dir: '\u2192', tip: 'Mean pairwise spread across K ensemble draws (target: calibrated to true residual error).\\nResidual map: Too low = overconfident collapse; too high = noisy members.' },
+    member_halo_opp: { dir: '\u2193', tip: 'Mean opposite-sign halo mass per individual FGN ensemble member (lower is better).\\nResidual map: Tracks ringing halos inside individual stochastic realizations.' },
+
+    // Weighted Loss Components (Final Loss Components chart, keyed by comp id)
+    total: { dir: '\u2193', tip: 'Sum of all active weighted loss components (lower is better).\\nMinimizes total training/validation inversion objective.' },
+    sup: { dir: '\u2193', tip: 'Weighted voxel-wise Huber/L1 + depth-boosted |Pred - Truth| + IoU/grad term (lower is better).\\nMinimizes: Primary 3D residual error (amplitude + edges + support).' },
+    data: { dir: '\u2193', tip: 'Weighted forward-modeled surface gravity misfit ||Fwd(Pred) - Obs gz|| (lower is better).\\nMinimizes: 2D surface gravity residual (Pred gz - Obs gz).' },
+    cls: { dir: '\u2193', tip: 'Weighted 7-class lithology cross-entropy / focal loss (lower is better).\\nMinimizes: Wrong density-class assignments and host/body confusion in residual map.' },
+    coherence: { dir: '\u2193', tip: 'Weighted intra-body density smoothness & boundary sharpness loss (lower is better).\\nMinimizes: Smeared edges and blotchy interior residuals.' },
+    edt: { dir: '\u2193', tip: 'Weighted Euclidean Distance Transform boundary loss (lower is better).\\nMinimizes: Geometric shape distortion and boundary placement error.' },
+    coarse: { dir: '\u2193', tip: 'Weighted Stage-0/Stage-1 coarse 3D volume supervision loss (lower is better).\\nMinimizes: Low-frequency macro positioning and depth-centroid residual error.' },
+    rho_init: { dir: '\u2193', tip: 'Weighted physics-backprojection initial density supervision (lower is better).\\nMinimizes: Initial depth/amplitude bias before Swin-3D refinement.' },
+    nll: { dir: '\u2193', tip: 'Weighted heteroscedastic Gaussian NLL for predicted log-variance (lower is better).\\nMinimizes: Miscalibrated voxel uncertainty relative to |Pred - Truth|.' },
+    tier: { dir: '\u2193', tip: 'Weighted multi-tier density contrast stratification loss (lower is better).\\nMinimizes: Amplitude compression across weak vs extreme contrast bodies.' },
+    peak_amp: { dir: '\u2193', tip: 'Weighted body-core peak amplitude loss (lower is better).\\nMinimizes: Under-predicted peak density cores in the residual map.' },
+    focus: { dir: '\u2193', tip: 'Weighted foreground/hard-voxel focus loss (lower is better).\\nMinimizes: High-error residual hotspots near steep boundaries.' },
+    iter_data: { dir: '\u2193', tip: 'Weighted iterative primal-dual gravity data consistency loss (lower is better).\\nMinimizes: Intermediate forward-data mismatch inside refinement stages.' },
+    keel: { dir: '\u2193', tip: 'Weighted deep-keel / bottom-edge recovery loss (lower is better).\\nMinimizes: Deep bottom under-prediction (fadeout) in the residual map.' },
+    supp: { dir: '\u2193', tip: 'Weighted support FP/FN mask loss (lower is better).\\nMinimizes: False-positive lobes and missed foreground voxels.' },
+    occ: { dir: '\u2193', tip: 'Weighted occupancy gate loss (lower is better).\\nMinimizes: Background leakage outside occupied body support.' },
+    ftg_data: { dir: '\u2193', tip: 'Weighted Pohanka 6-component FTG tensor misfit (v13, lower is better).\\nMinimizes: Gravity-gradient tensor residual for shallow/edge resolution.' },
+    ftg: { dir: '\u2193', tip: 'Weighted auxiliary FTG multi-task prediction loss (lower is better).\\nMinimizes: Surface curvature/gradient mismatch.' },
+    normal: { dir: '\u2193', tip: 'Weighted surface-normal / boundary orientation loss (lower is better).\\nMinimizes: Tilted or jagged body-edge residuals.' },
+    denoise: { dir: '\u2193', tip: 'Weighted EqLayer pre-denoiser residual loss against clean gravity (lower is better).\\nMinimizes: Noise/drift/nuisance leakage from 2D field into 3D residual.' },
+    crps: { dir: '\u2193', tip: 'Weighted FGN ensemble CRPS loss (|member - truth| - 0.5|m_i - m_j|, lower is better).\\nMinimizes: Expected voxel residual error while calibrating ensemble spread.' },
+    prior_bounds: { dir: '\u2193', tip: 'Weighted v14 out-of-bounds penalty outside user [rho_min, rho_max] prior (lower is better).\\nMinimizes: Wrong-sign halos and out-of-range density leaks in residual map.' },
+    clean_cons: { dir: '\u2193', tip: 'Weighted clean-vs-noisy twin consistency loss (lower is better).\\nMinimizes: Noise-induced drift between noisy and clean 3D reconstructions.' },
+    flow: { dir: '\u2193', tip: 'Weighted conditional flow-matching velocity loss (lower is better).\\nMinimizes: Generative trajectory error toward ground-truth density.' }
+  };
+
+  function getMetricMeta(keyOrId) {
+    return METRIC_META[keyOrId] || null;
+  }
+
+  function formatMetricLabelHtml(label, metaObj) {
+    const dir = (metaObj && metaObj.dir) ? ` <span class="metric-dir">${escapeHtml(metaObj.dir)}</span>` : '';
+    return `${escapeHtml(label)}${dir}`;
+  }
+
   function renderChartLegend(legendId, activeSeries) {
     const el = document.getElementById(legendId);
     if (!el) return;
     el.innerHTML = activeSeries.map(s => {
       const dash = s.dash ? 'background:repeating-linear-gradient(90deg,' + s.color + ' 0 3px,transparent 3px 5px);' : 'background:' + s.color + ';';
-      return `<span class="chart-legend-item"><span class="chart-legend-swatch" style="${dash}"></span>${escapeHtml(s.label)}</span>`;
+      const mm = getMetricMeta(s.key);
+      const tipAttr = (mm && mm.tip) ? ` title="${escapeHtml(mm.tip)}"` : '';
+      return `<span class="chart-legend-item"${tipAttr}><span class="chart-legend-swatch" style="${dash}"></span>${formatMetricLabelHtml(s.label, mm)}</span>`;
     }).join('');
   }
 
@@ -5637,6 +5745,7 @@ void main() {
         return [
           { key: 'train_loss', color: pal.lossColor, label: 'Train Loss' },
           { key: 'val_loss', color: pal.valColor, label: 'Val Loss' },
+          { key: 'val_prior_loss', color: '#22d3ee', label: 'Prior Loss', dash: true },
           { key: 'val_gc_loss', color: '#059669', label: 'GC Loss', dash: true },
           { key: 'val_hl_loss', color: '#8b5cf6', label: 'HL Loss', dash: true },
           { key: 'val_air_loss', color: '#06b6d4', label: `${b3} Loss`, dash: true },
@@ -5666,6 +5775,7 @@ void main() {
         const b3 = isGroundReliefVoidsRun() ? 'GRV' : 'Air';
         return [
           { key: 'iou', color: pal.valColor, label: '3D IoU' },
+          { key: 'val_prior_iou', color: '#22d3ee', label: 'Prior IoU', dash: true },
           { key: 'selection_score', color: '#14b8a6', label: 'Sel Score' },
           { key: 'amp_ratio', color: pal.lossColor, label: 'Amp Ratio' },
           { key: 'keel_mass_ratio', color: '#ec4899', label: 'Keel Ratio' },
@@ -5692,6 +5802,7 @@ void main() {
       defaultLog: false, compactMin: null, compactMax: null, fmt: 'm',
       getSeries: (pal) => [
         { key: 'centroid_dz', color: pal.dzColor, label: '|dz| All [m]' },
+        { key: 'val_prior_dz', color: '#22d3ee', label: '|dz| Prior [m]', dash: true },
         { key: 'hard_dz', color: '#f59e0b', label: '|dz| Hard [m]', dash: true },
         { key: 'signed_centroid_dz', color: '#38bdf8', label: 'Signed dz [m]', dash: true, signed: true },
         { key: 'pos_centroid_dz', color: '#fb7185', label: 'Signed +dz [m]', dash: true, signed: true },
@@ -5883,7 +5994,9 @@ void main() {
       }
       const cls = 'chart-legend-item interactive' + (hidden ? ' muted' : '');
       const chk = hidden ? '\u2610' : '\u2611';
-      return `<span class="${cls}" data-series-key="${s.key}" title="Click to toggle ${s.label} \u2022 Shift-click or double-click to solo"><span style="font-size:0.72rem;line-height:1;">${chk}</span><span class="chart-legend-swatch" style="${dash}"></span>${s.label}${valTxt}</span>`;
+      const mm = getMetricMeta(s.key);
+      const tipTxt = (mm && mm.tip ? `${mm.tip}\\n\\n` : '') + `Click to toggle ${s.label} \u2022 Shift-click or double-click to solo`;
+      return `<span class="${cls}" data-series-key="${s.key}" title="${escapeHtml(tipTxt)}"><span style="font-size:0.72rem;line-height:1;">${chk}</span><span class="chart-legend-swatch" style="${dash}"></span>${formatMetricLabelHtml(s.label, mm)}${valTxt}</span>`;
     }).join('');
     el.querySelectorAll('[data-series-key]').forEach(node => {
       const soloSeries = (skey) => {
@@ -5997,6 +6110,8 @@ void main() {
       { key: pfx + 'ftg', id: 'ftg', color: '#22c55e', label: 'FTG (MTP)' },
       { key: pfx + 'normal', id: 'normal', color: '#eab308', label: 'Normal (MTP)' },
       { key: pfx + 'denoise', id: 'denoise', color: '#6366f1', label: 'Denoise' },
+      { key: pfx + 'prior_bounds', id: 'prior_bounds', color: '#facc15', label: 'PriorBounds' },
+      { key: pfx + 'clean_cons', id: 'clean_cons', color: '#38bdf8', label: 'CleanCons' },
       { key: pfx + 'crps', id: 'crps', color: '#2dd4bf', label: 'CRPS (FGN)' },
       { key: pfx + 'flow', id: 'flow', color: '#f43f5e', label: 'Flow (CFM)' }
     ];
@@ -6025,7 +6140,9 @@ void main() {
       }
       const cls = 'chart-legend-item interactive' + (hidden ? ' muted' : '');
       const chk = hidden ? '\u2610' : '\u2611';
-      return `<span class="${cls}" data-comp-id="${s.id}" title="Click to toggle ${s.label} • Shift-click or double-click to solo"><span style="font-size:0.72rem;line-height:1;">${chk}</span><span class="chart-legend-swatch" style="${dash}"></span>${s.label}${valTxt}</span>`;
+      const mm = getMetricMeta(s.id);
+      const tipTxt = (mm && mm.tip ? `${mm.tip}\\n\\n` : '') + `Click to toggle ${s.label} \u2022 Shift-click or double-click to solo`;
+      return `<span class="${cls}" data-comp-id="${s.id}" title="${escapeHtml(tipTxt)}"><span style="font-size:0.72rem;line-height:1;">${chk}</span><span class="chart-legend-swatch" style="${dash}"></span>${formatMetricLabelHtml(s.label, mm)}${valTxt}</span>`;
     }).join('');
     el.querySelectorAll('[data-comp-id]').forEach(node => {
       const soloComp = (cid) => {
