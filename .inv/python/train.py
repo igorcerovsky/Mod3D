@@ -867,6 +867,8 @@ def parse_args():
                    help="v14: fraction of training scenes using blind/auto zero prior [0.0-1.0] (default: 0.35)")
     p.add_argument("--lambda-prior-bounds", type=float, default=0.08,
                    help="v14: soft out-of-bounds penalty weight when density prior bounds are active (default: 0.08)")
+    p.add_argument("--prior-lr-mult", type=float, default=1.0,
+                   help="v14: LR multiplier for geological prior conditioning parameters (prior_mlp, prior_cls_bias; default: 1.0)")
     p.add_argument("--model-size", type=str, default="base", choices=["slim", "base", "heavy"],
                    help="v5/v6/v7/v9/v11/v11.1/v12/v13 capacity tier: slim, base, heavy")
     p.add_argument("--ground-only", action="store_true",
@@ -1416,6 +1418,11 @@ def main():
     size_tag = f" ({arch.get('model_size', 'custom')})" if is_v5_or_v6 else ""
     curr_tag = f" | Curriculum epochs: {args.curriculum_epochs}" if (use_v6_data or is_v5) and args.curriculum_epochs > 0 else ""
     fgn_lr_mult = max(0.1, float(args.fgn_lr_mult))
+    prior_lr_mult = max(0.1, float(args.prior_lr_mult)) if is_v14 else 1.0
+    prior_tag = (
+        f" | PriorLR={prior_lr_mult:.1f}x"
+        if is_v14 and abs(prior_lr_mult - 1.0) > 1e-6 else ""
+    )
     fgn_tag = (
         f" | FGN Phase-2 (K={fgn_k}, valK={fgn_val_k}, crps={eff_lambda_crps:.2f}, "
         f"supS={args.crps_sup_scale:.2f}, mtS={args.member_target_scale:.2f}"
@@ -1424,7 +1431,7 @@ def main():
         if is_v11 and fgn_k >= 2 else (" | FGN Phase-1 (deterministic z=0)" if is_v11 else "")
     )
     print(f"Architecture: {variant}{size_tag} | "
-          f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M{curr_tag}{fgn_tag}")
+          f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M{curr_tag}{fgn_tag}{prior_tag}")
     lambda_data = ((0.50 if is_v9 else (0.80 if is_v8 else 0.50)) if is_v6 else 0.25) if args.lambda_data is None else float(args.lambda_data)
     crit = CompoundInversionLoss(lambda_data=lambda_data, lambda_ms=args.lambda_ms,
                                  lambda_cls=args.lambda_cls, depth_boost=args.depth_boost,
@@ -1443,17 +1450,25 @@ def main():
     trainable_names = {n for n, p in model.named_parameters() if p.requires_grad}
     freeze_bb_epochs = max(0, int(args.freeze_backbone_epochs))
     bb_frozen_now = False
-    if is_v11 and abs(fgn_lr_mult - 1.0) > 1e-6:
-        bb_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("fgn_")]
-        fgn_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("fgn_")]
+    use_fgn_group = bool(is_v11 and abs(fgn_lr_mult - 1.0) > 1e-6)
+    use_prior_group = bool(is_v14 and abs(prior_lr_mult - 1.0) > 1e-6)
+    if use_fgn_group or use_prior_group:
+        bb_params, fgn_params, prior_params = [], [], []
+        for n, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if use_fgn_group and n.startswith("fgn_"):
+                fgn_params.append(p)
+            elif use_prior_group and n.startswith("prior_"):
+                prior_params.append(p)
+            else:
+                bb_params.append(p)
+        opt_groups = [{"params": bb_params, "lr": args.lr, "lr_mult": 1.0}]
         if fgn_params:
-            opt_groups = [
-                {"params": bb_params, "lr": args.lr, "lr_mult": 1.0},
-                {"params": fgn_params, "lr": args.lr * fgn_lr_mult, "lr_mult": fgn_lr_mult},
-            ]
-            opt = torch.optim.AdamW(opt_groups, lr=args.lr, weight_decay=1e-4)
-        else:
-            opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
+            opt_groups.append({"params": fgn_params, "lr": args.lr * fgn_lr_mult, "lr_mult": fgn_lr_mult})
+        if prior_params:
+            opt_groups.append({"params": prior_params, "lr": args.lr * prior_lr_mult, "lr_mult": prior_lr_mult})
+        opt = torch.optim.AdamW(opt_groups if len(opt_groups) > 1 else opt_params, lr=args.lr, weight_decay=1e-4)
     else:
         opt = torch.optim.AdamW(opt_params, lr=args.lr, weight_decay=1e-4)
     if ck_resumed is not None and not args.warm_restart and not migrating and "optimizer_state_dict" in ck_resumed:

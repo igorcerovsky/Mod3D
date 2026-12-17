@@ -261,8 +261,11 @@ def build_val_prior_vecs(
                 lo = max(lo, 0.04)
             rows.append(make_prior_vec(rho_bounds=(lo, hi), style=meta["style"], batch_size=1, device=dev, dtype=dt))
         else:
-            # Coarse realistic preset + structural style
+            # Coarse realistic preset + structural style; keep mixed-sign "auto" truly blind
             preset = meta["best_preset"]
+            if preset == "auto":
+                rows.append(torch.zeros((1, PRIOR_DIM), device=dev, dtype=dt))
+                continue
             bounds, p_style = V14_PRIOR_PRESETS[preset]
             rows.append(make_prior_vec(
                 rho_bounds=bounds,
