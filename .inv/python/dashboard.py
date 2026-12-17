@@ -794,11 +794,44 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     text-align: left;
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    gap: 6px;
   }
   .canvas-panel h3 span.badge {
     color: var(--accent);
     font-family: ui-monospace, monospace;
     font-weight: 700;
+  }
+  .field2d-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .field2d-mode-group {
+    display: inline-flex;
+    align-items: center;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px;
+    gap: 1px;
+  }
+  .field2d-btn {
+    background: transparent;
+    color: var(--text-secondary);
+    border: none;
+    border-radius: 3px;
+    padding: 0 5px;
+    font-size: 0.65rem;
+    font-weight: 600;
+    line-height: 1.45;
+    cursor: pointer;
+  }
+  .field2d-btn:hover { background: var(--btn-hover-bg); color: var(--text-primary); }
+  .field2d-btn.active {
+    background: var(--btn-active-bg);
+    color: var(--btn-active-fg);
   }
   canvas.voxel-canvas {
     width: 100%;
@@ -817,6 +850,26 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     touch-action: none;
   }
   .mode-3d canvas.voxel-canvas:active { cursor: grabbing; }
+  .mode-3d canvas#cvsField2d,
+  .mode-3d canvas#cvsField2d:active {
+    cursor: crosshair;
+    touch-action: auto;
+  }
+  .mode-3d canvas.voxel-canvas-2d,
+  .mode-3d canvas.voxel-canvas-2d:active {
+    max-height: 175px;
+    aspect-ratio: 2 / 1;
+    image-rendering: pixelated;
+    cursor: crosshair;
+    touch-action: auto;
+  }
+  .mode-3d canvas.sample-mini-canvas-2d,
+  .mode-3d canvas.sample-mini-canvas-2d:active {
+    aspect-ratio: 2 / 1;
+    image-rendering: pixelated;
+    cursor: crosshair;
+    touch-action: auto;
+  }
   .mode-3d canvas.sample-mini-canvas {
     aspect-ratio: 16 / 10;
     image-rendering: auto;
@@ -1052,12 +1105,15 @@ __HEADER_HTML__
 __PLAYBACK_CONTROLS_HTML__
 
   <div class="toggle-group">
-    <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Cross-section 2D X-Z vs synchronized 3D WebGL2 volume raycasting">
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender2D" title="2D vertical X-Z density cross-section">
+    <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Cross-section 2D X-Z, synchronized 3D WebGL2 volume raycasting, or linked 2D+3D interactive profile view">
+      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender2D" title="2D vertical density cross-section">
         <input type="radio" name="renderMode" value="2d" id="radRender2D" checked style="cursor:pointer;"> 2D
       </label>
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender3D" title="Interactive 3D volume raycasting (synchronized equal transform for Truth &amp; Predicted)">
+      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender3D" title="Interactive 3D volume raycasting with live moving profile plane (synchronized equal transform for Truth &amp; Predicted)">
         <input type="radio" name="renderMode" value="3d" id="radRender3D" style="cursor:pointer;"> 3D
+      </label>
+      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender2D3D" title="Linked interactive 3D volume + live 2D cross-section profile sliced along the active E-W / S-N plane">
+        <input type="radio" name="renderMode" value="2d3d" id="radRender2D3D" style="cursor:pointer;"> 2D+3D
       </label>
     </div>
     <div id="slice2dSourceGroup" style="display:none;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="2D image source: per-epoch fixed 2D cross-section vs arbitrary profile sliced from 3D checkpoint">
@@ -1120,7 +1176,7 @@ __METRICS_HTML__
       <button type="button" class="vol3d-btn" id="btnSliceReset" title="Reset this sample's profile to peak anomaly">Peak</button>
     </div>
     <div class="vol3d-group">
-      <span style="font-size:0.68rem;color:var(--text-secondary);">Per-sample profile &bull; Scroll wheel over 2D section to step</span>
+      <span id="slice2dHint" style="font-size:0.68rem;color:var(--text-secondary);">Synced 2D&ndash;3D profile &bull; Drag slider or scroll over 2D section to sweep</span>
     </div>
   </div>
 
@@ -1150,8 +1206,8 @@ __VOL3D_EP_HTML__
       <label title="Clip air voxels above ground surface and draw terrain contour cap" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
         <input type="checkbox" id="chkVol3dTerrain" checked> Terrain
       </label>
-      <label title="Show active 2D Y cross-section frame inside 3D volume" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
-        <input type="checkbox" id="chkVol3dSlice" checked> Y-Slice
+      <label title="Show active interactive 2D profile plane inside 3D volume (E-W or S-N)" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
+        <input type="checkbox" id="chkVol3dSlice" checked> Profile Plane
       </label>
       <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
       <span style="font-weight:600;" title="Ground Truth relief surface: show topography elevation or draped observed gravity field">Truth Relief:</span>
@@ -1179,9 +1235,31 @@ __VOL3D_EP_HTML__
       <h3>Swin-3D Inversion Prediction <span class="badge" id="predEpochBadge">Epoch --</span></h3>
       <canvas id="cvsPred" class="voxel-canvas" width="640" height="320"></canvas>
     </div>
-    <div class="canvas-panel" id="diffPanel" style="display:none;grid-column:1 / -1;">
+    <div class="canvas-panel" id="profile2dTruthPanel" style="display:none;">
+      <h3>Ground Truth 2D Profile <span class="badge" id="profile2dTruthBadge">E&ndash;W</span></h3>
+      <canvas id="cvsTruth2d" class="voxel-canvas voxel-canvas-2d" width="640" height="320"></canvas>
+    </div>
+    <div class="canvas-panel" id="profile2dPredPanel" style="display:none;">
+      <h3>Predicted 2D Profile <span class="badge" id="profile2dPredBadge">E&ndash;W</span></h3>
+      <canvas id="cvsPred2d" class="voxel-canvas voxel-canvas-2d" width="640" height="320"></canvas>
+    </div>
+    <div class="canvas-panel" id="diffPanel" style="display:none;">
       <h3>Inversion Residual Error (Predicted &minus; Ground Truth) <span class="badge">&Delta;&rho; Error</span></h3>
-      <canvas id="cvsDiff" class="voxel-canvas" width="640" height="320" style="max-height:220px;"></canvas>
+      <canvas id="cvsDiff" class="voxel-canvas" width="640" height="320"></canvas>
+    </div>
+    <div class="canvas-panel" id="field2dPanel" style="display:none;">
+      <h3>
+        <span id="field2dTitle">2D Surface Gravity Field (g<sub>z</sub>)</span>
+        <span class="field2d-controls">
+          <span class="field2d-mode-group" role="group" aria-label="2D gravity field mode">
+            <button type="button" class="field2d-btn active" data-field2d-mode="obs" title="Observed 2D surface gravity anomaly">Obs</button>
+            <button type="button" class="field2d-btn" data-field2d-mode="pred" title="Predicted forward 2D surface gravity anomaly">Pred</button>
+            <button type="button" class="field2d-btn" data-field2d-mode="diff" title="2D surface gravity residual (Predicted minus Observed)">Diff</button>
+          </span>
+          <span class="badge" id="field2dRangeBadge">mGal</span>
+        </span>
+      </h3>
+      <canvas id="cvsField2d" class="voxel-canvas" width="640" height="320"></canvas>
     </div>
   </div>
 
@@ -1191,7 +1269,7 @@ __VOL3D_EP_HTML__
     <span id="cbarMin">-0.50</span>
     <canvas id="cvsColorbar" width="260" height="12"></canvas>
     <span id="cbarMax">+0.50</span>
-    <span id="cbarCaption" style="margin-left:6px;color:var(--text-secondary);">g/cm&sup3; (Blue: Cavity / Negative contrast &bull; White: 0 &bull; Red: Dense rock)</span>
+    <span id="cbarCaption" style="margin-left:6px;color:var(--text-secondary);">g/cm&sup3; (Indigo / Blue / Cyan: Cavity &amp; Negative &bull; White: 0 &bull; Yellow / Orange / Red / Maroon: Dense rock)</span>
   </div>
   <div class="colorbar-row" id="lithoLegendRow" style="display:none;flex-wrap:wrap;gap:8px 12px;font-size:11px;align-items:center;">
     <span style="font-weight:600;color:var(--text-primary);">Lithology:</span>
@@ -1332,8 +1410,10 @@ __DATA_SCRIPTS_HTML__
   const vol3dStatusPill = document.getElementById('vol3dStatusPill');
   const radRender2D = document.getElementById('radRender2D');
   const radRender3D = document.getElementById('radRender3D');
+  const radRender2D3D = document.getElementById('radRender2D3D');
   const lblRender2D = document.getElementById('lblRender2D');
   const lblRender3D = document.getElementById('lblRender3D');
+  const lblRender2D3D = document.getElementById('lblRender2D3D');
   const slice2dSourceGroup = document.getElementById('slice2dSourceGroup');
   const radSlice2dFixed = document.getElementById('radSlice2dFixed');
   const radSlice2d3D = document.getElementById('radSlice2d3D');
@@ -1367,7 +1447,14 @@ __DATA_SCRIPTS_HTML__
   const refreshIntervalSelect = document.getElementById('refreshIntervalSelect');
   const btnRefreshNow = document.getElementById('btnRefreshNow');
   const chkShowDiff = document.getElementById('chkShowDiff');
+  const profile2dTruthPanel = document.getElementById('profile2dTruthPanel');
+  const profile2dPredPanel = document.getElementById('profile2dPredPanel');
+  const profile2dTruthBadge = document.getElementById('profile2dTruthBadge');
+  const profile2dPredBadge = document.getElementById('profile2dPredBadge');
   const diffPanel = document.getElementById('diffPanel');
+  const field2dPanel = document.getElementById('field2dPanel');
+  const field2dTitle = document.getElementById('field2dTitle');
+  const field2dRangeBadge = document.getElementById('field2dRangeBadge');
   const predEpochBadge = document.getElementById('predEpochBadge');
   const voxelHoverPill = document.getElementById('voxelHoverPill');
   const profileHoverVal = document.getElementById('profileHoverVal');
@@ -1380,7 +1467,21 @@ __DATA_SCRIPTS_HTML__
   const cvsProfile = document.getElementById('cvsProfile');
   const cvsTruth = document.getElementById('cvsTruth');
   const cvsPred = document.getElementById('cvsPred');
+  const cvsTruth2d = document.getElementById('cvsTruth2d');
+  const cvsPred2d = document.getElementById('cvsPred2d');
   const cvsDiff = document.getElementById('cvsDiff');
+  const cvsField2d = document.getElementById('cvsField2d');
+  let field2dMode = 'obs'; // 'obs' | 'pred' | 'diff'
+  let field2dHover = null; // { ix, iy }
+  let field2dLayout = null;
+  let field2dLastRenderKey = '';
+
+  function is3dMode() {
+    return renderMode === '3d' || renderMode === '2d3d';
+  }
+  function is2dInteractiveProfileActive() {
+    return hasVol3dSamples() && (is3dMode() || IS_DEMO_MODE || slice2dSource === '3d');
+  }
   const cvsColorbar = document.getElementById('cvsColorbar');
   const colorBarRow = document.getElementById('colorBarRow');
   const lithoLegendRow = document.getElementById('lithoLegendRow');
@@ -1698,40 +1799,55 @@ __DATA_SCRIPTS_HTML__
     }
 
     function updateCanvasDimensionsForRenderMode() {
-      const w1 = 640, h1 = renderMode === '3d' ? 360 : 320;
-      [cvsTruth, cvsPred, cvsDiff].forEach(c => {
+      const m3d = is3dMode();
+      const w1 = 640, h1 = m3d ? 360 : 320;
+      [cvsTruth, cvsPred, cvsDiff, cvsField2d].forEach(c => {
         if (c && (c.width !== w1 || c.height !== h1)) {
           c.width = w1;
           c.height = h1;
         }
       });
-      if (canvasContainer) canvasContainer.classList.toggle('mode-3d', renderMode === '3d');
-      if (vol3dToolbar) vol3dToolbar.classList.toggle('visible', renderMode === '3d');
+      [cvsTruth2d, cvsPred2d].forEach(c => {
+        if (c && (c.width !== 640 || c.height !== 320)) {
+          c.width = 640;
+          c.height = 320;
+        }
+      });
+      const showLinked2d = (renderMode === '2d3d');
+      if (profile2dTruthPanel) profile2dTruthPanel.style.display = showLinked2d ? 'flex' : 'none';
+      if (profile2dPredPanel) profile2dPredPanel.style.display = showLinked2d ? 'flex' : 'none';
+      field2dLastRenderKey = '';
+      if (canvasContainer) canvasContainer.classList.toggle('mode-3d', m3d);
+      if (vol3dToolbar) vol3dToolbar.classList.toggle('visible', m3d);
       syncSlice2dToolbar();
       if (overviewGrid && overviewGrid.dataset) overviewGrid.dataset.rangeKey = '';
     }
 
     function setRenderMode(mode) {
-      renderMode = mode === '3d' ? '3d' : '2d';
+      renderMode = (mode === '3d' || mode === '2d3d') ? mode : '2d';
       desiredRenderMode = renderMode;
       try {
         localStorage.setItem(IS_DEMO_MODE ? 'mod3d_demo_render_mode' : 'mod3d_dashboard_render_mode', renderMode);
       } catch (_) {}
       updateCanvasDimensionsForRenderMode();
-      for (const [m, rad, lbl] of [['2d', radRender2D, lblRender2D], ['3d', radRender3D, lblRender3D]]) {
+      for (const [m, rad, lbl] of [['2d', radRender2D, lblRender2D], ['3d', radRender3D, lblRender3D], ['2d3d', radRender2D3D, lblRender2D3D]]) {
         const active = renderMode === m;
         if (rad) rad.checked = active;
         if (lbl) lbl.classList.toggle('seg-active', active);
       }
       if (sectionMainTitle) {
-        sectionMainTitle.textContent = renderMode === '3d'
-          ? 'Subsurface Density Contrast 3D Volume Raycast'
-          : 'Subsurface Density Contrast Cross-Sections';
+        sectionMainTitle.textContent = renderMode === '2d3d'
+          ? 'Linked 3D Volume & Interactive 2D Cross-Section Profile'
+          : (renderMode === '3d'
+            ? 'Subsurface Density Contrast 3D Volume Raycast'
+            : 'Subsurface Density Contrast Cross-Sections');
       }
       if (voxelHoverPill) {
-        voxelHoverPill.textContent = renderMode === '3d'
-          ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
-          : 'Hover over any voxel cell to inspect numerical values';
+        voxelHoverPill.textContent = renderMode === '2d3d'
+          ? 'Drag 3D to orbit \u2022 Sweep Profile slider or hover/scroll 2D profile'
+          : (renderMode === '3d'
+            ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
+            : 'Hover over any voxel cell to inspect numerical values');
       }
       updateMetaDisplay();
       if (!IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
@@ -1762,6 +1878,7 @@ __DATA_SCRIPTS_HTML__
 
     if (radRender2D) radRender2D.addEventListener('change', () => setRenderMode('2d'));
     if (radRender3D) radRender3D.addEventListener('change', () => setRenderMode('3d'));
+    if (radRender2D3D) radRender2D3D.addEventListener('change', () => setRenderMode('2d3d'));
     if (radSlice2dFixed) radSlice2dFixed.addEventListener('change', () => setSlice2dSource('fixed'));
     if (radSlice2d3D) radSlice2d3D.addEventListener('change', () => setSlice2dSource('3d'));
 
@@ -1775,7 +1892,7 @@ __DATA_SCRIPTS_HTML__
     try {
       const rKey = IS_DEMO_MODE ? 'mod3d_demo_render_mode' : 'mod3d_dashboard_render_mode';
       const savedRenderMode = localStorage.getItem(rKey);
-      if (savedRenderMode === '2d' || savedRenderMode === '3d') {
+      if (savedRenderMode === '2d' || savedRenderMode === '3d' || savedRenderMode === '2d3d') {
         desiredRenderMode = savedRenderMode;
         if (savedRenderMode === '2d' || window.VOL3D_META || (window.VOL3D_INDEX && window.VOL3D_INDEX.latest != null)) {
           renderMode = savedRenderMode;
@@ -1853,7 +1970,7 @@ __DATA_SCRIPTS_HTML__
       if (colorBarRow) colorBarRow.style.display = colormapMode === 'lithology' ? 'none' : 'flex';
       if (lithoLegendRow) lithoLegendRow.style.display = colormapMode === 'lithology' ? 'flex' : 'none';
       renderCurrentVoxelData();
-      if (renderMode === '3d') scheduleVol3dRender();
+      if (is3dMode()) scheduleVol3dRender();
     }
     if (btnColormapCoolwarm) btnColormapCoolwarm.addEventListener('click', () => setColormapMode('coolwarm'));
     if (btnColormapLitho) btnColormapLitho.addEventListener('click', () => setColormapMode('lithology'));
@@ -1934,9 +2051,9 @@ __DATA_SCRIPTS_HTML__
       document.querySelectorAll('[data-vol3d-ep]').forEach(b => {
         b.classList.toggle('active', b.dataset.vol3dEp === vol3dOpts.epMode);
       });
-      if (renderMode === '3d' || (renderMode === '2d' && slice2dSource === '3d')) {
+      if (is3dMode() || (renderMode === '2d' && slice2dSource === '3d')) {
         ensureVol3dForCurrentEpoch();
-        if (renderMode === '3d') scheduleVol3dRender();
+        if (is3dMode()) scheduleVol3dRender();
         else { renderCurrentVoxelData(); renderProfileCanvas(); }
       }
     }
@@ -2129,20 +2246,123 @@ __DATA_SCRIPTS_HTML__
     if (btnLatest) btnLatest.addEventListener('click', () => { stopPlayback(); showEpoch(getEpochs().length - 1); });
     if (btnPlay) btnPlay.addEventListener('click', togglePlay);
 
+    function syncDiffPanelsVisibility() {
+      const show = Boolean(chkShowDiff && chkShowDiff.checked);
+      if (diffPanel) diffPanel.style.display = show ? 'flex' : 'none';
+      if (field2dPanel) field2dPanel.style.display = show ? 'flex' : 'none';
+    }
+
     chkShowDiff.addEventListener('change', () => {
-      diffPanel.style.display = chkShowDiff.checked ? 'block' : 'none';
+      syncDiffPanelsVisibility();
+      field2dLastRenderKey = '';
+      if (chkShowDiff.checked && !IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
       if (currentIndex >= 0) renderCurrentVoxelData();
     });
+    syncDiffPanelsVisibility();
 
-    [cvsTruth, cvsPred, cvsDiff, cvsProfile].forEach(cvs => {
+    function setField2dMode(mode, persist) {
+      field2dMode = (mode === 'pred' || mode === 'diff') ? mode : 'obs';
+      if (persist) {
+        try {
+          localStorage.setItem(IS_DEMO_MODE ? 'mod3d_demo_field2d_mode' : 'mod3d_dashboard_field2d_mode', field2dMode);
+        } catch (_) {}
+      }
+      document.querySelectorAll('[data-field2d-mode]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.field2dMode === field2dMode);
+      });
+      field2dLastRenderKey = '';
+      if (field2dMode !== 'obs' && !IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
+      if (currentIndex >= 0 && chkShowDiff && chkShowDiff.checked) renderCurrentVoxelData();
+    }
+    try {
+      const savedF2d = localStorage.getItem(IS_DEMO_MODE ? 'mod3d_demo_field2d_mode' : 'mod3d_dashboard_field2d_mode');
+      if (savedF2d === 'obs' || savedF2d === 'pred' || savedF2d === 'diff') field2dMode = savedF2d;
+    } catch (_) {}
+    document.querySelectorAll('[data-field2d-mode]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.field2dMode === field2dMode);
+      btn.addEventListener('click', () => setField2dMode(btn.dataset.field2dMode, true));
+    });
+
+    if (cvsField2d) {
+      const hitTestField2d = (e) => {
+        if (!field2dLayout) return null;
+        const rect = cvsField2d.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        const px = (e.clientX - rect.left) * (cvsField2d.width / rect.width);
+        const py = (e.clientY - rect.top) * (cvsField2d.height / rect.height);
+        const { mapX, mapY, mapW, mapH, nx, ny } = field2dLayout;
+        if (px < mapX || px >= mapX + mapW || py < mapY || py >= mapY + mapH) return null;
+        const ix = Math.max(0, Math.min(nx - 1, Math.floor(((px - mapX) / mapW) * nx)));
+        const iyFromTop = Math.max(0, Math.min(ny - 1, Math.floor(((py - mapY) / mapH) * ny)));
+        const iy = ny - 1 - iyFromTop;
+        return { ix, iy };
+      };
+      cvsField2d.addEventListener('mousemove', e => {
+        const hit = hitTestField2d(e);
+        if (!hit) {
+          if (field2dHover) {
+            field2dHover = null;
+            field2dLastRenderKey = '';
+            if (currentIndex >= 0 && chkShowDiff && chkShowDiff.checked) renderCurrentVoxelData();
+          }
+          return;
+        }
+        const changed = !field2dHover || field2dHover.ix !== hit.ix || field2dHover.iy !== hit.iy;
+        field2dHover = hit;
+        const lay = field2dLayout;
+        if (lay && voxelHoverPill) {
+          const xKm = ((hit.ix + 0.5) * lay.cellM / 1000.0).toFixed(2);
+          const yKm = ((hit.iy + 0.5) * lay.cellM / 1000.0).toFixed(2);
+          const idx = hit.iy * lay.nx + hit.ix;
+          const parts = [`2D Field (X=${xKm} km, Y=${yKm} km)`];
+          if (lay.obsObj && lay.obsObj.data) parts.push(`Obs: ${lay.obsObj.data[idx].toFixed(2)} mGal`);
+          if (lay.predObj && lay.predObj.data) parts.push(`Pred: ${lay.predObj.data[idx].toFixed(2)} mGal`);
+          if (lay.obsObj && lay.obsObj.data && lay.predObj && lay.predObj.data) {
+            const d = lay.predObj.data[idx] - lay.obsObj.data[idx];
+            parts.push(`Diff: ${d >= 0 ? '+' : ''}${d.toFixed(2)} mGal`);
+          }
+          voxelHoverPill.textContent = parts.join(' | ');
+        }
+        if (changed && currentIndex >= 0 && chkShowDiff && chkShowDiff.checked) {
+          field2dLastRenderKey = '';
+          renderCurrentVoxelData();
+        }
+      });
+      cvsField2d.addEventListener('mouseleave', () => {
+        if (!field2dHover) return;
+        field2dHover = null;
+        field2dLastRenderKey = '';
+        if (voxelHoverPill) {
+          voxelHoverPill.textContent = renderMode === '2d3d'
+            ? 'Drag 3D to orbit \u2022 Sweep Profile slider or hover/scroll 2D profile'
+            : (renderMode === '3d'
+              ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
+              : 'Hover over any voxel cell to inspect numerical values');
+        }
+        if (currentIndex >= 0 && chkShowDiff && chkShowDiff.checked) renderCurrentVoxelData();
+      });
+      cvsField2d.addEventListener('click', e => {
+        if (!is2dInteractiveProfileActive()) return;
+        const hit = hitTestField2d(e);
+        if (!hit) return;
+        const st = getSampleSlice2dState(currentSampleIndex);
+        setSampleSlice2dIndex(currentSampleIndex, st.axis === 'sn' ? hit.ix : hit.iy);
+      });
+    }
+
+    [cvsTruth, cvsPred, cvsDiff, cvsTruth2d, cvsPred2d, cvsProfile].forEach(cvs => {
+      if (!cvs) return;
       cvs.addEventListener('mousemove', onCanvasHover);
       cvs.addEventListener('mouseleave', () => {
         hoverCell = null;
-        voxelHoverPill.textContent = renderMode === '3d'
-          ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
-          : 'Hover over any voxel cell to inspect numerical values';
+        voxelHoverPill.textContent = renderMode === '2d3d'
+          ? 'Drag 3D to orbit \u2022 Sweep Profile slider or hover/scroll 2D profile'
+          : (renderMode === '3d'
+            ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
+            : 'Hover over any voxel cell to inspect numerical values');
         profileHoverVal.textContent = "Move mouse over cross-section to inspect coordinates";
         if (renderMode === '2d') renderCurrentVoxelData();
+        else if (renderMode === '2d3d') renderLinked2dProfileCanvases();
         renderProfileCanvas();
       });
     });
@@ -2151,6 +2371,15 @@ __DATA_SCRIPTS_HTML__
       if (!cvs) return;
       cvs.addEventListener('wheel', e => {
         if (renderMode !== '2d' || !hasVol3dSamples() || (!IS_DEMO_MODE && slice2dSource !== '3d')) return;
+        e.preventDefault();
+        stepSampleSlice2d(currentSampleIndex, e.deltaY > 0 ? 1 : -1);
+      }, { passive: false });
+    });
+
+    [cvsTruth2d, cvsPred2d].forEach(cvs => {
+      if (!cvs) return;
+      cvs.addEventListener('wheel', e => {
+        if (renderMode !== '2d3d' || !hasVol3dSamples()) return;
         e.preventDefault();
         stepSampleSlice2d(currentSampleIndex, e.deltaY > 0 ? 1 : -1);
       }, { passive: false });
@@ -2309,7 +2538,7 @@ __DATA_SCRIPTS_HTML__
     if (sm) {
       const epochs = getEpochs();
       const entry = (currentIndex >= 0 && epochs[currentIndex]) ? epochs[currentIndex] : null;
-      const sd = (renderMode === '2d') ? getSample2DSliceData(currentSampleIndex, entry) : null;
+      const sd = (renderMode === '2d' || is2dInteractiveProfileActive()) ? getSample2DSliceData(currentSampleIndex, entry) : null;
       const vMeta = window.VOL3D_META;
       const vs = (vMeta && Array.isArray(vMeta.samples) && vMeta.samples[currentSampleIndex]) || null;
       const modTag = (sm.modality === 'ftg_only' || (vs && vs.modality === 'ftg_only')) ? ' [FTG-only: gz=0]' : '';
@@ -2323,7 +2552,10 @@ __DATA_SCRIPTS_HTML__
       if (gridDimVal) {
         const nx = meta ? meta.nx : 64, ny = meta ? meta.ny : 64, nz = meta ? meta.nz : 32;
         const cell = meta ? meta.cell : 50;
-        if (renderMode === '3d') {
+        if (renderMode === '2d3d') {
+          const axLbl = (sd && sd.axis === 'sn') ? 'S\u2013N' : 'E\u2013W';
+          gridDimVal.textContent = `${nx} \u00d7 ${ny} \u00d7 ${nz} Voxels (${cell} m) + Live ${axLbl} Profile`;
+        } else if (renderMode === '3d') {
           gridDimVal.textContent = `${nx} \u00d7 ${ny} \u00d7 ${nz} Voxels (${cell} m cube)`;
         } else if (sd && sd.axis === 'sn') {
           gridDimVal.textContent = `${ny} \u00d7 ${nz} Voxels S\u2013N (dy = ${cell} m, dz = ${cell} m)`;
@@ -2331,7 +2563,7 @@ __DATA_SCRIPTS_HTML__
           gridDimVal.textContent = `${nx} \u00d7 ${nz} Voxels E\u2013W (dx = ${cell} m, dz = ${cell} m)`;
         }
       }
-      const vm = ((renderMode === '3d' || (sd && sd.from3d)) && vs && vs.vmax) ? vs.vmax : (sm.vmax || 0.6);
+      const vm = ((is3dMode() || (sd && sd.from3d)) && vs && vs.vmax) ? vs.vmax : (sm.vmax || 0.6);
       if (cbarMin) cbarMin.textContent = `-${vm.toFixed(2)}`;
       if (cbarMax) cbarMax.textContent = `+${vm.toFixed(2)}`;
     }
@@ -2674,7 +2906,7 @@ __DATA_SCRIPTS_HTML__
       if (mHaloOpp) mHaloOpp.textContent = entry.halo_opp != null ? entry.halo_opp.toFixed(3) : '--';
     }
 
-    if (!IS_DEMO_MODE && hasVol3dSamples() && (renderMode === '3d' || slice2dSource === '3d')) {
+    if (!IS_DEMO_MODE && hasVol3dSamples() && (is3dMode() || slice2dSource === '3d' || (chkShowDiff && chkShowDiff.checked))) {
       ensureVol3dForCurrentEpoch();
     }
     renderCurrentVoxelData();
@@ -2732,19 +2964,20 @@ __DATA_SCRIPTS_HTML__
 
   // --- Scientific Colormap & Canvas Drawing ---
   function getCoolwarmColor(val, vmax) {
-    const u = Math.max(-1, Math.min(1, vmax > 0 ? val / vmax : 0));
-    let r, g, b;
-    if (u < 0) {
-      const t = -u; // 0..1
-      r = Math.round(245 * (1 - t) + 49 * t);
-      g = Math.round(245 * (1 - t) + 54 * t);
-      b = Math.round(245 * (1 - t) + 149 * t);
-    } else {
-      const t = u; // 0..1
-      r = Math.round(245 * (1 - t) + 165 * t);
-      g = Math.round(245 * (1 - t) + 0 * t);
-      b = Math.round(245 * (1 - t) + 38 * t);
-    }
+    // Multi-hue diverging Physics palette (matches WebGL2 coolwarmColor):
+    // Deep Indigo (-1) -> Royal Blue (-0.75) -> Azure (-0.5) -> Cyan (-0.25)
+    // -> Neutral (0) -> Warm Yellow (+0.25) -> Vivid Orange (+0.5) -> Crimson (+0.75) -> Dark Maroon (+1)
+    const u = Math.max(-1.0, Math.min(1.0, vmax > 0 ? val / vmax : 0.0));
+    const stops = (u < 0.0)
+      ? [[245, 245, 245], [140, 224, 242], [46, 154, 232], [34, 72, 184], [24, 20, 108]]
+      : [[245, 245, 245], [252, 232, 128], [247, 146, 38], [214, 38, 34], [116, 0, 32]];
+    const t = Math.abs(u) * 4.0;
+    const i = Math.min(3, Math.floor(t));
+    const f = t - i;
+    const c0 = stops[i], c1 = stops[i + 1];
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
     return `rgb(${r},${g},${b})`;
   }
 
@@ -2992,7 +3225,7 @@ __DATA_SCRIPTS_HTML__
       slice2dSourceGroup.style.display = (!IS_DEMO_MODE && renderMode === '2d' && has3d) ? 'flex' : 'none';
     }
     if (!slice2dToolbar) return;
-    const show = (renderMode === '2d') && has3d && (IS_DEMO_MODE || slice2dSource === '3d');
+    const show = has3d && (is3dMode() || IS_DEMO_MODE || slice2dSource === '3d');
     slice2dToolbar.classList.toggle('visible', show);
     if (!show) return;
     const meta = getMeta() || {};
@@ -3146,7 +3379,7 @@ __DATA_SCRIPTS_HTML__
     const cell = (vMeta && vMeta.cell) || meta.cell || 50.0;
     const vmax = (vs && vs.vmax) || (sm && sm.vmax) || (entry && entry.slice && entry.slice.vmax) || meta.vmax || 0.6;
 
-    const use3dProfiles = (IS_DEMO_MODE || slice2dSource === '3d');
+    const use3dProfiles = (IS_DEMO_MODE || is3dMode() || slice2dSource === '3d');
     if (use3dProfiles && vs && vs.truth_b64) {
       const st = getSampleSlice2dState(sampleIdx);
       const axis = st.axis;
@@ -3440,6 +3673,7 @@ uniform float uVmaxDisplay;
 uniform float uThresh;
 uniform float uOpacity;
 uniform float uSliceY;
+uniform int uSliceAxis;
 uniform int uIsDiff;
 uniform int uIsMip;
 uniform int uShowTerrain;
@@ -3467,13 +3701,30 @@ float readPhys(vec3 uvw) {
 }
 
 vec3 coolwarmColor(float u) {
-  vec3 zeroC = vec3(245.0 / 255.0);
+  // Multi-hue diverging Physics palette (matches JS getCoolwarmColor):
+  // Deep Indigo (-1) -> Royal Blue (-0.75) -> Azure (-0.5) -> Cyan (-0.25)
+  // -> Neutral (0) -> Warm Yellow (+0.25) -> Vivid Orange (+0.5) -> Crimson (+0.75) -> Dark Maroon (+1)
+  vec3 c0 = vec3(245.0 / 255.0);
   if (u < 0.0) {
-    vec3 negC = vec3(49.0 / 255.0, 54.0 / 255.0, 149.0 / 255.0);
-    return mix(zeroC, negC, clamp(-u, 0.0, 1.0));
+    float t = clamp(-u, 0.0, 1.0) * 4.0;
+    vec3 c1 = vec3(140.0 / 255.0, 224.0 / 255.0, 242.0 / 255.0);
+    vec3 c2 = vec3(46.0 / 255.0, 154.0 / 255.0, 232.0 / 255.0);
+    vec3 c3 = vec3(34.0 / 255.0, 72.0 / 255.0, 184.0 / 255.0);
+    vec3 c4 = vec3(24.0 / 255.0, 20.0 / 255.0, 108.0 / 255.0);
+    if (t < 1.0) return mix(c0, c1, t);
+    if (t < 2.0) return mix(c1, c2, t - 1.0);
+    if (t < 3.0) return mix(c2, c3, t - 2.0);
+    return mix(c3, c4, t - 3.0);
   }
-  vec3 posC = vec3(165.0 / 255.0, 0.0, 38.0 / 255.0);
-  return mix(zeroC, posC, clamp(u, 0.0, 1.0));
+  float t = clamp(u, 0.0, 1.0) * 4.0;
+  vec3 c1 = vec3(252.0 / 255.0, 232.0 / 255.0, 128.0 / 255.0);
+  vec3 c2 = vec3(247.0 / 255.0, 146.0 / 255.0, 38.0 / 255.0);
+  vec3 c3 = vec3(214.0 / 255.0, 38.0 / 255.0, 34.0 / 255.0);
+  vec3 c4 = vec3(116.0 / 255.0, 0.0, 32.0 / 255.0);
+  if (t < 1.0) return mix(c0, c1, t);
+  if (t < 2.0) return mix(c1, c2, t - 1.0);
+  if (t < 3.0) return mix(c2, c3, t - 2.0);
+  return mix(c3, c4, t - 3.0);
 }
 
 // Distinct min-to-max diverging palette for 3D Predicted-minus-Truth difference voxels:
@@ -3648,21 +3899,30 @@ void main() {
   vec3 frontP = ro + rd * tStart;
   float frontEdge = (tNear > 0.0) ? boxEdgeFactor(frontP) * 0.65 : 0.0;
 
-  // Optional active Y-slice plane intersection (clipped against air above terrain)
+  // Optional active E-W (Y) or S-N (X) profile plane intersection (clipped against air above terrain)
   float tSlice = -1.0;
   float sliceEdgeAlpha = 0.0;
-  if (uShowSlice == 1 && abs(rd.y) > 1e-5) {
-    float ts = (uSliceY - ro.y) / rd.y;
-    if (ts >= tStart && ts <= tEnd) {
-      vec3 ps = ro + rd * ts;
-      if (abs(ps.x) <= 1.001 && abs(ps.z) <= 0.501) {
-        vec3 uvwS = worldToTex(ps);
-        float terrS = (uShowTerrain == 1) ? texture(uTerrain, uvwS.xy).r : 0.0;
-        if (uShowTerrain == 0 || uvwS.z >= terrS - 0.004) {
-          float b = min(1.0 - abs(ps.x), (0.5 - abs(ps.z)) * 2.0);
-          if (b < 0.028) {
-            tSlice = ts;
-            sliceEdgeAlpha = (1.0 - smoothstep(0.010, 0.028, b)) * 0.78;
+  if (uShowSlice == 1) {
+    float rdA = (uSliceAxis == 1) ? rd.x : rd.y;
+    float roA = (uSliceAxis == 1) ? ro.x : ro.y;
+    if (abs(rdA) > 1e-5) {
+      float ts = (uSliceY - roA) / rdA;
+      if (ts >= tStart && ts <= tEnd) {
+        vec3 ps = ro + rd * ts;
+        float horizAbs = (uSliceAxis == 1) ? abs(ps.y) : abs(ps.x);
+        if (horizAbs <= 1.001 && abs(ps.z) <= 0.501) {
+          vec3 uvwS = worldToTex(ps);
+          float terrS = (uShowTerrain == 1) ? texture(uTerrain, uvwS.xy).r : 0.0;
+          if (uShowTerrain == 0 || uvwS.z >= terrS - 0.004) {
+            float b = min(1.0 - horizAbs, (0.5 - abs(ps.z)) * 2.0);
+            float bTerr = (uShowTerrain == 1) ? abs(uvwS.z - terrS) : 1.0;
+            float edgeFrame = (b < 0.028) ? (1.0 - smoothstep(0.010, 0.028, b)) * 0.80 : 0.0;
+            float edgeTerr = (uShowTerrain == 1 && bTerr < 0.024) ? (1.0 - smoothstep(0.006, 0.024, bTerr)) * 0.85 : 0.0;
+            float aBest = max(edgeFrame, edgeTerr);
+            if (aBest > 0.005) {
+              tSlice = ts;
+              sliceEdgeAlpha = aBest;
+            }
           }
         }
       }
@@ -3945,7 +4205,7 @@ void main() {
       'uVol', 'uVolRef', 'uTerrain', 'uField', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
       'uTanHalfFov', 'uAspect', 'uBgColor', 'uBoxColor', 'uAccentColor', 'uTerrRange',
       'uTexelStep', 'uVmaxA', 'uVmaxB', 'uVmaxDisplay', 'uThresh', 'uOpacity',
-      'uSliceY', 'uIsDiff', 'uIsMip', 'uShowTerrain', 'uShowSlice', 'uSurfaceMode', 'uColormapMode', 'uSteps'
+      'uSliceY', 'uSliceAxis', 'uIsDiff', 'uIsMip', 'uShowTerrain', 'uShowSlice', 'uSurfaceMode', 'uColormapMode', 'uSteps'
     ].forEach(name => { locs[name] = gl.getUniformLocation(prog, name); });
 
     gl3d = {
@@ -4056,7 +4316,7 @@ void main() {
     }
   }
 
-  function drawVolume3D(targetCanvas, volABytes, volBBytes, terrData, nx, ny, nz, vmaxA, vmaxB, vmaxDisp, iySlice, isDiff, steps, showTriad, fieldSurf) {
+  function drawVolume3D(targetCanvas, volABytes, volBBytes, terrData, nx, ny, nz, vmaxA, vmaxB, vmaxDisp, iySlice, isDiff, steps, showTriad, fieldSurf, sliceAxis) {
     const fieldBytes = fieldSurf ? (fieldSurf.bytes || fieldSurf) : null;
     const surfaceMode = fieldBytes ? ((fieldSurf && fieldSurf.mode) || 1) : 0;
     const r = initWebGL3D();
@@ -4110,7 +4370,10 @@ void main() {
     gl.uniform1f(L.uVmaxDisplay, vmaxDisp);
     gl.uniform1f(L.uThresh, vol3dOpts.thresh);
     gl.uniform1f(L.uOpacity, vol3dOpts.opacity);
-    gl.uniform1f(L.uSliceY, (((iySlice || 0) + 0.5) / Math.max(1, ny)) * 2.0 - 1.0);
+    const sAxis = (sliceAxis === 1 || sliceAxis === 'sn') ? 1 : 0;
+    const sN = Math.max(1, sAxis === 1 ? nx : ny);
+    gl.uniform1f(L.uSliceY, (((iySlice || 0) + 0.5) / sN) * 2.0 - 1.0);
+    gl.uniform1i(L.uSliceAxis, sAxis);
     gl.uniform1i(L.uIsDiff, diffMode);
     gl.uniform1i(L.uIsMip, vol3dOpts.style === 'mip' ? 1 : 0);
     gl.uniform1i(L.uShowTerrain, (vol3dOpts.showTerrain && terrData) ? 1 : 0);
@@ -4130,7 +4393,7 @@ void main() {
   }
 
   function scheduleVol3dRender() {
-    if (renderMode !== '3d' || vol3dRafId) return;
+    if (!is3dMode() || vol3dRafId) return;
     vol3dRafId = requestAnimationFrame(() => {
       vol3dRafId = 0;
       renderCurrentVoxelData();
@@ -4145,7 +4408,7 @@ void main() {
     let lastX = 0, lastY = 0;
 
     canvas.addEventListener('pointerdown', e => {
-      if (renderMode !== '3d' || e.button !== 0) return;
+      if (!is3dMode() || e.button !== 0) return;
       dragging = true;
       isDragging3d = true;
       movedDist = 0;
@@ -4155,7 +4418,7 @@ void main() {
     });
 
     canvas.addEventListener('pointermove', e => {
-      if (!dragging || renderMode !== '3d') return;
+      if (!dragging || !is3dMode()) return;
       const dx = e.clientX - lastX;
       const dy = e.clientY - lastY;
       lastX = e.clientX;
@@ -4179,14 +4442,14 @@ void main() {
     canvas.addEventListener('pointercancel', endDrag);
 
     canvas.addEventListener('wheel', e => {
-      if (renderMode !== '3d') return;
+      if (!is3dMode()) return;
       e.preventDefault();
       cam3d.dist = Math.max(1.55, Math.min(6.5, cam3d.dist * (1.0 + e.deltaY * 0.0012)));
       scheduleVol3dRender();
     }, { passive: false });
 
     canvas.addEventListener('dblclick', () => {
-      if (renderMode !== '3d') return;
+      if (!is3dMode()) return;
       cam3d.yaw = -0.62;
       cam3d.pitch = -0.22;
       cam3d.dist = 4.0;
@@ -4199,7 +4462,7 @@ void main() {
 
   function updatePredEpochBadge(sliderEp, ep3dKey, hasPred) {
     if (!predEpochBadge) return;
-    const uses3d = (renderMode === '3d') || (renderMode === '2d' && (IS_DEMO_MODE || slice2dSource === '3d'));
+    const uses3d = is3dMode() || (renderMode === '2d' && (IS_DEMO_MODE || slice2dSource === '3d'));
     if (!uses3d) {
       predEpochBadge.textContent = `Epoch ${sliderEp}`;
       return;
@@ -4217,7 +4480,7 @@ void main() {
 
   function updateVol3dStatusPill(sliderEp, ep3dKey, hasPred) {
     if (!vol3dStatusPill) return;
-    const uses3d = (renderMode === '3d') || (renderMode === '2d' && slice2dSource === '3d');
+    const uses3d = is3dMode() || (renderMode === '2d' && slice2dSource === '3d');
     if (!uses3d || (IS_DEMO_MODE && hasPred)) {
       vol3dStatusPill.style.display = 'none';
       vol3dStatusPill.onclick = null;
@@ -4301,7 +4564,7 @@ void main() {
 
   function updateDiffVolBar(diffRange, forceShow = false) {
     if (!diffVolBarRow) return;
-    const show = (((renderMode === '3d' && (vol3dOpts.predVolMode === 'diff' || forceShow)) || (renderMode === '2d' && forceShow)) && Boolean(diffRange));
+    const show = (((is3dMode() && (vol3dOpts.predVolMode === 'diff' || forceShow)) || (renderMode === '2d' && forceShow)) && Boolean(diffRange));
     diffVolBarRow.style.display = show ? 'flex' : 'none';
     if (!show) return;
     drawDiffVolBar();
@@ -4310,7 +4573,7 @@ void main() {
     if (dbarCaption) {
       const sMin = diffRange.min.toFixed(2);
       const sMax = `${diffRange.max >= 0 ? '+' : ''}${diffRange.max.toFixed(2)}`;
-      const modeLabel = (renderMode === '3d') ? '3D Difference' : 'Difference';
+      const modeLabel = is3dMode() ? '3D Difference' : 'Difference';
       dbarCaption.innerHTML = `g/cm&sup3; (Pred &minus; Truth ${modeLabel}, range [${sMin}, ${sMax}]: Teal/Cyan = Min [&minus;] &bull; Neutral = 0 &bull; Amber/Magenta = Max [+])`;
     }
   }
@@ -4318,7 +4581,7 @@ void main() {
   function updateFieldScaleBadge(surf, altSurf = null) {
     const primary = surf || altSurf;
     if (bouguerBarRow) {
-      const showBouguerBar = (renderMode === '3d' && vol3dOpts.showTerrain && primary && (primary.mode === 1 || primary.mode === 2));
+      const showBouguerBar = (is3dMode() && vol3dOpts.showTerrain && primary && (primary.mode === 1 || primary.mode === 2));
       bouguerBarRow.style.display = showBouguerBar ? 'flex' : 'none';
       if (showBouguerBar) {
         drawBouguerBar(primary.mode);
@@ -4327,7 +4590,7 @@ void main() {
       }
     }
     if (!vol3dFieldScale) return;
-    if (renderMode !== '3d' || !vol3dOpts.showTerrain) {
+    if (!is3dMode() || !vol3dOpts.showTerrain) {
       vol3dFieldScale.textContent = '';
       return;
     }
@@ -4340,6 +4603,323 @@ void main() {
       vol3dFieldScale.textContent = `\u00b1${primary.vmax.toFixed(2)} mGal`;
     } else {
       vol3dFieldScale.textContent = `${primary.min.toFixed(2)}..${primary.max.toFixed(2)} mGal`;
+    }
+  }
+
+  function drawField2DMap(canvas, obsObj, predObj, mode, nx, ny, cellM, sliceInfo, hoverPt, profileHoverIx) {
+    if (!canvas) return;
+    const pal = getThemePalette();
+    const ctx = canvas.getContext('2d');
+    const cw = canvas.width, ch = canvas.height;
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = pal.surfaceBg;
+    ctx.fillRect(0, 0, cw, ch);
+
+    const useMode = (mode === 'pred' || mode === 'diff') ? mode : 'obs';
+    if (useMode === 'obs' && !obsObj) {
+      field2dLayout = null;
+      drawPlaceholder(canvas, "No 2D observed surface gravity field recorded (vol3d_meta.js)");
+      if (field2dRangeBadge) field2dRangeBadge.textContent = '--';
+      return;
+    }
+    if (useMode === 'pred' && !predObj) {
+      field2dLayout = null;
+      drawPlaceholder(canvas, "No predicted 2D gravity field recorded for this epoch");
+      if (field2dRangeBadge) field2dRangeBadge.textContent = '--';
+      return;
+    }
+    if (useMode === 'diff' && (!obsObj || !predObj)) {
+      field2dLayout = null;
+      drawPlaceholder(canvas, "Observed & predicted 2D gravity fields required for residual map");
+      if (field2dRangeBadge) field2dRangeBadge.textContent = '--';
+      return;
+    }
+
+    const n = nx * ny;
+    let minV = 0.0, maxV = 0.0, vmaxSym = 1e-4, rms = 0.0;
+    const vals = new Float32Array(n);
+    if (useMode === 'diff') {
+      let maxAbs = 0.0, sumSq = 0.0;
+      for (let i = 0; i < n; ++i) {
+        const d = predObj.data[i] - obsObj.data[i];
+        vals[i] = d;
+        const av = Math.abs(d);
+        if (av > maxAbs) maxAbs = av;
+        sumSq += d * d;
+      }
+      vmaxSym = Math.max(1e-4, maxAbs);
+      minV = -vmaxSym;
+      maxV = vmaxSym;
+      rms = Math.sqrt(sumSq / Math.max(1, n));
+    } else {
+      const src = (useMode === 'pred') ? predObj : obsObj;
+      vals.set(src.data);
+      minV = (obsObj && predObj) ? Math.min(obsObj.min, predObj.min) : src.min;
+      maxV = (obsObj && predObj) ? Math.max(obsObj.max, predObj.max) : src.max;
+    }
+
+    if (field2dTitle) {
+      field2dTitle.innerHTML = useMode === 'diff'
+        ? '2D Surface Gravity Residual (Pred &minus; Obs g<sub>z</sub>)'
+        : (useMode === 'pred'
+          ? '2D Predicted Surface Gravity Field (g<sub>z</sub>)'
+          : '2D Observed Surface Gravity Field (g<sub>z</sub>)');
+    }
+    if (field2dRangeBadge) {
+      field2dRangeBadge.textContent = useMode === 'diff'
+        ? `\u00b1${vmaxSym.toFixed(2)} mGal (RMS ${rms.toFixed(2)})`
+        : `${minV.toFixed(2)}..${maxV.toFixed(2)} mGal`;
+    }
+
+    const padT = 14, padB = 26, axisL = 48, cbarGap = 14, cbarW = 12, cbarLblW = 68;
+    const availH = Math.max(80, ch - padT - padB);
+    const maxMapW = Math.max(80, cw - axisL - cbarGap - cbarW - cbarLblW - 16);
+    const aspect = nx / Math.max(1, ny);
+    let mapH = availH;
+    let mapW = Math.round(mapH * aspect);
+    if (mapW > maxMapW) {
+      mapW = maxMapW;
+      mapH = Math.round(mapW / aspect);
+    }
+    const groupW = axisL + mapW + cbarGap + cbarW + cbarLblW;
+    const startX = Math.max(8, Math.round((cw - groupW) * 0.5));
+    const mapX = startX + axisL;
+    const mapY = padT + Math.round((availH - mapH) * 0.5);
+
+    field2dLayout = { mapX, mapY, mapW, mapH, nx, ny, cellM, obsObj, predObj, mode: useMode };
+
+    // Rasterize 2D map into offscreen nx x ny ImageData (iy=0 South at bottom, iy=ny-1 North at top)
+    if (!drawField2DMap._off) drawField2DMap._off = document.createElement('canvas');
+    const off = drawField2DMap._off;
+    if (off.width !== nx || off.height !== ny) {
+      off.width = nx;
+      off.height = ny;
+    }
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(nx, ny);
+    const d = img.data;
+    const span = Math.max(1e-6, maxV - minV);
+    for (let iy = 0; iy < ny; ++iy) {
+      const rowOff = (ny - 1 - iy) * nx;
+      const srcRow = iy * nx;
+      for (let ix = 0; ix < nx; ++ix) {
+        const v = vals[srcRow + ix];
+        const rgb = useMode === 'diff'
+          ? diffMod3dColorJs(v / vmaxSym)
+          : bouguerMod3dColorJs((v - minV) / span);
+        const p = (rowOff + ix) * 4;
+        d[p] = Math.round(rgb[0] * 255);
+        d[p + 1] = Math.round(rgb[1] * 255);
+        d[p + 2] = Math.round(rgb[2] * 255);
+        d[p + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, mapX, mapY, mapW, mapH);
+    ctx.restore();
+
+    // Map border
+    ctx.strokeStyle = pal.axisLine;
+    ctx.lineWidth = 1.0;
+    ctx.strokeRect(mapX + 0.5, mapY + 0.5, mapW - 1, mapH - 1);
+
+    // Active cross-section profile line overlay
+    if (sliceInfo && sliceInfo.sliceIdx != null) {
+      const isSN = sliceInfo.axis === 'sn';
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = isDarkTheme() ? 'rgba(15,23,42,0.85)' : 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      if (isSN) {
+        const lx = mapX + ((sliceInfo.sliceIdx + 0.5) / nx) * mapW;
+        ctx.moveTo(lx, mapY);
+        ctx.lineTo(lx, mapY + mapH);
+      } else {
+        const ly = mapY + ((ny - 1 - sliceInfo.sliceIdx + 0.5) / ny) * mapH;
+        ctx.moveTo(mapX, ly);
+        ctx.lineTo(mapX + mapW, ly);
+      }
+      ctx.stroke();
+
+      ctx.lineWidth = 1.1;
+      ctx.strokeStyle = isDarkTheme() ? '#f8fafc' : '#0f172a';
+      ctx.lineDashOffset = 4;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Small profile badge on map edge
+      ctx.font = "bold 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const lbl = isSN ? 'S\u2013N' : 'E\u2013W';
+      const tw = ctx.measureText(lbl).width + 6;
+      let bx, by;
+      if (isSN) {
+        const lx = mapX + ((sliceInfo.sliceIdx + 0.5) / nx) * mapW;
+        bx = Math.max(mapX + 2, Math.min(mapX + mapW - tw - 2, lx - tw * 0.5));
+        by = mapY + 3;
+      } else {
+        const ly = mapY + ((ny - 1 - sliceInfo.sliceIdx + 0.5) / ny) * mapH;
+        bx = mapX + 3;
+        by = Math.max(mapY + 2, Math.min(mapY + mapH - 14, ly - 6));
+      }
+      ctx.fillStyle = isDarkTheme() ? 'rgba(15,23,42,0.80)' : 'rgba(255,255,255,0.85)';
+      ctx.fillRect(bx, by, tw, 12);
+      ctx.fillStyle = isDarkTheme() ? '#f8fafc' : '#0f172a';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(lbl, bx + 3, by + 2);
+
+      // Highlight station along profile when hovering cross-section in 2D mode
+      if (profileHoverIx != null) {
+        const hx = isSN
+          ? mapX + ((sliceInfo.sliceIdx + 0.5) / nx) * mapW
+          : mapX + ((profileHoverIx + 0.5) / nx) * mapW;
+        const hy = isSN
+          ? mapY + ((ny - 1 - profileHoverIx + 0.5) / ny) * mapH
+          : mapY + ((ny - 1 - sliceInfo.sliceIdx + 0.5) / ny) * mapH;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = pal.accent;
+        ctx.fill();
+        ctx.strokeStyle = isDarkTheme() ? '#0f172a' : '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Hover crosshair on 2D field map
+    if (hoverPt) {
+      const hx = mapX + ((hoverPt.ix + 0.5) / nx) * mapW;
+      const hy = mapY + ((ny - 1 - hoverPt.iy + 0.5) / ny) * mapH;
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = isDarkTheme() ? 'rgba(248,250,252,0.85)' : 'rgba(15,23,42,0.80)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(hx, mapY); ctx.lineTo(hx, mapY + mapH);
+      ctx.moveTo(mapX, hy); ctx.lineTo(mapX + mapW, hy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 1.5;
+      const cwCell = mapW / nx, chCell = mapH / ny;
+      ctx.strokeRect(mapX + hoverPt.ix * cwCell, mapY + (ny - 1 - hoverPt.iy) * chCell, Math.max(3, cwCell), Math.max(3, chCell));
+      ctx.restore();
+    }
+
+    // X and Y physical axis ticks & labels
+    const lenXKm = (nx * cellM) / 1000.0;
+    const lenYKm = (ny * cellM) / 1000.0;
+    ctx.fillStyle = pal.axisText;
+    ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText('0', mapX, mapY + mapH + 4);
+    ctx.textAlign = 'center';
+    ctx.fillText(`${(lenXKm * 0.5).toFixed(1)}`, mapX + mapW * 0.5, mapY + mapH + 4);
+    ctx.textAlign = 'right';
+    ctx.fillText(`${lenXKm.toFixed(1)}`, mapX + mapW, mapY + mapH + 4);
+    ctx.font = "bold 9.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.textAlign = 'center';
+    ctx.fillText('X [km]', mapX + mapW * 0.5, mapY + mapH + 14);
+
+    ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${lenYKm.toFixed(1)}`, mapX - 5, mapY);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${(lenYKm * 0.5).toFixed(1)}`, mapX - 5, mapY + mapH * 0.5);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('0', mapX - 5, mapY + mapH);
+    ctx.save();
+    ctx.translate(mapX - 34, mapY + mapH * 0.5);
+    ctx.rotate(-Math.PI * 0.5);
+    ctx.font = "bold 9.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Y [km]', 0, 0);
+    ctx.restore();
+
+    // Vertical colorbar on the right of the map
+    const cbX = mapX + mapW + cbarGap;
+    const cbY = mapY;
+    const cbH = mapH;
+    for (let y = 0; y < cbH; ++y) {
+      const t = 1.0 - (y / Math.max(1, cbH - 1));
+      const rgb = useMode === 'diff' ? diffMod3dColorJs(t * 2.0 - 1.0) : bouguerMod3dColorJs(t);
+      ctx.fillStyle = `rgb(${Math.round(rgb[0] * 255)},${Math.round(rgb[1] * 255)},${Math.round(rgb[2] * 255)})`;
+      ctx.fillRect(cbX, cbY + y, cbarW, 1);
+    }
+    ctx.strokeStyle = pal.axisLine;
+    ctx.lineWidth = 1.0;
+    ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbarW - 1, cbH - 1);
+
+    const midV = useMode === 'diff' ? 0.0 : (minV + maxV) * 0.5;
+    const fmtTick = (val) => (useMode === 'diff' && val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2));
+    ctx.fillStyle = pal.axisText;
+    ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(fmtTick(maxV), cbX + cbarW + 5, cbY);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(fmtTick(midV), cbX + cbarW + 5, cbY + cbH * 0.5);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(fmtTick(minV), cbX + cbarW + 5, cbY + cbH);
+    ctx.font = "bold 9px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('mGal', cbX, cbY - 3);
+  }
+
+  function renderField2DCanvas(vs, ep3d, ep3dKey, sampleIdx, nx, ny, cellM, sliceInfo, profileHoverIx) {
+    if (!cvsField2d || !chkShowDiff || !chkShowDiff.checked) return;
+    const themeKey = isDarkTheme() ? 'dark' : 'light';
+    const slKey = sliceInfo ? `${sliceInfo.axis}:${sliceInfo.sliceIdx}` : 'none';
+    const hvKey = field2dHover ? `${field2dHover.ix},${field2dHover.iy}` : '-';
+    const phKey = (profileHoverIx != null) ? String(profileHoverIx) : '-';
+    const renderKey = `${renderMode}|${themeKey}|${field2dMode}|${sampleIdx}|${ep3dKey}|${slKey}|${hvKey}|${phKey}|${cvsField2d.width}x${cvsField2d.height}`;
+    if (isDragging3d && field2dLastRenderKey === renderKey) return;
+    const obsB64 = vs && vs.obs_field_b64;
+    const obsVmax = (vs && vs.obs_field_vmax) || 1.0;
+    const obsObj = obsB64 ? decodeFieldI16Cached(`obs:${sampleIdx}`, obsB64, nx, ny, obsVmax) : null;
+    const predB64 = (ep3d && Array.isArray(ep3d.pred_field_b64)) ? ep3d.pred_field_b64[sampleIdx] : null;
+    const predVmax = (ep3d && Array.isArray(ep3d.pred_field_vmax) && ep3d.pred_field_vmax[sampleIdx]) || (obsObj ? obsObj.vmax : 1.0);
+    const predObj = predB64 ? decodeFieldI16Cached(`inv:${ep3dKey}:${sampleIdx}`, predB64, nx, ny, predVmax) : null;
+    drawField2DMap(cvsField2d, obsObj, predObj, field2dMode, nx, ny, cellM, sliceInfo, field2dHover, profileHoverIx);
+    field2dLastRenderKey = renderKey;
+  }
+
+  function renderLinked2dProfileCanvases(entryOpt) {
+    if (renderMode !== '2d3d' || getLayoutCapacity() > 1) return;
+    const epochs = getEpochs();
+    const entry = entryOpt || ((currentIndex >= 0 && epochs[currentIndex]) ? epochs[currentIndex] : null);
+    if (!entry) return;
+    const sd = getSample2DSliceData(currentSampleIndex, entry);
+    const cellM = sd.cell || 50.0;
+    const badgeTxt = sd.coordLabel || (sd.axis === 'sn' ? 'S\u2013N' : 'E\u2013W');
+    if (profile2dTruthBadge) profile2dTruthBadge.textContent = badgeTxt;
+    if (profile2dPredBadge) profile2dPredBadge.textContent = badgeTxt;
+    if (cvsTruth2d) {
+      if (sd.truthSlice.length) drawVoxelSection(cvsTruth2d, sd.truthSlice, sd.terrain, sd.vmax, hoverCell, false, cellM);
+      else drawPlaceholder(cvsTruth2d, "No 2D profile slice available");
+    }
+    if (cvsPred2d) {
+      if (sd.predSlice.length) drawVoxelSection(cvsPred2d, sd.predSlice, sd.terrain, sd.vmax, hoverCell, false, cellM);
+      else drawPlaceholder(cvsPred2d, "No predicted 2D profile slice");
+    }
+    if (chkShowDiff && chkShowDiff.checked) {
+      const meta = getMeta() || {};
+      const vMeta = window.VOL3D_META;
+      const vs = (vMeta && Array.isArray(vMeta.samples) && vMeta.samples[currentSampleIndex]) || null;
+      const epCur = entry.epoch != null ? entry.epoch : (currentIndex + 1);
+      const ep3dKey = sd.from3d ? sd.ep3dKey : resolveVol3dEpoch(epCur);
+      const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
+      const nx = (vMeta && vMeta.nx) || meta.nx || 64;
+      const ny = (vMeta && vMeta.ny) || meta.ny || 64;
+      renderField2DCanvas(vs, ep3d, ep3dKey, currentSampleIndex, nx, ny, cellM, { axis: sd.axis || 'ew', sliceIdx: sd.sliceIdx }, hoverCell ? hoverCell.ix : null);
     }
   }
 
@@ -4356,7 +4936,7 @@ void main() {
       return;
     }
 
-    if (renderMode === '3d') {
+    if (is3dMode()) {
       const vMeta = window.VOL3D_META;
       const ep = entry.epoch != null ? entry.epoch : (currentIndex + 1);
       const ep3dKey = resolveVol3dEpoch(ep);
@@ -4366,7 +4946,12 @@ void main() {
       const nz = (vMeta && vMeta.nz) || meta.nz || 32;
       const vs = (vMeta && Array.isArray(vMeta.samples) && vMeta.samples[currentSampleIndex]) || null;
       const vmaxT = (vs && vs.vmax) || (sm && sm.vmax) || 0.6;
-      const iySlice = (vs && vs.iy != null) ? vs.iy : ((sm && sm.iy != null) ? sm.iy : 30);
+      const st3d = getSampleSlice2dState(currentSampleIndex);
+      const sliceAxisStr = (st3d && st3d.axis === 'sn') ? 'sn' : 'ew';
+      const sliceAxisInt = sliceAxisStr === 'sn' ? 1 : 0;
+      const sliceIdx3d = st3d
+        ? (sliceAxisStr === 'sn' ? st3d.sn : st3d.ew)
+        : ((vs && vs.iy != null) ? vs.iy : ((sm && sm.iy != null) ? sm.iy : 30));
 
       const tBytes = (vs && vs.truth_b64) ? decodeVol3dRleCached(`truth:${currentSampleIndex}`, vs.truth_b64, nx, ny, nz) : null;
       const terrData = (vs && vs.terrain_b64) ? decodeTerrainU16ToF32Cached(currentSampleIndex, vs.terrain_b64, nx, ny) : null;
@@ -4384,7 +4969,7 @@ void main() {
       updateFieldScaleBadge(predSurf, truthSurf);
 
       if (tBytes) {
-        drawVolume3D(cvsTruth, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, iySlice, false, 112, true, truthSurf);
+        drawVolume3D(cvsTruth, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, sliceIdx3d, false, 112, true, truthSurf, sliceAxisInt);
       } else {
         drawPlaceholder(cvsTruth, "No 3D truth volume loaded (vol3d_meta.js)");
       }
@@ -4397,12 +4982,12 @@ void main() {
           : null;
         updateDiffVolBar(diffRange, showDiffPanel);
         if (usePredDiff && diffRange) {
-          drawVolume3D(cvsPred, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, 112, true, predSurf);
+          drawVolume3D(cvsPred, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, predSurf, sliceAxisInt);
         } else {
-          drawVolume3D(cvsPred, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, 112, true, predSurf);
+          drawVolume3D(cvsPred, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, sliceIdx3d, false, 112, true, predSurf, sliceAxisInt);
         }
         if (showDiffPanel && diffRange) {
-          drawVolume3D(cvsDiff, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, 112, true, diffSurf);
+          drawVolume3D(cvsDiff, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, diffSurf, sliceAxisInt);
         }
       } else {
         updateDiffVolBar(null);
@@ -4411,6 +4996,12 @@ void main() {
           : `No 3D snapshot recorded for Epoch ${ep}`;
         drawPlaceholder(cvsPred, msg3d);
         if (chkShowDiff.checked) drawPlaceholder(cvsDiff, msg3d);
+      }
+      if (renderMode === '2d3d' && !isDragging3d) {
+        renderLinked2dProfileCanvases(entry);
+      } else if (chkShowDiff && chkShowDiff.checked) {
+        const cellM3d = (vMeta && vMeta.cell) || meta.cell || 50.0;
+        renderField2DCanvas(vs, ep3d, ep3dKey, currentSampleIndex, nx, ny, cellM3d, { axis: sliceAxisStr, sliceIdx: sliceIdx3d }, hoverCell ? hoverCell.ix : null);
       }
       return;
     }
@@ -4463,6 +5054,25 @@ void main() {
         drawPlaceholder(cvsDiff, `No slice data for Epoch ${epCur}`);
       }
     }
+    if (chkShowDiff && chkShowDiff.checked) {
+      const vMeta2d = window.VOL3D_META;
+      const vs2d = (vMeta2d && Array.isArray(vMeta2d.samples) && vMeta2d.samples[currentSampleIndex]) || null;
+      const ep3dKey2d = sd.from3d ? sd.ep3dKey : resolveVol3dEpoch(epCur);
+      const ep3d2d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey2d]) || null;
+      const nx2d = (vMeta2d && vMeta2d.nx) || meta.nx || 64;
+      const ny2d = (vMeta2d && vMeta2d.ny) || meta.ny || 64;
+      renderField2DCanvas(
+        vs2d,
+        ep3d2d,
+        ep3dKey2d,
+        currentSampleIndex,
+        nx2d,
+        ny2d,
+        cellM,
+        { axis: sd.axis || 'ew', sliceIdx: sd.sliceIdx },
+        hoverCell ? hoverCell.ix : null
+      );
+    }
   }
 
   function renderOverviewGrid(meta, entry) {
@@ -4472,10 +5082,13 @@ void main() {
     const maxStart = Math.max(0, samples.length - pageSize);
     const start = Math.max(0, Math.min(gridStartIndex, maxStart));
     const end = Math.min(samples.length, start + pageSize);
-    const show2dSliceCtrl = (renderMode === '2d') && hasVol3dSamples() && (IS_DEMO_MODE || slice2dSource === '3d');
-    const rangeKey = `${start}:${end}:${layoutRows}x${layoutCols}:${renderMode}:${show2dSliceCtrl ? 1 : 0}:${samples.length}`;
+    const m3d = is3dMode();
+    const isLinked2d3d = (renderMode === '2d3d');
+    const showSliceCtrl = hasVol3dSamples() && (m3d || IS_DEMO_MODE || slice2dSource === '3d');
+    const rangeKey = `${start}:${end}:${layoutRows}x${layoutCols}:${renderMode}:${showSliceCtrl ? 1 : 0}:${samples.length}`;
     const miniW = layoutCols <= 2 ? 420 : 320;
-    const miniH = renderMode === '3d' ? Math.round(miniW * 10 / 16) : Math.round(miniW / 2);
+    const miniH = m3d ? Math.round(miniW * 10 / 16) : Math.round(miniW / 2);
+    const miniH2d = Math.round(miniW / 2);
 
     // Build or reuse mini card elements for the visible range
     if (overviewGrid.dataset.rangeKey !== rangeKey) {
@@ -4487,13 +5100,25 @@ void main() {
         card.className = 'sample-card-item' + (i === currentSampleIndex ? ' selected' : '');
         card.dataset.index = i;
         const cardTitle = escapeHtml(s.tag ? `#${i} \u00b7 ${s.tag}` : `Sample #${i}`);
-        const cardSliceHtml = show2dSliceCtrl
+        const cardSliceHtml = showSliceCtrl
           ? `<span style="display:inline-flex;align-items:center;gap:3px;flex-shrink:0;" onclick="event.stopPropagation();">
                <button type="button" class="vol3d-btn" id="cardAxis_${i}" style="padding:0 4px;font-size:0.60rem;line-height:1.35;" title="Toggle E-W / S-N profile for Sample #${i}">E-W</button>
-               <input type="range" id="cardSlice_${i}" min="0" max="63" value="32" aria-label="Profile slice index for Sample ${i}" style="width:52px;height:12px;margin:0;cursor:pointer;" title="Scroll profiles for Sample #${i}">
+               <input type="range" id="cardSlice_${i}" min="0" max="63" value="32" aria-label="Profile slice index for Sample ${i}" style="width:52px;height:12px;margin:0;cursor:pointer;" title="Sweep 2D/3D profile for Sample #${i}">
                <span class="tag-pill" id="cardY_${i}">Y=-- km</span>
              </span>`
           : `<span class="tag-pill" id="cardY_${i}">Y=-- km</span>`;
+        const linked2dPairHtml = isLinked2d3d
+          ? `<div class="sample-subpair" style="margin-top:2px;">
+               <div class="sample-subcol">
+                 <span class="sample-subcol-title">Truth 2D Profile</span>
+                 <canvas class="sample-mini-canvas sample-mini-canvas-2d" id="miniTruth2d_${i}" width="${miniW}" height="${miniH2d}"></canvas>
+               </div>
+               <div class="sample-subcol">
+                 <span class="sample-subcol-title">Pred 2D Profile</span>
+                 <canvas class="sample-mini-canvas sample-mini-canvas-2d" id="miniPred2d_${i}" width="${miniW}" height="${miniH2d}"></canvas>
+               </div>
+             </div>`
+          : '';
         card.innerHTML = `
           <div class="sample-card-header">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cardTitle}</span>
@@ -4501,14 +5126,15 @@ void main() {
           </div>
           <div class="sample-subpair">
             <div class="sample-subcol">
-              <span class="sample-subcol-title">Truth</span>
+              <span class="sample-subcol-title">${isLinked2d3d ? 'Truth 3D' : 'Truth'}</span>
               <canvas class="sample-mini-canvas" id="miniTruth_${i}" width="${miniW}" height="${miniH}"></canvas>
             </div>
             <div class="sample-subcol">
-              <span class="sample-subcol-title">Predicted</span>
+              <span class="sample-subcol-title">${isLinked2d3d ? 'Predicted 3D' : 'Predicted'}</span>
               <canvas class="sample-mini-canvas" id="miniPred_${i}" width="${miniW}" height="${miniH}"></canvas>
             </div>
           </div>
+          ${linked2dPairHtml}
         `;
         card.addEventListener('click', () => {
           if (performance.now() < suppressCardClickUntil) return;
@@ -4521,16 +5147,18 @@ void main() {
           });
         });
         overviewGrid.appendChild(card);
-        if (renderMode === '3d') {
+        if (m3d) {
           bind3dPointerEvents(document.getElementById(`miniTruth_${i}`));
           bind3dPointerEvents(document.getElementById(`miniPred_${i}`));
-        } else if (show2dSliceCtrl) {
+        }
+        if (showSliceCtrl) {
           const btnAx = document.getElementById(`cardAxis_${i}`);
           const slC = document.getElementById(`cardSlice_${i}`);
           if (btnAx) {
             btnAx.addEventListener('click', (ev) => {
               ev.stopPropagation();
               currentSampleIndex = i;
+              if (sampleSelect) sampleSelect.value = String(i);
               const st = getSampleSlice2dState(i);
               setSampleSlice2dAxis(i, st.axis === 'sn' ? 'ew' : 'sn');
             });
@@ -4539,15 +5167,20 @@ void main() {
             slC.addEventListener('input', (ev) => {
               ev.stopPropagation();
               currentSampleIndex = i;
+              if (sampleSelect) sampleSelect.value = String(i);
               setSampleSlice2dIndex(i, parseInt(slC.value, 10) || 0);
             });
           }
-          [document.getElementById(`miniTruth_${i}`), document.getElementById(`miniPred_${i}`)].forEach(mc => {
+          const wheelTargets = m3d
+            ? (isLinked2d3d ? [document.getElementById(`miniTruth2d_${i}`), document.getElementById(`miniPred2d_${i}`)] : [])
+            : [document.getElementById(`miniTruth_${i}`), document.getElementById(`miniPred_${i}`)];
+          wheelTargets.forEach(mc => {
             if (!mc) return;
             mc.addEventListener('wheel', (ev) => {
               ev.preventDefault();
               ev.stopPropagation();
               currentSampleIndex = i;
+              if (sampleSelect) sampleSelect.value = String(i);
               stepSampleSlice2d(i, ev.deltaY > 0 ? 1 : -1);
             }, { passive: false });
           });
@@ -4559,7 +5192,7 @@ void main() {
       });
     }
 
-    if (renderMode === '3d') {
+    if (m3d) {
       const vMeta = window.VOL3D_META;
       const ep = entry.epoch != null ? entry.epoch : (currentIndex + 1);
       const ep3dKey = resolveVol3dEpoch(ep);
@@ -4567,18 +5200,36 @@ void main() {
       const nx = (vMeta && vMeta.nx) || meta.nx || 64;
       const ny = (vMeta && vMeta.ny) || meta.ny || 64;
       const nz = (vMeta && vMeta.nz) || meta.nz || 32;
+      const cellM = (vMeta && vMeta.cell) || meta.cell || 50.0;
       const baseStepsMini = pageSize >= 12 ? 64 : (pageSize >= 6 ? 76 : 92);
       const stepsMini = isDragging3d ? Math.min(48, baseStepsMini) : baseStepsMini;
       let anyPred = false;
       for (let i = start; i < end; ++i) {
         const s = samples[i];
-        const yTag = document.getElementById(`cardY_${i}`);
-        if (yTag && !isDragging3d) yTag.textContent = `Y=${s.y_km != null ? s.y_km : '--'} km`;
+        const stI = getSampleSlice2dState(i);
+        const axStr = (stI && stI.axis === 'sn') ? 'sn' : 'ew';
+        const axInt = axStr === 'sn' ? 1 : 0;
+        const slIdx = stI ? (axStr === 'sn' ? stI.sn : stI.ew) : ((s.iy != null) ? s.iy : 30);
+        const maxSl = (axStr === 'sn' ? nx : ny) - 1;
+        const kmStr = ((slIdx + 0.5) * cellM / 1000.0).toFixed(2);
+        if (!isDragging3d) {
+          const yTag = document.getElementById(`cardY_${i}`);
+          if (yTag) yTag.textContent = `${axStr === 'sn' ? 'X' : 'Y'}=${kmStr}km`;
+          const btnAx = document.getElementById(`cardAxis_${i}`);
+          if (btnAx) {
+            btnAx.textContent = axStr === 'sn' ? 'S-N' : 'E-W';
+            btnAx.classList.toggle('active', axStr === 'sn');
+          }
+          const slC = document.getElementById(`cardSlice_${i}`);
+          if (slC) {
+            slC.max = Math.max(0, maxSl);
+            slC.value = slIdx;
+          }
+        }
         const cvsT = document.getElementById(`miniTruth_${i}`);
         const cvsP = document.getElementById(`miniPred_${i}`);
         const vs = (vMeta && Array.isArray(vMeta.samples) && vMeta.samples[i]) || null;
         const vmaxT = (vs && vs.vmax) || s.vmax || 0.6;
-        const iySlice = (vs && vs.iy != null) ? vs.iy : (s.iy != null ? s.iy : 30);
         const tBytes = (vs && vs.truth_b64) ? decodeVol3dRleCached(`truth:${i}`, vs.truth_b64, nx, ny, nz) : null;
         const terrData = (vs && vs.terrain_b64) ? decodeTerrainU16ToF32Cached(i, vs.terrain_b64, nx, ny) : null;
         const pB64 = (ep3d && Array.isArray(ep3d.pred_b64)) ? ep3d.pred_b64[i] : null;
@@ -4592,7 +5243,7 @@ void main() {
         if (pBytes) anyPred = true;
 
         if (cvsT) {
-          if (tBytes) drawVolume3D(cvsT, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, iySlice, false, stepsMini, false, truthSurf);
+          if (tBytes) drawVolume3D(cvsT, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, slIdx, false, stepsMini, false, truthSurf, axInt);
           else drawPlaceholder(cvsT, "No 3D");
         }
         if (cvsP) {
@@ -4603,13 +5254,26 @@ void main() {
               : null;
             if (i === currentSampleIndex) updateDiffVolBar(diffRange);
             if (usePredDiff && diffRange) {
-              drawVolume3D(cvsP, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, iySlice, 2, stepsMini, false, predSurf);
+              drawVolume3D(cvsP, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, slIdx, 2, stepsMini, false, predSurf, axInt);
             } else {
-              drawVolume3D(cvsP, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, iySlice, false, stepsMini, false, predSurf);
+              drawVolume3D(cvsP, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, slIdx, false, stepsMini, false, predSurf, axInt);
             }
           } else {
             if (i === currentSampleIndex) updateDiffVolBar(null);
             drawPlaceholder(cvsP, "No 3D");
+          }
+        }
+        if (isLinked2d3d && !isDragging3d) {
+          const sd2 = getSample2DSliceData(i, entry);
+          const cvsT2 = document.getElementById(`miniTruth2d_${i}`);
+          const cvsP2 = document.getElementById(`miniPred2d_${i}`);
+          if (cvsT2) {
+            if (sd2.truthSlice.length) drawVoxelSection(cvsT2, sd2.truthSlice, sd2.terrain, sd2.vmax, null, false, sd2.cell || cellM);
+            else drawPlaceholder(cvsT2, "No 2D");
+          }
+          if (cvsP2) {
+            if (sd2.predSlice.length) drawVoxelSection(cvsP2, sd2.predSlice, sd2.terrain, sd2.vmax, null, false, sd2.cell || cellM);
+            else drawPlaceholder(cvsP2, "No pred");
           }
         }
       }
@@ -4751,7 +5415,7 @@ void main() {
     const sm = getActiveSampleMeta();
     const epochs = getEpochs();
     const entry = (currentIndex >= 0 && epochs[currentIndex]) ? epochs[currentIndex] : null;
-    const sd = (renderMode === '2d') ? getSample2DSliceData(currentSampleIndex, entry) : null;
+    const sd = (renderMode === '2d' || is2dInteractiveProfileActive()) ? getSample2DSliceData(currentSampleIndex, entry) : null;
     const ctx = cvsProfile.getContext('2d');
     const w = cvsProfile.width, h = cvsProfile.height;
     const prof = (sd && sd.obsProfile && sd.obsProfile.length) ? sd.obsProfile : ((sm && sm.obs_profile) || (meta && meta.obs_profile) || []);
@@ -4869,22 +5533,24 @@ void main() {
   }
 
   function onCanvasHover(e) {
+    const isLinked2dCanvas = (e.target === cvsTruth2d || e.target === cvsPred2d);
     if (renderMode === '3d' && e.target !== cvsProfile) return;
+    if (renderMode === '2d3d' && !isLinked2dCanvas && e.target !== cvsProfile) return;
     const meta = getMeta();
     const sm = getActiveSampleMeta();
     const epochs = getEpochs();
     if (!meta || !epochs.length || currentIndex < 0 || !epochs[currentIndex]) return;
     const entry = epochs[currentIndex];
-    const is3dProfileHover = (renderMode === '3d' && e.target === cvsProfile);
-    const sd = is3dProfileHover ? null : getSample2DSliceData(currentSampleIndex, entry);
+    const is3dProfileHover = (is3dMode() && e.target === cvsProfile);
+    const sd = (is3dProfileHover && !is2dInteractiveProfileActive()) ? null : getSample2DSliceData(currentSampleIndex, entry);
     const rect = e.target.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const obsProf = (sd && sd.obsProfile && sd.obsProfile.length) ? sd.obsProfile : ((sm && sm.obs_profile) || (meta && meta.obs_profile) || []);
     const predProf = (sd && sd.predProfile && sd.predProfile.length) ? sd.predProfile : ((sm && Array.isArray(sm.pred_profile)) ? sm.pred_profile : null);
-    const nx = is3dProfileHover ? (obsProf.length || meta.nx || 64) : sd.nHoriz;
-    const nz = is3dProfileHover ? (meta.nz || 32) : sd.nz;
+    const nx = (sd && sd.nHoriz) ? sd.nHoriz : (obsProf.length || meta.nx || 64);
+    const nz = (sd && sd.nz) ? sd.nz : (meta.nz || 32);
     const cellM = (sd && sd.cell) || meta.cell || 50.0;
 
     let ix = Math.min(nx - 1, Math.max(0, Math.floor((x / rect.width) * nx)));
@@ -4941,6 +5607,7 @@ void main() {
     }
 
     if (renderMode === '2d') renderCurrentVoxelData();
+    else if (renderMode === '2d3d') renderLinked2dProfileCanvases(entry);
     renderProfileCanvas();
   }
 
