@@ -3688,13 +3688,16 @@ void main() {
   float dt = (tEnd - tStart) / float(nSteps);
   float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 0.85;
   float tPrev = tStart;
-  vec3 uvwStart = worldToTex(ro + rd * tStart);
+  vec3 uvwStart = worldToTex(frontP);
   float prevAirDiff = uvwStart.z - texture(uTerrain, uvwStart.xy).r;
   int terrainHits = 0;
+  float lastTerrHitT = -1e9;
   float tTerrFirst = -1.0;
   vec4 terrSurfFirst = vec4(0.0);
-  if (uShowTerrain == 1 && tNear > 0.0 && abs(uvwStart.z) < 0.008 && abs(prevAirDiff) <= 0.015) {
+  if (uShowTerrain == 1 && tNear > 0.0 && rd.z < 0.0 && abs(frontP.z - 0.5) < 0.002 && prevAirDiff >= -0.001) {
     terrainHits = 1;
+    lastTerrHitT = tStart;
+    prevAirDiff = max(prevAirDiff, 0.0);
     vec4 tSurf = shadeTerrainHit(ro, rd, tStart);
     if (uIsMip == 1) {
       tTerrFirst = tStart;
@@ -3746,17 +3749,20 @@ void main() {
           }
         }
         float tHit = 0.5 * (lo + hi);
-        terrainHits += 1;
-        vec4 tSurf = shadeTerrainHit(ro, rd, tHit);
-        if (uIsMip == 1) {
-          if (tTerrFirst < 0.0) {
-            tTerrFirst = tHit;
-            terrSurfFirst = tSurf;
+        if (terrainHits == 0 || (tHit - lastTerrHitT) > dt * 1.5) {
+          terrainHits += 1;
+          lastTerrHitT = tHit;
+          vec4 tSurf = shadeTerrainHit(ro, rd, tHit);
+          if (uIsMip == 1) {
+            if (tTerrFirst < 0.0) {
+              tTerrFirst = tHit;
+              terrSurfFirst = tSurf;
+            }
+          } else {
+            float aT = tSurf.a * (1.0 - accumAlpha);
+            accumCol += tSurf.rgb * aT;
+            accumAlpha += aT;
           }
-        } else {
-          float aT = tSurf.a * (1.0 - accumAlpha);
-          accumCol += tSurf.rgb * aT;
-          accumAlpha += aT;
         }
       }
     }
