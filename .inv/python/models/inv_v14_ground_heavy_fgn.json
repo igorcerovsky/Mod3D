@@ -1,0 +1,308 @@
+{
+  "model_id": "inv_v14_ground_heavy_fgn",
+  "onnx_file": "inv_v14_ground_heavy_fgn.onnx",
+  "sha256": "195d1217b05539ae9bead4eb0d21ec958a63f34878de5c7f913630ffeb778063",
+  "size_bytes": 49422902,
+  "size_mb": 47.1,
+  "exported_utc": "2026-12-18",
+  "git_branch": "feature/v14",
+  "source_checkpoint": "checkpoints_v14_ground_heavy_fgn/best_swin3d.pt",
+  "source_epoch": 152,
+  "mode": "probabilistic_fgn_prior_conditioned_3_input",
+  "survey_domain": "ground_only_surface_gz",
+  "ground_config": {
+    "ground_only": true,
+    "ground_clearance_range": [
+      0.3,
+      0.45
+    ],
+    "line_drift_prob": 0.0,
+    "flight_line_dropout": false,
+    "bouguer_err_prob": 0.25
+  },
+  "parameters": 10052557,
+  "parameters_millions": 10.05,
+  "opset": 17,
+  "grid": {
+    "nx": 64,
+    "ny": 64,
+    "nz": 32,
+    "cell_m": 50.0,
+    "domain_m": [
+      3200.0,
+      3200.0,
+      1600.0
+    ]
+  },
+  "io_contract": {
+    "inputs": [
+      {
+        "name": "observation_field",
+        "shape": [
+          1,
+          6,
+          64,
+          64
+        ],
+        "dtype": "float32",
+        "channels": [
+          "0: gz_mGal scaled by (50 m / L_eff)",
+          "1: terrain_depth / domain_depth",
+          "2: valid_mask in [0, 1]",
+          "3: log(aspect_ratio dz/dx)",
+          "4: sensor_clearance / dxy (ground-only [0.30..0.45 m] / dxy)",
+          "5: detrend_mode (0.0 = raw, 1.0 = border_planar)"
+        ]
+      },
+      {
+        "name": "z_noise",
+        "shape": [
+          1,
+          32
+        ],
+        "dtype": "float32",
+        "meaning": "FGN latent draw: zeros -> deterministic mode (matches inv_v14_ground_heavy.onnx), i.i.d. N(0, I) -> single-pass posterior 3D realization"
+      },
+      {
+        "name": "prior_vec",
+        "shape": [
+          1,
+          7
+        ],
+        "dtype": "float32",
+        "meaning": "7-float geological prior vector (all zeros = auto / blind inference): [has_bounds, rho_min/2.67, rho_max/2.67, is_compact, is_surficial, is_rooted, is_layered]",
+        "rho_scale": 2.67,
+        "styles": [
+          "compact",
+          "surficial",
+          "rooted",
+          "layered"
+        ],
+        "presets": {
+          "auto": {
+            "rho_bounds_g_cm3": null,
+            "style": null
+          },
+          "air_cavity": {
+            "rho_bounds_g_cm3": [
+              -2.67,
+              -2.2
+            ],
+            "style": "compact"
+          },
+          "water_cavity": {
+            "rho_bounds_g_cm3": [
+              -1.85,
+              -1.5
+            ],
+            "style": "compact"
+          },
+          "cavity": {
+            "rho_bounds_g_cm3": [
+              -2.67,
+              -1.5
+            ],
+            "style": "compact"
+          },
+          "coal_light": {
+            "rho_bounds_g_cm3": [
+              -1.55,
+              -0.85
+            ],
+            "style": "compact"
+          },
+          "landfill_basin": {
+            "rho_bounds_g_cm3": [
+              -0.85,
+              -0.05
+            ],
+            "style": "surficial"
+          },
+          "salt_dome": {
+            "rho_bounds_g_cm3": [
+              -0.55,
+              0.35
+            ],
+            "style": "rooted"
+          },
+          "mafic_compact": {
+            "rho_bounds_g_cm3": [
+              0.15,
+              0.75
+            ],
+            "style": "compact"
+          },
+          "mafic_pluton": {
+            "rho_bounds_g_cm3": [
+              0.15,
+              0.9
+            ],
+            "style": "rooted"
+          },
+          "ore_body": {
+            "rho_bounds_g_cm3": [
+              0.8,
+              1.85
+            ],
+            "style": "compact"
+          },
+          "positive_only": {
+            "rho_bounds_g_cm3": [
+              0.05,
+              1.85
+            ],
+            "style": null
+          },
+          "negative_only": {
+            "rho_bounds_g_cm3": [
+              -2.67,
+              -0.05
+            ],
+            "style": null
+          },
+          "structural_layered": {
+            "rho_bounds_g_cm3": null,
+            "style": "layered"
+          }
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "name": "density_volume",
+        "shape": [
+          1,
+          1,
+          32,
+          64,
+          64
+        ],
+        "dtype": "float32",
+        "units": "g/cm^3",
+        "range": [
+          -2.67,
+          1.85
+        ]
+      },
+      {
+        "name": "log_var_volume",
+        "shape": [
+          1,
+          1,
+          32,
+          64,
+          64
+        ],
+        "dtype": "float32",
+        "meaning": "parametric aleatoric log(sigma^2); for FGN uncertainty prefer empirical std across K z_noise draws",
+        "range": [
+          -8.0,
+          4.0
+        ]
+      }
+    ]
+  },
+  "architecture": {
+    "variant": "v14",
+    "model_size": "heavy",
+    "embed_dim": 192,
+    "num_heads": 6,
+    "depth": 8,
+    "ch_mid": 64,
+    "ch_vox": 48,
+    "n_sub": 4,
+    "dec_depth": 3,
+    "num_classes": 7,
+    "dropout": 0.04,
+    "in_channels": 6,
+    "prior_dim": 7,
+    "fgn_dim": 32,
+    "use_eq_denoiser": true,
+    "use_deriv_stem": false,
+    "use_stage2_pd2": false,
+    "use_amp_proj": true,
+    "use_metric_z_bias": true,
+    "use_stage1_xy_attn": false,
+    "use_proto_v2p": false,
+    "use_dual_64": false,
+    "use_spatial_fgn": true,
+    "eq_n_steps": 4,
+    "eq_dz_m": 25.0
+  },
+  "verification": {
+    "onnxruntime_cpu": {
+      "density_max_rel_diff": 6.77e-06,
+      "log_var_max_rel_diff": 1.85e-06,
+      "status": "PASS"
+    },
+    "coreml_mlprogram_ane": {
+      "coreml_nodes_supported": 3728,
+      "total_nodes": 3816,
+      "coverage_pct": 97.7,
+      "partitions": 30,
+      "density_max_rel_diff": 0.0313,
+      "density_rmse_rel": 0.000367,
+      "log_var_rmse_rel": 0.000252,
+      "status": "PASS"
+    },
+    "mps_fp16_safety": {
+      "clearances": [
+        0.007,
+        4.0,
+        8.0
+      ],
+      "nan_count": 0,
+      "status": "PASS"
+    }
+  },
+  "training_lineage": [
+    "Stage 1: v13_ground_heavy (Option-B pruned 6-ch surface gz, 10.05 M params) trained 129 ep on ground-only gz (best Ep 119 val=1.0425, IoU=0.6049).",
+    "Stage 2: v14 Phase-1 warm-start (Ep 1..60, lr=9e-5 -> 1.8e-6) adding zero-init prior_mlp + prior_cls_bias (exact 0.00e+00 Epoch-0 parity; Ep 59 blind val=1.0390, IoU=0.6085).",
+    "Stage 3: v14 Phase-1 continuation (Ep 61..120, warm-restart lr=5.5e-5, --prior-lr-mult 5.0, --prior-dropout 0.25, --lambda-prior-bounds 0.40; Ep 120 val=1.0367, priorL=1.0359, pIoU=0.6093, pDz=33.9 m, misfit=0.0611).",
+    "Stage 4: v14 FGN Phase-2 Fair-CRPS (Ep 121..152, K=4, crps=2.2, supS=0.35, mtS=0.15, fgnLR=3.5x, priorLR=3.0x, lr=4.5e-5, ema=0.994; Ep 152 best val=0.7759 [blind 0.7779 / prior 0.7740], IoU 0.6057 / 0.6091, dz 35.9 m / 34.9 m, misfit=0.0594, crps=0.0707, spread=0.0277, halo=0.0000)."
+  ],
+  "evaluation": {
+    "validation_fgn_k4_ep152": {
+      "val_loss": 0.7759,
+      "val_blind_loss": 0.7779,
+      "val_prior_loss": 0.774,
+      "selection_score": 0.6451,
+      "iou_blind": 0.6057,
+      "iou_prior": 0.6091,
+      "gc_iou_blind": 0.541,
+      "hl_iou_blind": 0.677,
+      "centroid_dz_blind_m": 35.9,
+      "centroid_dz_prior_m": 34.9,
+      "body_l1_rel_blind": 0.4555,
+      "body_l1_rel_prior": 0.4522,
+      "l1_rel": 0.0237,
+      "data_rel_misfit": 0.0594,
+      "amp_ratio": 0.724,
+      "keel_mass_ratio": 0.672,
+      "halo_opp": 0.0,
+      "member_halo_opp": 0.0,
+      "val_crps": 0.0707,
+      "ens_spread": 0.0277
+    },
+    "mps_probe_k4_non_auto_presets_seed1337": {
+      "ground_clean_n19": {
+        "iou_blind": 0.5757,
+        "iou_preset": 0.5796,
+        "iou_borehole": 0.581,
+        "bl1_delta_preset": -0.0083,
+        "fg_std_delta_pct": -1.3,
+        "air_cavity_iou_delta": 0.0733
+      },
+      "ground_hard_large_n26": {
+        "iou_blind": 0.5727,
+        "iou_preset": 0.5803,
+        "iou_borehole": 0.5793,
+        "bl1_delta_preset": -0.013,
+        "bl1_delta_borehole": -0.0182,
+        "fg_std_delta_pct": -2.3,
+        "mafic_compact_bl1_delta": -0.0525
+      },
+      "auto_mixed_sign_delta": 0.0
+    }
+  }
+}
