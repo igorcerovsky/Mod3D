@@ -1,5 +1,12 @@
 window.DEMO_MODELS = [
   {
+    "id": "v14_ground_heavy",
+    "label": "v14 Ground Heavy (Surface gz + Prior + FGN2)",
+    "file": "demo_v14_ground_heavy.js",
+    "best_epoch": 152,
+    "n_samples": 64
+  },
+  {
     "id": "v11.1_heavy",
     "label": "v11.1 Heavy (EqLayer + FGN2)",
     "file": "demo_v11.1_heavy.js",

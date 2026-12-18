@@ -23,9 +23,11 @@ def encode_vol3d_rle_b64(vol_zxy, vmax=None):
     Reordering to (NZ, NY, NX) matches WebGL2 ``texImage3D(..., width=NX, height=NY, depth=NZ)``
     linear C memory order directly, avoiding JS transpose work on upload.
     """
-    vol = np.asarray(vol_zxy, dtype=np.float32)
-    scale = float(vmax) if vmax is not None else float(np.abs(vol).max())
-    scale = max(1e-6, scale)
+    vol = np.nan_to_num(np.asarray(vol_zxy, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    raw_scale = float(vmax) if (vmax is not None and np.isfinite(vmax)) else float(np.abs(vol).max())
+    if not np.isfinite(raw_scale):
+        raw_scale = 1e-4
+    scale = round(max(1e-4, raw_scale), 4) if raw_scale >= 0.01 else round(max(1e-6, raw_scale), 6)
     vol_zyx = np.transpose(vol, (0, 2, 1))
     q = np.clip(np.round((vol_zyx / scale) * 127.0), -127, 127).astype(np.int16)
     arr = np.ascontiguousarray(q + _BG_BYTE, dtype=np.uint8).ravel()
@@ -44,18 +46,23 @@ def encode_vol3d_rle_b64(vol_zxy, vmax=None):
         if s > pos:
             out.extend(arr[pos:s].tobytes())
         rem = e - s
-        while rem > 255:
-            out.append(0)
-            out.append(255)
-            rem -= 255
-        if rem > 0:
-            out.append(0)
-            out.append(rem)
+        if rem == 1:
+            out.append(_BG_BYTE)
+        else:
+            while rem > 255:
+                out.append(0)
+                out.append(255)
+                rem -= 255
+            if rem == 1:
+                out.append(_BG_BYTE)
+            elif rem > 1:
+                out.append(0)
+                out.append(rem)
         pos = e
     if pos < arr.size:
         out.extend(arr[pos:].tobytes())
 
-    return base64.b64encode(bytes(out)).decode("ascii"), round(scale, 4)
+    return base64.b64encode(bytes(out)).decode("ascii"), scale
 
 
 def decode_vol3d_rle_b64(b64_str, shape_zxy, vmax):
@@ -71,6 +78,8 @@ def decode_vol3d_rle_b64(b64_str, shape_zxy, vmax):
         v = raw[p]
         p += 1
         if v == 0:
+            if p >= n_raw:
+                break
             run = raw[p]
             p += 1
             end = min(total, idx + run)
@@ -87,7 +96,10 @@ def decode_vol3d_rle_b64(b64_str, shape_zxy, vmax):
 
 def encode_terrain_u16_b64(terr_xy, depth_total_m):
     """Encode (NX, NY) terrain depth [m] into (NY, NX) little-endian uint16 normalized to [0, depth_total_m]."""
-    terr_yx = np.transpose(np.asarray(terr_xy, dtype=np.float32), (1, 0))
+    terr_yx = np.transpose(
+        np.nan_to_num(np.asarray(terr_xy, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0),
+        (1, 0),
+    )
     frac = np.clip(terr_yx / max(1e-6, float(depth_total_m)), 0.0, 1.0)
     u16 = np.ascontiguousarray(np.round(frac * 65535.0), dtype="<u2")
     return base64.b64encode(u16.tobytes()).decode("ascii")
@@ -103,12 +115,17 @@ def decode_terrain_u16_b64(b64_str, shape_xy, depth_total_m):
 
 def encode_field2d_i16_b64(field_xy, vmax=None):
     """Encode (NX, NY) surface gravity field [mGal] into (NY, NX) little-endian int16 normalized to vmax."""
-    field_yx = np.transpose(np.asarray(field_xy, dtype=np.float32), (1, 0))
-    scale = float(vmax) if vmax is not None else float(np.abs(field_yx).max())
-    scale = max(1e-4, scale)
+    field_yx = np.transpose(
+        np.nan_to_num(np.asarray(field_xy, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0),
+        (1, 0),
+    )
+    raw_scale = float(vmax) if (vmax is not None and np.isfinite(vmax)) else float(np.abs(field_yx).max())
+    if not np.isfinite(raw_scale):
+        raw_scale = 1e-4
+    scale = round(max(1e-4, raw_scale), 4) if raw_scale >= 0.01 else round(max(1e-6, raw_scale), 6)
     q = np.clip(np.round((field_yx / scale) * 32767.0), -32767, 32767)
     i16 = np.ascontiguousarray(q, dtype="<i2")
-    return base64.b64encode(i16.tobytes()).decode("ascii"), round(scale, 4)
+    return base64.b64encode(i16.tobytes()).decode("ascii"), scale
 
 
 def decode_field2d_i16_b64(b64_str, shape_xy, vmax):
@@ -145,8 +162,9 @@ def write_vol3d_sidecars(
         meta_samples = []
         for s_idx in range(n_samples):
             sm = sample_meta_list[s_idx]
-            vmax_t = max(0.1, float(np.abs(vtrue_vols[s_idx]).max()))
-            t_b64, vmax_t = encode_vol3d_rle_b64(vtrue_vols[s_idx], vmax=vmax_t)
+            tv_clean = np.nan_to_num(np.asarray(vtrue_vols[s_idx], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            vmax_t = max(0.1, float(np.abs(tv_clean).max()))
+            t_b64, vmax_t = encode_vol3d_rle_b64(tv_clean, vmax=vmax_t)
             terr_b64 = encode_terrain_u16_b64(terrain_m_xy[s_idx], depth_total_m)
             item = {
                 "id": int(sm.get("id", s_idx)),
@@ -162,12 +180,15 @@ def write_vol3d_sidecars(
                 item["obs_field_vmax"] = obs_vmax
             if "tag" in sm:
                 item["tag"] = sm["tag"]
+            if "modality" in sm:
+                item["modality"] = sm["modality"]
             meta_samples.append(item)
         meta_payload = {"nx": int(nx), "ny": int(ny), "nz": int(nz), "cell": float(cell_m), "samples": meta_samples}
-        _atomic_write(os.path.join(save_dir, "vol3d_meta.json"), json.dumps(meta_payload))
+        meta_json = json.dumps(meta_payload, separators=(",", ":"))
+        _atomic_write(os.path.join(save_dir, "vol3d_meta.json"), meta_json)
         _atomic_write(
             os.path.join(save_dir, "vol3d_meta.js"),
-            "window.VOL3D_META = " + json.dumps(meta_payload) + ";\n",
+            "window.VOL3D_META = " + meta_json + ";\n",
         )
 
     pred_b64_list = []
@@ -175,8 +196,11 @@ def write_vol3d_sidecars(
     pred_field_b64_list = []
     pred_field_vmax_list = []
     for s_idx in range(n_samples):
-        p_vol = np.asarray(vpred_vols[s_idx], dtype=np.float32)
-        vmax_s = max(0.1, float(sample_meta_list[s_idx].get("vmax", 0.6)), float(np.abs(p_vol).max()))
+        p_vol = np.nan_to_num(np.asarray(vpred_vols[s_idx], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        sm_vmax = float(sample_meta_list[s_idx].get("vmax", 0.6))
+        if not np.isfinite(sm_vmax):
+            sm_vmax = 0.6
+        vmax_s = max(0.1, sm_vmax, float(np.abs(p_vol).max()))
         p_b64, vmax_p = encode_vol3d_rle_b64(p_vol, vmax=vmax_s)
         pred_b64_list.append(p_b64)
         vmax_pred_list.append(vmax_p)
@@ -190,7 +214,7 @@ def write_vol3d_sidecars(
     if len(pred_field_b64_list) == n_samples:
         ep_payload["pred_field_b64"] = pred_field_b64_list
         ep_payload["pred_field_vmax"] = pred_field_vmax_list
-    ep_json = json.dumps(ep_payload)
+    ep_json = json.dumps(ep_payload, separators=(",", ":"))
     ep_js = (
         f"window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {{}};\n"
         f"window.VOL3D_EPOCHS[{ep_int}] = {ep_json};\n"
@@ -219,7 +243,14 @@ def write_vol3d_sidecars(
                     index_data.update(loaded)
         except Exception:
             pass
-    epochs_saved = set(int(e) for e in index_data.get("epochs", []) if e is not None)
+    if ep_int <= 1:
+        epochs_saved = set()
+        index_data["best"] = None
+    else:
+        epochs_saved = {int(e) for e in index_data.get("epochs", []) if e is not None and int(e) < ep_int}
+        prev_best = index_data.get("best")
+        if prev_best is not None and int(prev_best) >= ep_int:
+            index_data["best"] = None
 
     if stride and stride > 0 and (ep_int % int(stride) == 0 or ep_int == 1):
         ep_tag = f"vol3d_ep_{ep_int:04d}"
@@ -231,9 +262,10 @@ def write_vol3d_sidecars(
     if is_best:
         index_data["best"] = ep_int
     index_data["epochs"] = sorted(epochs_saved)
-    _atomic_write(os.path.join(save_dir, "vol3d_index.json"), json.dumps(index_data))
+    idx_json = json.dumps(index_data, separators=(",", ":"))
+    _atomic_write(os.path.join(save_dir, "vol3d_index.json"), idx_json)
     _atomic_write(
         os.path.join(save_dir, "vol3d_index.js"),
-        "window.VOL3D_INDEX = " + json.dumps(index_data) + ";\n",
+        "window.VOL3D_INDEX = " + idx_json + ";\n",
     )
     return index_data

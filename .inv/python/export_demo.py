@@ -101,12 +101,13 @@ def _build_bundle_from_dir(save_dir, model_id, label, version_tag=None):
         vm = vmeta_samples[idx] if idx < len(vmeta_samples) else {}
         iy = int(sm.get("iy", vm.get("iy", ny // 2)))
         iy_clamped = max(0, min(iy, ny - 1))
-        vmax = sm.get("vmax", vm.get("vmax", 0.6))
+        vmax_vol = vm.get("vmax", sm.get("vmax", 0.6))
+        vmax = sm.get("vmax", vmax_vol)
         y_km = sm.get("y_km", vm.get("y_km", round(float(iy_clamped * cell / 1000.0), 2)))
 
         truth_slice = sm.get("truth_slice")
         if not truth_slice and vm.get("truth_b64"):
-            t_vol = decode_vol3d_rle_b64(vm["truth_b64"], (nz, nx, ny), vmax)
+            t_vol = decode_vol3d_rle_b64(vm["truth_b64"], (nz, nx, ny), vmax_vol)
             truth_slice = [[round(float(v), 4) for v in row] for row in t_vol[:, :, iy_clamped]]
 
         terrain = sm.get("terrain")
@@ -149,6 +150,9 @@ def _build_bundle_from_dir(save_dir, model_id, label, version_tag=None):
         tag = sm.get("tag", vm.get("tag"))
         if tag is not None:
             sample_out["tag"] = tag
+        modality = sm.get("modality", vm.get("modality"))
+        if modality is not None:
+            sample_out["modality"] = modality
         preview_samples.append(sample_out)
 
     preview_payload = {
@@ -190,17 +194,42 @@ def _evaluate_checkpoint_to_bundle(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 
-    ck = torch.load(checkpoint, map_location="cpu")
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
     g = ck.get("grid", {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL})
     grid = (g["nx"], g["ny"], g["nz"], g["cell"], g["cell"], g["cell"])
     arch = ck.get("arch", {})
     variant = str(arch.get("variant", "v5"))
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
-    model.load_state_dict(ck["model_state_dict"])
+    model.load_state_dict(ck.get("ema_state_dict") or ck["model_state_dict"])
     model.to(device).eval()
 
-    is_v6_variant = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1") and (not v3_data)
-    h_min = -220.0 if is_v6_variant else -85.0
+    is_v14 = variant == "v14"
+    is_v13_ground = variant == "v13_ground"
+    is_v13 = variant == "v13"
+    is_v6_variant = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14") and (not v3_data)
+    ck_gcfg_raw = ck.get("ground_config") or {}
+    eval_ground_only = bool(is_v13_ground or is_v14 or ck_gcfg_raw.get("ground_only", False)) and (not v3_data)
+    ck_gcfg = ck_gcfg_raw if (ck_gcfg_raw and bool(ck_gcfg_raw.get("ground_only", False)) == eval_ground_only) else {}
+    g_clr_lo = float(ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[0] if ck_gcfg else 0.30)
+    g_clr_hi = float(
+        ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[1]
+        if ck_gcfg
+        else (0.45 if eval_ground_only else 2.0)
+    )
+    eval_g_range = (g_clr_lo, max(g_clr_lo, g_clr_hi)) if eval_ground_only else None
+    eval_ld = (
+        float(ck_gcfg.get("line_drift_prob", 0.0)) if eval_ground_only
+        else (float(ck_gcfg["line_drift_prob"]) if "line_drift_prob" in ck_gcfg else None)
+    )
+    eval_fld = (
+        bool(ck_gcfg.get("flight_line_dropout", False)) if eval_ground_only
+        else bool(ck_gcfg.get("flight_line_dropout", True))
+    )
+    eval_bg = (
+        float(ck_gcfg["bouguer_err_prob"]) if "bouguer_err_prob" in ck_gcfg
+        else (0.25 if (eval_ground_only and (is_v13 or is_v13_ground or is_v14)) else (0.0 if eval_ground_only else None))
+    )
+    h_min = (-max(25.0, g_clr_hi + 5.0)) if eval_ground_only else (-220.0 if is_v6_variant else -85.0)
     op = TerrainGravityOperator(*grid, h_min=h_min).to(device)
     clr_clamp = CLEARANCE_CLAMP_V6 if is_v6_variant else 4.0
     best_epoch = int(ck.get("epoch") or 1)
@@ -208,7 +237,7 @@ def _evaluate_checkpoint_to_bundle(
 
     print(
         f"Generating 3D volume snapshot for '{model_id}' from {checkpoint} "
-        f"(variant={variant}, v3_data={v3_data}, ep={best_epoch}, "
+        f"(variant={variant}, v3_data={v3_data}, ground_only={eval_ground_only}, ep={best_epoch}, "
         f"samples_per_cat={eff_samples_per_cat}, random_val={random_val})..."
     )
     with tempfile.TemporaryDirectory(prefix=f"demo_{model_id}_") as tmp_dir:
@@ -219,6 +248,11 @@ def _evaluate_checkpoint_to_bundle(
             random_val=random_val,
             include_base=include_base,
             v6_physics=is_v6_variant,
+            ground_only=eval_ground_only,
+            ground_clearance_range=eval_g_range,
+            line_drift_prob=eval_ld,
+            flight_line_dropout=eval_fld,
+            bouguer_err_prob=eval_bg,
         )
         return _build_bundle_from_dir(tmp_dir, model_id=model_id, label=label)
 
@@ -231,6 +265,7 @@ def export_demo_models(
     include_base=False,
     device=None,
     append=False,
+    prepend=False,
 ):
     """Export one or more models into ``demo_<id>.js`` + ``demo_models.js`` + ``index.html``."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -238,9 +273,10 @@ def export_demo_models(
         out_dir = os.path.normpath(os.path.join(script_dir, "..", "demo"))
     os.makedirs(out_dir, exist_ok=True)
 
-    manifest = _load_existing_manifest(out_dir) if append else []
+    manifest = _load_existing_manifest(out_dir) if (append or prepend) else []
     by_id = {m["id"]: i for i, m in enumerate(manifest)}
     written_files = []
+    prepended_entries = []
 
     for spec in model_specs:
         model_id = spec["id"]
@@ -279,11 +315,19 @@ def export_demo_models(
             "best_epoch": bundle["best_epoch"],
             "n_samples": bundle["n_samples"],
         }
-        if model_id in by_id:
+        if prepend:
+            if model_id in by_id:
+                manifest = [m for m in manifest if m["id"] != model_id]
+                by_id = {m["id"]: i for i, m in enumerate(manifest)}
+            prepended_entries.append(entry)
+        elif model_id in by_id:
             manifest[by_id[model_id]] = entry
         else:
             by_id[model_id] = len(manifest)
             manifest.append(entry)
+
+    if prepend and prepended_entries:
+        manifest = prepended_entries + manifest
 
     manifest_path = os.path.join(out_dir, "demo_models.js")
     _atomic_write(
@@ -399,6 +443,12 @@ def main():
         default=False,
         help="Append/update models in existing demo_models.js instead of replacing it",
     )
+    p.add_argument(
+        "--prepend",
+        action="store_true",
+        default=False,
+        help="Prepend/update models at the top of existing demo_models.js (makes the new model default)",
+    )
     default_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--device", default=default_dev)
     args = p.parse_args()
@@ -423,6 +473,7 @@ def main():
         include_base=args.include_base,
         device=args.device,
         append=args.append,
+        prepend=args.prepend,
     )
     for m in summary["models"]:
         print(f"  - {m['id']}: {m['label']} (Epoch {m['best_epoch']}, {m['n_samples']} scenes -> {m['file']})")

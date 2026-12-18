@@ -48,6 +48,7 @@ from forward import G_MGAL, TerrainGravityOperator
 NX, NY, NZ, CELL = 64, 64, 32, 50.0
 MAX_RELIEF_FRAC = 0.25          # max terrain relief / domain depth
 CLEARANCE = (0.30, 0.40)        # ground gravimeter sensor height above terrain [m] (30-40 cm)
+CLEARANCE_GROUND_TRIPOD = (0.30, 0.45)  # strict tripod ground survey range [m] (v13_ground / --ground-only)
 CLEARANCE_MULTI = (0.30, 80.0)  # mixed ground + drone/airborne clearance range for v5 [m]
 CLEARANCE_AIRBORNE_V6 = (2.0, 160.0)  # secondary airborne relief-drape band for v6 [m]
 CLEARANCE_HIGH_DRAPE_MAX_V6 = 215.0   # hard ceiling inside TerrainGravityOperator(h_min=-220)
@@ -1551,7 +1552,7 @@ def _assign_unit_ids_from_piecewise(rho):
 
 def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
                      large_prob=LARGE_BODY_PROB_V6, scene_type=None, return_meta=False,
-                     v10_physics: bool = False):
+                     v10_physics: bool = False, v12_physics: bool = False):
     """Generate v6 geological model returning ``(rho, unit_id[, meta])`` below terrain ``t``.
 
     Covers primary waste-disposal/landfill/basin/pluton large footprints (~22%), 3D structural geology
@@ -1628,7 +1629,7 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
         unit_id = np.zeros((nz, nx, ny), dtype=np.int32)
         n_b = 1 if rng.random() < 0.35 else int(rng.integers(2, 5))
         bm = 0 if rng.random() < 0.25 else 3
-        min_gr = 0.05 if rng.random() < 0.40 else 0.14
+        min_gr = (0.10 if v12_physics else 0.05) if rng.random() < 0.40 else 0.14
         blocked = np.zeros((nz, nx, ny), dtype=bool)
         max_g = 0.0
         next_uid = 1
@@ -1654,6 +1655,11 @@ def random_bodies_v6(rng, t, nz, dz, dx, hard_prob=0.50, fault_prob=0.40,
                 rz = rng.uniform(1.0, 5.2) * vs
                 dip = float(rng.uniform(-0.45, 0.45)) if rng.random() < 0.38 else 0.0
                 is_box = rng.random() >= 0.52
+            if v12_physics:
+                from v12.physics import max_resolvable_gap_cells
+                max_gap_cells = max_resolvable_gap_cells(rx, ry, rz, dx, dz)
+                if gap > max_gap_cells:
+                    gap = float(rng.uniform(0.5, max(0.6, max_gap_cells)))
             th = rng.uniform(0.0, math.pi)
             reach_x, reach_y, z_ext = _primitive_reaches(rx, ry, rz, th, dip, is_box)
             mx = bm + (0.3 * reach_x if bm == 0 else reach_x)
@@ -1733,22 +1739,43 @@ def _guard_airborne_snr_v6(rng, rho, t, clr_map, dx, dz, keep_blurred_prob=0.10)
     return clr_map
 
 
-def _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1]):
-    """Sample 2D spatial clearance map [m] above terrain: ~67% primary ground, ~33% relief-drape airborne."""
+def _sample_clearance_map_v6(
+    rng, rho, t, dx, dz,
+    ground_prob=GROUND_PROB_V6,
+    max_airborne=CLEARANCE_AIRBORNE_V6[1],
+    ground_clearance_range=(0.30, 2.0),
+):
+    """Sample 2D spatial clearance map [m] above terrain: primary ground + optional relief-drape airborne."""
     nx, ny = t.shape
     hs = nx / 64.0
-    if rng.random() < ground_prob or max_airborne <= 2.0:
-        # Primary Ground Survey: [0.30, 2.0 m], mostly crisp [0.30, 0.45 m] tripod height
+    g_lo = max(0.0, float(ground_clearance_range[0]))
+    g_hi = max(g_lo, float(ground_clearance_range[1]))
+    if rng.random() < ground_prob or max_airborne <= max(2.0, g_hi):
+        if g_hi <= 0.50 or (g_hi - g_lo) <= 0.25:
+            # Strict ground tripod band (e.g. [0.30, 0.45 m]): uniform tripod height + tiny smooth jitter
+            base = rng.uniform(g_lo, g_hi) if g_hi > g_lo else g_lo
+            jit_amp = min(0.03, 0.25 * (g_hi - g_lo))
+            if jit_amp > 1e-4 and rng.random() < 0.25:
+                jit = gaussian_filter(rng.normal(size=(nx, ny)), max(2.0, 6.0 * hs), mode="reflect")
+                jit = jit / (jit.std() + 1e-6) * jit_amp
+                clr_map = np.clip(base + jit, g_lo, g_hi).astype(np.float32)
+            else:
+                clr_map = np.full((nx, ny), base, dtype=np.float32)
+            return clr_map
+        # Primary Ground Survey: [g_lo, g_hi], mostly crisp tripod height
         if rng.random() < 0.80:
-            base = rng.uniform(0.30, 0.46)
+            tripod_hi = max(g_lo, min(0.46, g_hi))
+            base = rng.uniform(g_lo, tripod_hi) if tripod_hi > g_lo else g_lo
             jit_amp = 0.08
         else:
-            base = rng.uniform(0.45, 1.85)
+            hi_base = max(g_lo, g_hi - 0.15) if g_hi > 2.0 else max(g_lo, min(1.85, g_hi))
+            lo_base = max(g_lo, min(0.45, hi_base))
+            base = rng.uniform(lo_base, hi_base) if hi_base > lo_base else hi_base
             jit_amp = 0.18
         if rng.random() < 0.30:
             jit = gaussian_filter(rng.normal(size=(nx, ny)), max(2.0, 6.0 * hs), mode="reflect")
             jit = jit / (jit.std() + 1e-6) * jit_amp
-            clr_map = np.clip(base + jit, 0.30, 2.0).astype(np.float32)
+            clr_map = np.clip(base + jit, g_lo, g_hi).astype(np.float32)
         else:
             clr_map = np.full((nx, ny), base, dtype=np.float32)
         return clr_map
@@ -1780,20 +1807,56 @@ def _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=GROUND_PROB_V6, ma
     return _guard_airborne_snr_v6(rng, rho, t, clr_map, dx, dz, keep_blurred_prob=0.10)
 
 
+def _enforce_physical_resolvability_v12(
+    rho, unit_id, t, clr_map, dz, dx,
+    min_r_over_d: float = 0.30,
+    min_rel_g: float = 0.08,
+    min_voxels: int = 27,
+):
+    """Delegate v12 physical resolvability pruning to the decoupled ``v12.physics`` module."""
+    from v12.physics import enforce_physical_resolvability_v12
+    return enforce_physical_resolvability_v12(
+        rho, unit_id, t, clr_map, dz, dx,
+        min_r_over_d=min_r_over_d,
+        min_rel_g=min_rel_g,
+        min_voxels=min_voxels,
+        finalize_fn=_finalize_units_v6,
+    )
+
+
 def sample_geometry_v6(rng, nx=NX, ny=NY, nz=NZ, dx=CELL, dy=CELL, dz=CELL,
                        hard_prob=0.50, fault_prob=0.40, large_prob=LARGE_BODY_PROB_V6,
                        ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
-                       scene_type=None, v10_physics: bool = False):
-    """Draw one v6 geometry + 2D spatial clearance sample ``(rho, unit_id, t, clearance_map, noise_frac)``."""
-    t = random_terrain(rng, nx, ny, nz * dz)
-    rho, unit_id, _ = random_bodies_v6(
-        rng, t, nz, dz, dx,
-        hard_prob=hard_prob, fault_prob=fault_prob, large_prob=large_prob,
-        scene_type=scene_type, return_meta=True, v10_physics=v10_physics,
-    )
-    clr_map = _sample_clearance_map_v6(rng, rho, t, dx, dz, ground_prob=ground_prob, max_airborne=max_airborne)
+                       scene_type=None, v10_physics: bool = False, v12_physics: bool = False,
+                       ground_clearance_range=(0.30, 2.0), return_meta: bool = False):
+    """Draw one v6/v10/v12 geometry + 2D spatial clearance sample ``(rho, unit_id, t, clearance_map, noise_frac)``."""
+    max_tries = 5 if v12_physics else 1
+    best_fallback = None
+    for _ in range(max_tries):
+        t = random_terrain(rng, nx, ny, nz * dz)
+        rho, unit_id, meta_b = random_bodies_v6(
+            rng, t, nz, dz, dx,
+            hard_prob=hard_prob, fault_prob=fault_prob, large_prob=large_prob,
+            scene_type=scene_type, return_meta=True,
+            v10_physics=(v10_physics or v12_physics),
+            v12_physics=v12_physics,
+        )
+        clr_map = _sample_clearance_map_v6(
+            rng, rho, t, dx, dz, ground_prob=ground_prob, max_airborne=max_airborne,
+            ground_clearance_range=ground_clearance_range,
+        )
+        st_name = meta_b.get("scene_type", "isolated") if isinstance(meta_b, dict) else "isolated"
+        if not v12_physics:
+            noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
+            return (rho, unit_id, t, clr_map, noise_frac, st_name) if return_meta else (rho, unit_id, t, clr_map, noise_frac)
+        rho_f, uid_f, ok = _enforce_physical_resolvability_v12(rho, unit_id, t, clr_map, dz, dx)
+        if ok:
+            noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
+            return (rho_f, uid_f, t, clr_map, noise_frac, st_name) if return_meta else (rho_f, uid_f, t, clr_map, noise_frac)
+        best_fallback = (rho, unit_id, t, clr_map, st_name)
+    rho, unit_id, t, clr_map, st_name = best_fallback
     noise_frac = np.float32(rng.uniform(*NOISE_FRAC))
-    return rho, unit_id, t, clr_map, noise_frac
+    return (rho, unit_id, t, clr_map, noise_frac, st_name) if return_meta else (rho, unit_id, t, clr_map, noise_frac)
 
 
 def compute_max_resolvable_clearance(rho, t_cells, dx, dz, scene_type="isolated",
@@ -1887,13 +1950,25 @@ class BodyTerrainDataset(Dataset):
                  seed=None, hard_prob=0.50, fault_prob=0.0, clearance_range=CLEARANCE,
                  aspect_ratios=None, v6_mode=False, large_prob=LARGE_BODY_PROB_V6,
                  ground_prob=GROUND_PROB_V6, max_airborne=CLEARANCE_AIRBORNE_V6[1],
-                 v10_physics: bool = False):
+                 v10_physics: bool = False, v12_physics: bool = False,
+                 v12_physics_prob: float | None = None,
+                 ground_clearance_range=(0.30, 2.0),
+                 return_prior: bool = False, prior_dropout: float = 0.35):
         self.n, self.seed, self.hard_prob = n_samples, seed, float(hard_prob)
+        self.return_prior = bool(return_prior)
+        self.prior_dropout = float(prior_dropout)
         self.fault_prob = float(fault_prob)
         self.clearance_range = tuple(clearance_range)
+        self.ground_clearance_range = (float(ground_clearance_range[0]), float(ground_clearance_range[1]))
         self.aspect_ratios = tuple(float(a) for a in aspect_ratios) if aspect_ratios else None
         self.v6_mode = bool(v6_mode)
-        self.v10_physics = bool(v10_physics)
+        self.v10_physics = bool(v10_physics or v12_physics)
+        self.v12_physics = bool(v12_physics)
+        self.v12_physics_prob = (
+            (1.0 if self.v12_physics else 0.0)
+            if v12_physics_prob is None
+            else max(0.0, min(1.0, float(v12_physics_prob)))
+        )
         self.large_prob = float(large_prob)
         self.ground_prob = float(ground_prob)
         self.max_airborne = float(max_airborne)
@@ -1949,12 +2024,34 @@ class BodyTerrainDataset(Dataset):
             aspect_idx = int(rng.integers(0, len(self.aspect_ratios)))
             dz_cur = dx * self.aspect_ratios[aspect_idx]
         if self.v6_mode:
-            rho, unit_id, t, clr_map, nf = sample_geometry_v6(
-                rng, nx, ny, nz, dx, dy, dz_cur,
-                hard_prob=cur_hard, fault_prob=cur_fault,
-                large_prob=cur_large, ground_prob=cur_ground,
-                max_airborne=cur_air_max, v10_physics=self.v10_physics,
+            use_v12_phys = bool(
+                self.v12_physics
+                and (self.v12_physics_prob >= 1.0 or rng.random() < self.v12_physics_prob)
             )
+            if self.return_prior:
+                from v14.priors import sample_training_prior_vec
+                rho, unit_id, t, clr_map, nf, st_name = sample_geometry_v6(
+                    rng, nx, ny, nz, dx, dy, dz_cur,
+                    hard_prob=cur_hard, fault_prob=cur_fault,
+                    large_prob=cur_large, ground_prob=cur_ground,
+                    max_airborne=cur_air_max, v10_physics=self.v10_physics,
+                    v12_physics=use_v12_phys,
+                    ground_clearance_range=self.ground_clearance_range,
+                    return_meta=True,
+                )
+                prior_vec = sample_training_prior_vec(
+                    rng, rho, scene_type=st_name, prior_dropout=self.prior_dropout,
+                )
+            else:
+                rho, unit_id, t, clr_map, nf = sample_geometry_v6(
+                    rng, nx, ny, nz, dx, dy, dz_cur,
+                    hard_prob=cur_hard, fault_prob=cur_fault,
+                    large_prob=cur_large, ground_prob=cur_ground,
+                    max_airborne=cur_air_max, v10_physics=self.v10_physics,
+                    v12_physics=use_v12_phys,
+                    ground_clearance_range=self.ground_clearance_range,
+                )
+                prior_vec = None
             noise_seed = int(rng.integers(0, 2**31 - 1))
             items = (
                 torch.from_numpy(rho)[None],
@@ -1965,6 +2062,7 @@ class BodyTerrainDataset(Dataset):
                 torch.tensor(noise_seed),
             )
         else:
+            prior_vec = None
             rho, t, c, nf = sample_geometry(
                 rng, nx, ny, nz, dx, dy, dz_cur,
                 hard_prob=cur_hard, fault_prob=cur_fault,
@@ -1974,7 +2072,9 @@ class BodyTerrainDataset(Dataset):
             items = (torch.from_numpy(rho)[None], torch.from_numpy(t), torch.tensor(c), torch.tensor(nf),
                      torch.tensor(noise_seed))
         if self.aspect_ratios is not None:
-            return items + (torch.tensor(aspect_idx, dtype=torch.long),)
+            items = items + (torch.tensor(aspect_idx, dtype=torch.long),)
+        if prior_vec is not None:
+            items = items + (torch.from_numpy(prior_vec),)
         return items
 
 
@@ -2290,10 +2390,13 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
                    exterior_mass_prob: float = 0.40,
                    pregrid_blur_prob: float = 0.20,
                    line_drift_prob: float = 0.30,
+                   flight_line_dropout: bool = True,
                    bouguer_err_prob: float = 0.0,
                    anisotropic_clutter: bool = False,
                    return_detrend_modes: bool = False,
-                   v10_physics: bool = False):
+                   v10_physics: bool = False,
+                   max_nuisance_rel_rms: float = 0.0,
+                   return_clean_aligned: bool = False):
     """Batched forward on ``op``'s device. Returns ``(obs_noisy, obs_clean, z_obs[, valid_mask][, detrend_modes])``.
 
     ``obs_clean`` is always the exact un-detrended gravity field of clean ``rho`` (for ``l_data``).
@@ -2322,21 +2425,26 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
         vox_n = torch.randn_like(rho)
 
     use_aniso = bool(anisotropic_clutter or v6_physics)
-    if body_vox_noise > 0.0 or bg_vox_scale > 0.0:
+    want_vox_noise = (body_vox_noise > 0.0 or bg_vox_scale > 0.0)
+    want_bouguer = bool(v6_physics and bouguer_err_prob > 0.0)
+    if want_vox_noise or want_bouguer:
         z_top = torch.arange(op.nz, device=rho.device, dtype=rho.dtype).view(1, 1, op.nz, 1, 1) * op.dz
-        below = (z_top >= t.unsqueeze(1).unsqueeze(2)).to(rho.dtype)
-        amp = rho.abs().amax(dim=(1, 2, 3, 4), keepdim=True).clamp_min(0.1)
-        sigma_vox = body_vox_noise * rho.abs() + bg_vox_scale * noise_frac.view(-1, 1, 1, 1, 1) * amp
-        vox_corr = torch.nn.functional.avg_pool3d(vox_n, kernel_size=3, stride=1, padding=1) * 3.0
-        if use_aniso:
-            vox_bed = torch.nn.functional.avg_pool3d(
-                vox_n, kernel_size=(1, 3, 3), stride=1, padding=(0, 1, 1)
-            ) * 2.4
-            vox_mix = 0.55 * vox_n + 0.25 * vox_corr + 0.20 * vox_bed
+        if want_vox_noise:
+            below = (z_top >= t.unsqueeze(1).unsqueeze(2)).to(rho.dtype)
+            amp = rho.abs().amax(dim=(1, 2, 3, 4), keepdim=True).clamp_min(0.1)
+            sigma_vox = body_vox_noise * rho.abs() + bg_vox_scale * noise_frac.view(-1, 1, 1, 1, 1) * amp
+            vox_corr = torch.nn.functional.avg_pool3d(vox_n, kernel_size=3, stride=1, padding=1) * 3.0
+            if use_aniso:
+                vox_bed = torch.nn.functional.avg_pool3d(
+                    vox_n, kernel_size=(1, 3, 3), stride=1, padding=(0, 1, 1)
+                ) * 2.4
+                vox_mix = 0.55 * vox_n + 0.25 * vox_corr + 0.20 * vox_bed
+            else:
+                vox_mix = 0.72 * vox_n + 0.28 * vox_corr
+            rho_vox = rho + sigma_vox * vox_mix * below
         else:
-            vox_mix = 0.72 * vox_n + 0.28 * vox_corr
-        rho_vox = rho + sigma_vox * vox_mix * below
-        if v6_physics and bouguer_err_prob > 0.0:
+            rho_vox = rho.clone()
+        if want_bouguer:
             _add_bouguer_topo_clutter(rho_vox, t, z_top, op.dz, bouguer_err_prob, rng_list, rng_np)
 
         try:
@@ -2429,14 +2537,19 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
     valid_mask = torch.ones((b, 1, nx, ny), device=rho.device, dtype=rho.dtype)
     did_dropout = [False] * b
     if dropout_prob > 0.0:
-        n_modes = 5 if v6_physics else 3
+        if flight_line_dropout:
+            allowed_modes = (0, 1, 2, 3, 4) if v6_physics else (0, 1, 2)
+        else:
+            # Ground-only surveys: exclude axis-aligned (1) & oblique (3) flight traverse stripes
+            allowed_modes = (0, 2, 4) if v6_physics else (0, 2)
+        n_modes = len(allowed_modes)
         for i in range(b):
             rng_i = rng_np if rng_list is None else rng_list[i]
             u_d = float(_rand_uniform(rng_i, 0.0, 1.0, (1,), rho.device, rho.dtype).item())
             if u_d >= dropout_prob:
                 continue
             vm = valid_mask[i, 0]
-            mode = int(math.floor(u_d / max(dropout_prob, 1e-6) * float(n_modes))) % n_modes
+            mode = allowed_modes[int(math.floor(u_d / max(dropout_prob, 1e-6) * float(n_modes))) % n_modes]
             if mode == 0:  # irregular cutout / survey corner/border missing patch
                 x0 = int(_rand_uniform(rng_i, 0, max(1, nx // 2), (1,), rho.device, rho.dtype).item())
                 y0 = int(_rand_uniform(rng_i, 0, max(1, ny // 2), (1,), rho.device, rho.dtype).item())
@@ -2466,6 +2579,7 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
         noisy = infill_missing_obs(noisy, valid_mask)
 
     detrend_modes = ["raw"] * b
+    exec_modes = ["raw"] * b
     if v6_physics:
         if pregrid_blur_prob > 0.0:
             grid_k = torch.arange(-2, 3, device=rho.device, dtype=rho.dtype)
@@ -2488,7 +2602,6 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
         mode_names = ("border_planar", "planar", "constant", "raw")
         xs_n = torch.linspace(-1.0, 1.0, nx, device=rho.device, dtype=rho.dtype)[:, None]
         ys_n = torch.linspace(-1.0, 1.0, ny, device=rho.device, dtype=rho.dtype)[None, :]
-        exec_modes = ["raw"] * b
         for i in range(b):
             rng_i = rng_np if rng_list is None else rng_list[i]
             u_m = float(_rand_uniform(rng_i, 0.0, 0.999999, (1,), rho.device, rho.dtype).item())
@@ -2513,6 +2626,40 @@ def simulate_batch(op: TerrainGravityOperator, rho, t, clearance, noise_frac, no
                     quad = (quad - quad.mean()) * float(peak[i].item())
                     noisy[i, 0].add_(quad)
         noisy = apply_mod3d_detrend(noisy, exec_modes)
+
+    clean_aligned = None
+    clean_vm = None
+    if float(max_nuisance_rel_rms) > 0.0 or return_clean_aligned:
+        clean_aligned = apply_mod3d_detrend(clean.clone(), exec_modes) if v6_physics else clean.clone()
+        if float(max_nuisance_rel_rms) > 0.0:
+            from v12.physics import cap_stacked_nuisance_rms
+            noisy = cap_stacked_nuisance_rms(noisy, clean_aligned, valid_mask, max_rel_rms=float(max_nuisance_rel_rms))
+        if return_clean_aligned:
+            # Avoid any valid_mask shortcut: mirror dropout mask on ~50% of dropped clean twins
+            # while keeping every valid station (clean_vm == 1) strictly noise-free.
+            clean_vm = torch.ones_like(valid_mask)
+            any_masked = False
+            for i in range(b):
+                if did_dropout[i]:
+                    rng_i = rng_np if rng_list is None else rng_list[i]
+                    if float(_rand_uniform(rng_i, 0.0, 1.0, (1,), rho.device, rho.dtype).item()) < 0.50:
+                        clean_vm[i] = valid_mask[i]
+                        any_masked = True
+            if any_masked:
+                # Infill only void holes on the clean signal, then apply exact same Mod3D detrending
+                clean_infilled = infill_missing_obs(clean.clone(), clean_vm)
+                clean_det_masked = apply_mod3d_detrend(clean_infilled, exec_modes) if v6_physics else clean_infilled
+                use_m = (clean_vm.amin(dim=(1, 2, 3), keepdim=True) < 0.5).to(clean_aligned.dtype)
+                clean_aligned = use_m * clean_det_masked + (1.0 - use_m) * clean_aligned
+
+    if return_clean_aligned:
+        if return_mask and return_detrend_modes:
+            return noisy, clean, z_obs, valid_mask, detrend_modes, clean_aligned, clean_vm
+        if return_mask:
+            return noisy, clean, z_obs, valid_mask, clean_aligned, clean_vm
+        if return_detrend_modes:
+            return noisy, clean, z_obs, detrend_modes, clean_aligned, clean_vm
+        return noisy, clean, z_obs, clean_aligned, clean_vm
 
     if return_mask and return_detrend_modes:
         return noisy, clean, z_obs, valid_mask, detrend_modes

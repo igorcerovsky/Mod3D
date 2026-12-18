@@ -133,9 +133,13 @@ def _grad3d(u):
     )
 
 
-def _charbonnier_rmse(num, den):
+def _charbonnier_rmse(num, den, sample_weight=None):
     """Zero-at-exact smooth relative L2 norm (avoids late-epoch squared-loss vanishing)."""
-    return (torch.sqrt(num / den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0).mean()
+    vals = (torch.sqrt(num / den.clamp_min(1e-12) + 1e-6) - 1e-3).clamp_min(0.0)
+    if sample_weight is None:
+        return vals.mean()
+    w = sample_weight.to(device=vals.device, dtype=vals.dtype)
+    return (vals * w).sum() / w.sum().clamp_min(1.0)
 
 
 class CompoundInversionLoss(nn.Module):
@@ -156,7 +160,8 @@ class CompoundInversionLoss(nn.Module):
                  lambda_nll=0.06, beta_nll=0.5, lambda_coarse=0.20, lambda_amp=0.08,
                  use_v6_losses=False, tversky_alpha=0.35, tversky_beta=0.65, lambda_rho_init=0.10,
                  lambda_tier=0.20, lambda_peak_amp=None, lambda_focus=None, lambda_coherence=None,
-                 lambda_keel=None, lambda_denoise=None, lambda_crps=0.0):
+                 lambda_keel=None, lambda_denoise=None, lambda_crps=0.0,
+                 ftg_forward_op=None, lambda_ftg_data=0.35, lambda_clean_cons=0.0):
         super().__init__()
         self.lambda_data, self.lambda_ms, self.lambda_cls = lambda_data, lambda_ms, lambda_cls
         self.body_boost, self.e_rel = body_boost, e_rel
@@ -177,6 +182,9 @@ class CompoundInversionLoss(nn.Module):
         self.lambda_denoise = None if lambda_denoise is None else float(lambda_denoise)
         self.lambda_crps = float(lambda_crps)
         self.forward_op = forward_op
+        self.ftg_forward_op = ftg_forward_op
+        self.lambda_ftg_data = float(lambda_ftg_data)
+        self.lambda_clean_cons = float(lambda_clean_cons)
         self.zhdanov = ZhdanovFocusingLoss()
         self._bp_cache = {}
         self._incompat_cache = {}
@@ -681,15 +689,27 @@ class CompoundInversionLoss(nn.Module):
 
     def _unit_and_instance_iou_loss_v6(self, pn, tn, fg_mask, d3, w_z, sub_mask,
                                        u_masks, u_d3, t_dil3, unit_id=None,
-                                       symmetric: bool = False, pre_unit_masks=None, pre_unit_d3=None):
-        """Unit_id-aware Tversky / symmetric Dice + smooth unit support IoU (fast contiguous bmm)."""
+                                       symmetric: bool = False, pre_unit_masks=None, pre_unit_d3=None,
+                                       extent_norm_v12: bool = False):
+        """Unit_id-aware Tversky / symmetric Dice + smooth unit support IoU (fast contiguous bmm).
+
+        When ``extent_norm_v12=True``, every geological unit ``u`` is normalized strictly by its
+        own voxel extent ``|T_u|`` (including a proportional share of far background FP) so a
+        10-voxel error on a 100-voxel body costs ~9x more than a 10-voxel error on a 1000-voxel
+        body, and large bodies produce cleanly normalized ``[0, 1]`` IoU regardless of volume.
+        """
         _, _, D, H, W = tn.shape
         kd = 9 if D >= 9 else (D if D % 2 == 1 else max(1, D - 1))
         kh = 9 if H >= 9 else (H if H % 2 == 1 else max(1, H - 1))
         kw = 9 if W >= 9 else (W if W % 2 == 1 else max(1, W - 1))
-        alpha, beta = (0.5, 0.5) if symmetric else (self.tversky_alpha, self.tversky_beta)
-        iso_alpha, iso_beta = (1.0, 1.0) if symmetric else (alpha, beta)
-        sig_slope = 8.0 if symmetric else 6.0
+        if extent_norm_v12:
+            alpha, beta = 0.42, 0.58  # gentle FN-aware Tversky for thin sheets / multi-aspect
+            iso_alpha, iso_beta = 1.0, 1.0  # exact Jaccard IoU (TP / (TP + FP + FN))
+            sig_slope = 8.0
+        else:
+            alpha, beta = (0.5, 0.5) if symmetric else (self.tversky_alpha, self.tversky_beta)
+            iso_alpha, iso_beta = (1.0, 1.0) if symmetric else (alpha, beta)
+            sig_slope = 8.0 if symmetric else 6.0
         with torch.no_grad():
             bg_ref = (
                 (tn.abs() * fg_mask).flatten(1).sum(1) / fg_mask.flatten(1).sum(1).clamp_min(1.0)
@@ -729,6 +749,9 @@ class CompoundInversionLoss(nn.Module):
                 grp_d3 = u_d3
             grp_zone = grp_d3 * (1.0 - (fg_mask - grp_masks)).clamp_min(0.0) * sub_mask
             present_u = (grp_masks.flatten(2).sum(2) > 0).to(pn.dtype)
+            if extent_norm_v12:
+                from v12.losses import augment_unit_zones_with_far_bg
+                grp_zone = augment_unit_zones_with_far_bg(grp_zone, d3, sub_mask, present_u)
             gm_w = (grp_masks * w_z).flatten(2)
             gz_w = (grp_zone * w_z).flatten(2)
 
@@ -771,40 +794,16 @@ class CompoundInversionLoss(nn.Module):
         u_tver = (1.0 - (u_tp + 1e-6) / (u_tp + alpha * u_fp + beta * u_fn + 1e-6)).clamp_min(0.0)
         u_iso = (1.0 - (iso_tp + 1e-6) / (iso_tp + iso_alpha * iso_fp + iso_beta * iso_fn + 1e-6)).clamp_min(0.0)
 
+        if extent_norm_v12:
+            from v12.losses import combine_extent_normalized_unit_iou
+            return combine_extent_normalized_unit_iou(u_tver, u_iso, present_u)
         u_comb = (0.5 * u_tver + 0.5 * u_iso) * present_u
         l_unit_iou = (u_comb.sum(1) / present_u.sum(1).clamp_min(1.0)).mean()
         return 0.45 * l_inst_tversky + 0.55 * l_unit_iou
 
-    def forward(self, m_pred, m_true, d_clean=None, z_obs=None, aux=None, unit_id=None,
-                pointwise_scale: float = 1.0, member_target_scale: float = 1.0,
-                max_unit_id: int | None = None, stats_as_tensors: bool = False):
-        force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
-        is_v11 = bool(aux is not None and aux.get("is_v11", False))
-        is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
-        is_v9 = bool(aux is not None and aux.get("is_v9", False))
-        is_v7 = bool(aux is not None and aux.get("is_v7", False))
-        is_v6 = False if (force_v3_loss or is_v9) else bool(
-            self.use_v6_losses
-            or unit_id is not None
-            or is_v7
-            or (aux is not None and (aux.get("is_v6", False) or "rho_init" in aux))
-        )
-        use_unit_id_v9_2 = bool(is_v9_2 and (not force_v3_loss))
-        m_pred = m_pred.float()
-        m_true = m_true.float()
-        if d_clean is not None:
-            d_clean = d_clean.float()
-        if z_obs is not None:
-            z_obs = z_obs.float()
+    @torch.no_grad()
+    def _compute_depth_weight(self, m_true, sub_mask, aux, z_obs, is_v6: bool):
         D = m_true.shape[2]
-        a = m_true.abs().amax(dim=(1, 2, 3, 4), keepdim=True).clamp_min(0.05)
-        pn, tn = m_pred / a, m_true / a
-        fg_mask = (m_true != 0).float()
-        sub_mask = aux.get("mask") if aux is not None else None
-        if sub_mask is None:
-            sub_mask = torch.ones_like(fg_mask)
-
-        # Depth weighting w_z: V6 uses geometric terrain+clearance depth <= 3.0; V1..V5 preserves exact baseline
         if is_v6:
             z_top = torch.arange(D, device=m_true.device, dtype=m_true.dtype).view(1, 1, D, 1, 1) / float(D)
             if aux is not None and "terr" in aux:
@@ -822,10 +821,130 @@ class CompoundInversionLoss(nn.Module):
                 clr_n = torch.zeros_like(terr_n)
             d_sub = (z_top - terr_n).clamp_min(0.0) / (1.0 - terr_n).clamp_min(0.25)
             clr_fac = 1.0 + 0.35 * (clr_n / (clr_n + 1.0))
-            w_z = (1.0 + max(self.depth_boost, 1.0) * d_sub * clr_fac).clamp(1.0, 3.0)
-        else:
-            z_rel = torch.linspace(0.0, 1.0, D, device=m_true.device, dtype=m_true.dtype).view(1, 1, D, 1, 1)
-            w_z = 1.0 + self.depth_boost * z_rel
+            return (1.0 + max(self.depth_boost, 1.0) * d_sub * clr_fac).clamp(1.0, 3.0)
+        z_rel = torch.linspace(0.0, 1.0, D, device=m_true.device, dtype=m_true.dtype).view(1, 1, D, 1, 1)
+        return 1.0 + self.depth_boost * z_rel
+
+    @torch.no_grad()
+    def _build_truth_geometry_cache(
+        self, tn, fg_mask, sub_mask, fg_w, unit_id,
+        is_v6: bool, use_unit_id_v9_2: bool, max_unit_id: int | None, want_edt: bool,
+    ) -> dict:
+        pos_mask = (tn > 0).float()
+        neg_mask = (tn < 0).float()
+        hi_neg = ((tn <= -0.5) & (tn < 0)).float()
+        lo_neg = ((tn > -0.5) & (tn < 0)).float()
+        hi_pos = (tn >= 0.5).float()
+        lo_pos = ((tn > 0) & (tn < 0.5)).float()
+        u_masks = torch.cat([hi_neg, lo_neg, hi_pos, lo_pos], dim=1)
+
+        # Fused multi-channel Chebyshev dilations: r=1 (all 8 channels), then chained +2 (r=3) and +4 (r=7)
+        m_stack = torch.cat([fg_mask, pos_mask, neg_mask, u_masks, tn.abs()], dim=1)
+        d1_all = _dilate3d(m_stack, 1)
+        d3_all = _dilate3d(d1_all, 2)
+        d7_sub = _dilate3d(d3_all[:, :3], 4)
+
+        d1, d3, d7 = d1_all[:, 0:1], d3_all[:, 0:1], d7_sub[:, 0:1]
+        d3_pos_m = d3_all[:, 1:2] * sub_mask
+        d3_neg_m = d3_all[:, 2:3] * sub_mask
+        pos_prox = d1_all[:, 1:2] + d3_all[:, 1:2] + d7_sub[:, 1:2]
+        neg_prox = d1_all[:, 2:3] + d3_all[:, 2:3] + d7_sub[:, 2:3]
+        band_d1 = (d1_all[:, 3:4], d1_all[:, 4:5], d1_all[:, 5:6], d1_all[:, 6:7])
+        band_d3 = d3_all[:, 3:7]
+        t_dil3 = d3_all[:, 7:8]
+
+        u_id_masks = u_id_d2 = u_id_d3 = None
+        u_fg_w = u_fg_den = u_zone_m = u_present = u_present_sum = None
+        if (is_v6 or use_unit_id_v9_2) and unit_id is not None:
+            uid_3d = unit_id[:, 0].long()
+            max_u = min(16, int(max_unit_id)) if max_unit_id is not None else min(16, int(uid_3d.amax().item()))
+            if max_u > 0:
+                u_id_masks = (
+                    F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:]
+                    .permute(0, 4, 1, 2, 3)
+                    .to(tn.dtype)
+                )
+                u_id_d2 = _dilate3d(u_id_masks, 2)
+                u_id_d3 = _dilate3d(u_id_d2, 1)
+                if use_unit_id_v9_2 and u_id_masks.shape[1] >= 2:
+                    u_present = (u_id_masks.flatten(2).sum(2) > 0).to(tn.dtype)
+                    u_present_sum = u_present.sum(dim=1).clamp_min(1.0)
+                    u_fg_w = (u_id_masks * fg_w).flatten(2)
+                    u_fg_den = u_fg_w.sum(dim=2).clamp_min(24.0)
+                    u_zone_m = (u_id_d3 * (1.0 - (fg_mask - u_id_masks)).clamp_min(0.0) * sub_mask).flatten(2)
+
+        gap_mask = _gap_saddle_mask(fg_mask, max_gap=3)
+        if use_unit_id_v9_2 and u_id_d2 is not None and u_id_d2.shape[1] >= 2:
+            multi_unit_gap = (u_id_d2.sum(dim=1, keepdim=True) >= 1.5).to(tn.dtype) * (1.0 - fg_mask)
+            gap_mask = torch.maximum(gap_mask, multi_unit_gap)
+        contact_vox = _internal_unit_contact_mask(tn, fg_mask, unit_id=unit_id)
+        edt_tgt = _interior_edt_proxy(fg_mask, steps=4, contact_mask=contact_vox) if want_edt else None
+        w_dist = (1.0 + 1.5 * (1.0 - fg_mask) + 1.5 * (1.0 - d1)
+                  + 2.0 * (1.0 - d3) + 4.0 * (1.0 - d7) + 6.0 * gap_mask)
+
+        only_pos = (neg_mask.amax(dim=(1, 2, 3, 4), keepdim=True) == 0).float()
+        only_neg = (pos_mask.amax(dim=(1, 2, 3, 4), keepdim=True) == 0).float()
+        pos_zone = (((pos_prox > neg_prox).float() + only_pos).clamp_max(1.0)) * (tn >= 0).float()
+        neg_zone = (((neg_prox > pos_prox).float() + only_neg).clamp_max(1.0)) * (tn <= 0).float()
+        return {
+            "pos_mask": pos_mask, "neg_mask": neg_mask,
+            "u_masks": u_masks, "d1": d1, "d3": d3, "d7": d7,
+            "d3_pos_m": d3_pos_m, "d3_neg_m": d3_neg_m,
+            "pos_prox": pos_prox, "neg_prox": neg_prox,
+            "band_d1": band_d1, "band_d3": band_d3, "t_dil3": t_dil3,
+            "u_id_masks": u_id_masks, "u_id_d2": u_id_d2, "u_id_d3": u_id_d3,
+            "u_fg_w": u_fg_w, "u_fg_den": u_fg_den, "u_zone_m": u_zone_m,
+            "u_present": u_present, "u_present_sum": u_present_sum,
+            "gap_mask": gap_mask, "contact_vox": contact_vox, "edt_tgt": edt_tgt,
+            "w_dist": w_dist, "pos_zone": pos_zone, "neg_zone": neg_zone,
+        }
+
+    @staticmethod
+    def _repeat_truth_cache(tc: dict, k: int) -> dict:
+        if k == 1:
+            return tc
+        out = {}
+        for key, val in tc.items():
+            if val is None:
+                out[key] = None
+            elif isinstance(val, tuple):
+                out[key] = tuple(t.repeat_interleave(k, dim=0) for t in val)
+            else:
+                out[key] = val.repeat_interleave(k, dim=0)
+        return out
+
+    def forward(self, m_pred, m_true, d_clean=None, z_obs=None, aux=None, unit_id=None,
+                pointwise_scale: float = 1.0, member_target_scale: float = 1.0,
+                max_unit_id: int | None = None, stats_as_tensors: bool = False,
+                ftg_clean=None, z_obs_ftg=None, _truth_cache: dict | None = None):
+        force_v3_loss = bool(aux is not None and aux.get("use_v3_loss", False))
+        is_v13 = bool(aux is not None and aux.get("is_v13", False))
+        is_v12 = bool(aux is not None and (aux.get("is_v12", False) or is_v13))
+        is_v11 = bool(aux is not None and (aux.get("is_v11", False) or is_v12))
+        is_v9_2 = bool(aux is not None and aux.get("is_v9_2", False))
+        is_v9 = bool(aux is not None and aux.get("is_v9", False))
+        is_v7 = bool(aux is not None and aux.get("is_v7", False))
+        is_v6 = False if (force_v3_loss or is_v9) else bool(
+            self.use_v6_losses
+            or unit_id is not None
+            or is_v7
+            or (aux is not None and (aux.get("is_v6", False) or "rho_init" in aux))
+        )
+        use_unit_id_v9_2 = bool(is_v9_2 and (not force_v3_loss))
+        m_pred = m_pred.float()
+        m_true = m_true.float()
+        if d_clean is not None:
+            d_clean = d_clean.float()
+        if z_obs is not None:
+            z_obs = z_obs.float()
+        a = m_true.abs().amax(dim=(1, 2, 3, 4), keepdim=True).clamp_min(0.05)
+        pn, tn = m_pred / a, m_true / a
+        fg_mask = (m_true != 0).float()
+        sub_mask = aux.get("mask") if aux is not None else None
+        if sub_mask is None:
+            sub_mask = torch.ones_like(fg_mask)
+
+        w_z = self._compute_depth_weight(m_true, sub_mask, aux, z_obs, is_v6)
 
         # Per-voxel local contrast normalisation (symmetric core accuracy + mild spiky-overshoot guard)
         t_loc = tn.abs().clamp_min(0.05)
@@ -836,70 +955,27 @@ class CompoundInversionLoss(nn.Module):
         err = (e_loc + 0.35 * e_loc ** 2) if is_v6 else (e_loc + 0.35 * e_loc ** 2 + 0.20 * overshoot)
         l_fg = ((err * fg_w).flatten(1).sum(1) / fg_cnt).mean()
 
-        with torch.no_grad():
-            pos_mask = (tn > 0).float()
-            neg_mask = (tn < 0).float()
-            hi_neg = ((tn <= -0.5) & (tn < 0)).float()
-            lo_neg = ((tn > -0.5) & (tn < 0)).float()
-            hi_pos = (tn >= 0.5).float()
-            lo_pos = ((tn > 0) & (tn < 0.5)).float()
-            u_masks = torch.cat([hi_neg, lo_neg, hi_pos, lo_pos], dim=1)
-
-            # Fused multi-channel Chebyshev dilations: r=1 (all 8 channels), then chained +2 (r=3) and +4 (r=7)
-            m_stack = torch.cat([fg_mask, pos_mask, neg_mask, u_masks, tn.abs()], dim=1)
-            d1_all = _dilate3d(m_stack, 1)
-            d3_all = _dilate3d(d1_all, 2)
-            d7_sub = _dilate3d(d3_all[:, :3], 4)
-
-            d1, d3, d7 = d1_all[:, 0:1], d3_all[:, 0:1], d7_sub[:, 0:1]
-            d3_pos_m = d3_all[:, 1:2] * sub_mask
-            d3_neg_m = d3_all[:, 2:3] * sub_mask
-            pos_prox = d1_all[:, 1:2] + d3_all[:, 1:2] + d7_sub[:, 1:2]
-            neg_prox = d1_all[:, 2:3] + d3_all[:, 2:3] + d7_sub[:, 2:3]
-            band_d1 = (d1_all[:, 3:4], d1_all[:, 4:5], d1_all[:, 5:6], d1_all[:, 6:7])
-            band_d3 = d3_all[:, 3:7]
-            t_dil3 = d3_all[:, 7:8]
-
-            u_id_masks = None
-            u_id_d2 = None
-            u_id_d3 = None
-            u_fg_w = None
-            u_fg_den = None
-            u_zone_m = None
-            u_present = None
-            u_present_sum = None
-            if (is_v6 or use_unit_id_v9_2) and unit_id is not None:
-                uid_3d = unit_id[:, 0].long()
-                max_u = min(16, int(max_unit_id)) if max_unit_id is not None else min(16, int(uid_3d.amax().item()))
-                if max_u > 0:
-                    u_id_masks = (
-                        F.one_hot(uid_3d.clamp(0, max_u), num_classes=max_u + 1)[..., 1:]
-                        .permute(0, 4, 1, 2, 3)
-                        .to(pn.dtype)
-                    )
-                    u_id_d2 = _dilate3d(u_id_masks, 2)
-                    u_id_d3 = _dilate3d(u_id_d2, 1)
-                    if use_unit_id_v9_2 and u_id_masks.shape[1] >= 2:
-                        u_present = (u_id_masks.flatten(2).sum(2) > 0).to(pn.dtype)
-                        u_present_sum = u_present.sum(dim=1).clamp_min(1.0)
-                        u_fg_w = (u_id_masks * fg_w).flatten(2)
-                        u_fg_den = u_fg_w.sum(dim=2).clamp_min(24.0)
-                        u_zone_m = (u_id_d3 * (1.0 - (fg_mask - u_id_masks)).clamp_min(0.0) * sub_mask).flatten(2)
-
-            gap_mask = _gap_saddle_mask(fg_mask, max_gap=3)
-            if use_unit_id_v9_2 and u_id_d2 is not None and u_id_d2.shape[1] >= 2:
-                multi_unit_gap = (u_id_d2.sum(dim=1, keepdim=True) >= 1.5).to(pn.dtype) * (1.0 - fg_mask)
-                gap_mask = torch.maximum(gap_mask, multi_unit_gap)
-            contact_vox = _internal_unit_contact_mask(tn, fg_mask, unit_id=unit_id)
-            edt_tgt = (_interior_edt_proxy(fg_mask, steps=4, contact_mask=contact_vox)
-                       if (aux is not None and "edt" in aux) else None)
-            w_dist = (1.0 + 1.5 * (1.0 - fg_mask) + 1.5 * (1.0 - d1)
-                      + 2.0 * (1.0 - d3) + 4.0 * (1.0 - d7) + 6.0 * gap_mask)
-
-            only_pos = (neg_mask.amax(dim=(1, 2, 3, 4), keepdim=True) == 0).float()
-            only_neg = (pos_mask.amax(dim=(1, 2, 3, 4), keepdim=True) == 0).float()
-            pos_zone = (((pos_prox > neg_prox).float() + only_pos).clamp_max(1.0)) * (tn >= 0).float()
-            neg_zone = (((neg_prox > pos_prox).float() + only_neg).clamp_max(1.0)) * (tn <= 0).float()
+        if _truth_cache is None:
+            tc = self._build_truth_geometry_cache(
+                tn, fg_mask, sub_mask, fg_w, unit_id,
+                is_v6, use_unit_id_v9_2, max_unit_id,
+                want_edt=(aux is not None and "edt" in aux),
+            )
+        else:
+            tc = _truth_cache
+        pos_mask, neg_mask = tc["pos_mask"], tc["neg_mask"]
+        u_masks = tc["u_masks"]
+        hi_neg, lo_neg, hi_pos, lo_pos = u_masks[:, 0:1], u_masks[:, 1:2], u_masks[:, 2:3], u_masks[:, 3:4]
+        d1, d3, d7 = tc["d1"], tc["d3"], tc["d7"]
+        d3_pos_m, d3_neg_m = tc["d3_pos_m"], tc["d3_neg_m"]
+        pos_prox, neg_prox = tc["pos_prox"], tc["neg_prox"]
+        band_d1, band_d3, t_dil3 = tc["band_d1"], tc["band_d3"], tc["t_dil3"]
+        u_id_masks, u_id_d2, u_id_d3 = tc["u_id_masks"], tc["u_id_d2"], tc["u_id_d3"]
+        u_fg_w, u_fg_den, u_zone_m = tc["u_fg_w"], tc["u_fg_den"], tc["u_zone_m"]
+        u_present, u_present_sum = tc["u_present"], tc["u_present_sum"]
+        gap_mask, contact_vox = tc["gap_mask"], tc["contact_vox"]
+        edt_tgt = tc["edt_tgt"] if (aux is not None and "edt" in aux) else None
+        w_dist, pos_zone, neg_zone = tc["w_dist"], tc["pos_zone"], tc["neg_zone"]
 
         opp_mag = F.relu(-pn) * pos_zone + F.relu(pn) * neg_zone
         opp_prox_w = 1.0 + pos_prox * pos_zone + neg_prox * neg_zone
@@ -933,12 +1009,13 @@ class CompoundInversionLoss(nn.Module):
                 pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, band_d3, t_dil3,
                 unit_id=unit_id, symmetric=use_unit_id_v9_2,
                 pre_unit_masks=u_id_masks, pre_unit_d3=u_id_d3,
+                extent_norm_v12=is_v12,
             )
         else:
             l_unit_inst_iou = self._unit_and_instance_iou_loss(
                 pn, tn, fg_mask, d3, w_z, sub_mask, u_masks, band_d3, t_dil3
             )
-        l_iou_comb = 0.45 * l_dice + 0.55 * l_unit_inst_iou
+        l_iou_comb = (0.20 * l_dice + 0.80 * l_unit_inst_iou) if is_v12 else (0.45 * l_dice + 0.55 * l_unit_inst_iou)
 
         # Fixed-denominator 3D face-jump loss + local-contrast contact sharpness + interior body flatness
         dp, dt = _grad3d(pn), _grad3d(tn)
@@ -1062,12 +1139,23 @@ class CompoundInversionLoss(nn.Module):
             mgs_t = self.zhdanov.minimum_gradient_support(tn, self.e_rel)
             l_mgs = self.lambda_ms * (mgs_p - mgs_t).abs()
 
-        eff_lambda_amp = max(float(self.lambda_amp), 0.20) if is_v6 and self.lambda_amp > 0 else float(self.lambda_amp)
+        eff_lambda_amp = (
+            max(float(self.lambda_amp), 0.32 if is_v12 else 0.20)
+            if is_v6 and self.lambda_amp > 0
+            else float(self.lambda_amp)
+        )
         pw_s = float(pointwise_scale)
         mt_s = float(member_target_scale)
-        l_sup = (mt_s * (0.23 * (pw_s * (l_fg + l_rel_l1) + l_iou_comb + l_grad) + 0.12 * l_band
-                         + eff_lambda_amp * l_amp_cons)
-                 + l_halo + l_mgs)
+        if is_v12:
+            from v12.losses import combine_v12_supervision_loss
+            l_sup = combine_v12_supervision_loss(
+                l_fg, l_rel_l1, l_iou_comb, l_grad, l_band, l_amp_cons,
+                l_halo, l_mgs, eff_lambda_amp, pw_s, mt_s,
+            )
+        else:
+            l_sup = (mt_s * (0.23 * (pw_s * (l_fg + l_rel_l1) + l_iou_comb + l_grad) + 0.12 * l_band
+                             + eff_lambda_amp * l_amp_cons)
+                     + l_halo + l_mgs)
 
         l_cls = torch.zeros((), device=m_pred.device)
         if aux is not None and "logits" in aux and self.lambda_cls > 0:
@@ -1292,8 +1380,11 @@ class CompoundInversionLoss(nn.Module):
                 contact_vox=contact_vox, unit_id=unit_id, is_v6=is_v6, pre_unit_masks=u_id_masks,
             )
 
-        # v9.2/v11: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
-        eff_lambda_keel = ((0.07 if is_v11 else 0.12) if is_v9_2 else 0.0) if self.lambda_keel is None else self.lambda_keel
+        # v9.2/v11/v12: lightweight sign-separated & per-unit_id gentle-asymmetric centroid + deep-keel loss
+        eff_lambda_keel = (
+            ((0.10 if is_v12 else (0.07 if is_v11 else 0.12)) if is_v9_2 else 0.0)
+            if self.lambda_keel is None else self.lambda_keel
+        )
         l_keel = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
         if eff_lambda_keel > 0.0:
             l_keel = self._compute_keel_centroid_loss(
@@ -1304,45 +1395,60 @@ class CompoundInversionLoss(nn.Module):
         # v9.2/v11: affine-detrend-invariant noise-free dual 2D denoiser supervision (+ affine-nullspace anchor on d_nuis)
         eff_lambda_denoise = (0.18 if is_v9_2 else 0.0) if self.lambda_denoise is None else self.lambda_denoise
         l_denoise = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
+        has_d64 = aux is not None and aux.get("d_nuis_64") is not None
+        has_dmid = aux is not None and aux.get("d_nuis_mid") is not None and aux.get("gn_mid_eff") is not None
+        has_din = aux is not None and is_v11 and aux.get("d_nuis_in") is not None
         if (
             eff_lambda_denoise > 0.0
             and aux is not None
-            and "d_nuis_64" in aux
             and "gn_eff" in aux
             and d_clean is not None
+            and (has_d64 or has_dmid or has_din)
         ):
             s_scale = aux["s_scale"].float().clamp_min(1e-6)
             w_bp = aux["w_bp"].float()
             vm = aux["valid_mask"].float()
+            den_w = (vm.mean(dim=(1, 2, 3)) > 0.05).float() if is_v13 else None
             d_clean_n = d_clean / s_scale
             d_clean_eff = ((1.0 - w_bp) * d_clean_n + w_bp * self._border_project_2d(d_clean_n)) * vm
-            d_nuis_64 = aux["d_nuis_64"].float()
-            denoised_64 = aux["gn_eff"].float() - d_nuis_64
-            xy_64 = self._get_xy_flat(d_clean_eff.shape[-2], d_clean_eff.shape[-1], m_pred.device, d_clean_eff.dtype)
-            dt_64 = self._remove_affine_trend(
-                torch.cat([denoised_64 - d_clean_eff, d_clean_eff, d_nuis_64], dim=1), vm, xy=xy_64,
-            )
-            err_64, d_clean_dt, dn64_dt = dt_64[:, 0:1], dt_64[:, 1:2], dt_64[:, 2:3]
-            l_d64 = _charbonnier_rmse(
-                (err_64 ** 2).flatten(1).sum(1),
-                (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
-            )
-            dx_e = err_64[:, :, 1:, :] - err_64[:, :, :-1, :]
-            dy_e = err_64[:, :, :, 1:] - err_64[:, :, :, :-1]
-            dx_c = d_clean_dt[:, :, 1:, :] - d_clean_dt[:, :, :-1, :]
-            dy_c = d_clean_dt[:, :, :, 1:] - d_clean_dt[:, :, :, :-1]
-            l_g64 = _charbonnier_rmse(
-                (dx_e ** 2).flatten(1).sum(1) + (dy_e ** 2).flatten(1).sum(1),
-                (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
-            )
-            dn64_plane = (d_nuis_64 - dn64_dt) * vm
-            l_plane64 = _charbonnier_rmse(
-                (dn64_plane ** 2).flatten(1).sum(1),
-                vm.flatten(1).sum(1).clamp_min(1.0),
-            )
-            l_denoise = 0.65 * l_d64 + 0.35 * l_g64 + 0.30 * l_plane64
+            xy_64 = None
+            d_clean_dt = dx_c = dy_c = None
+            if has_d64:
+                d_nuis_64 = aux["d_nuis_64"].float()
+                denoised_64 = aux["gn_eff"].float() - d_nuis_64
+                xy_64 = self._get_xy_flat(d_clean_eff.shape[-2], d_clean_eff.shape[-1], m_pred.device, d_clean_eff.dtype)
+                dt_64 = self._remove_affine_trend(
+                    torch.cat([denoised_64 - d_clean_eff, d_clean_eff, d_nuis_64], dim=1), vm, xy=xy_64,
+                )
+                err_64, d_clean_dt, dn64_dt = dt_64[:, 0:1], dt_64[:, 1:2], dt_64[:, 2:3]
+                l_d64 = _charbonnier_rmse(
+                    (err_64 ** 2).flatten(1).sum(1),
+                    (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                    sample_weight=den_w,
+                )
+                dx_e = err_64[:, :, 1:, :] - err_64[:, :, :-1, :]
+                dy_e = err_64[:, :, :, 1:] - err_64[:, :, :, :-1]
+                dx_c = d_clean_dt[:, :, 1:, :] - d_clean_dt[:, :, :-1, :]
+                dy_c = d_clean_dt[:, :, :, 1:] - d_clean_dt[:, :, :, :-1]
+                l_g64 = _charbonnier_rmse(
+                    (dx_e ** 2).flatten(1).sum(1) + (dy_e ** 2).flatten(1).sum(1),
+                    (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
+                    sample_weight=den_w,
+                )
+                dn64_plane = (d_nuis_64 - dn64_dt) * vm
+                l_plane64 = _charbonnier_rmse(
+                    (dn64_plane ** 2).flatten(1).sum(1),
+                    vm.flatten(1).sum(1).clamp_min(1.0),
+                    sample_weight=den_w,
+                )
+                l_denoise = 0.65 * l_d64 + 0.35 * l_g64 + 0.30 * l_plane64
+            elif has_din:
+                xy_64 = self._get_xy_flat(d_clean_eff.shape[-2], d_clean_eff.shape[-1], m_pred.device, d_clean_eff.dtype)
+                d_clean_dt = self._remove_affine_trend(d_clean_eff, vm, xy=xy_64)
+                dx_c = d_clean_dt[:, :, 1:, :] - d_clean_dt[:, :, :-1, :]
+                dy_c = d_clean_dt[:, :, :, 1:] - d_clean_dt[:, :, :, :-1]
 
-            if "d_nuis_mid" in aux and "gn_mid_eff" in aux:
+            if has_dmid:
                 vm_m = aux["valid_mid"].float()
                 d_mid_n = F.avg_pool2d(d_clean_n, 2)
                 d_mid_eff = ((1.0 - w_bp) * d_mid_n + w_bp * self._border_project_2d(d_mid_n)) * vm_m
@@ -1356,15 +1462,18 @@ class CompoundInversionLoss(nn.Module):
                 l_dm = _charbonnier_rmse(
                     (err_mid ** 2).flatten(1).sum(1),
                     (d_mid_dt ** 2).flatten(1).sum(1) + 1e-6,
+                    sample_weight=den_w,
                 )
                 dnm_plane = (d_nuis_mid - dnm_dt) * vm_m
                 l_planem = _charbonnier_rmse(
                     (dnm_plane ** 2).flatten(1).sum(1),
                     vm_m.flatten(1).sum(1).clamp_min(1.0),
+                    sample_weight=den_w,
                 )
-                l_denoise = 0.75 * l_denoise + 0.25 * (l_dm + 0.30 * l_planem)
+                l_mid_term = l_dm + 0.30 * l_planem
+                l_denoise = (0.75 * l_denoise + 0.25 * l_mid_term) if has_d64 else l_mid_term
 
-            if is_v11 and "d_nuis_in" in aux and aux["d_nuis_in"] is not None:
+            if has_din:
                 d_nuis_in = aux["d_nuis_in"].float()
                 denoised_in = aux["gn_eff"].float() - d_nuis_in
                 dt_in = self._remove_affine_trend(
@@ -1376,11 +1485,13 @@ class CompoundInversionLoss(nn.Module):
                 l_gin = _charbonnier_rmse(
                     (dx_in ** 2).flatten(1).sum(1) + (dy_in ** 2).flatten(1).sum(1),
                     (dx_c ** 2).flatten(1).sum(1) + (dy_c ** 2).flatten(1).sum(1) + 1e-6,
+                    sample_weight=den_w,
                 )
                 dnin_plane = (d_nuis_in - dnin_dt) * vm
                 l_planein = _charbonnier_rmse(
                     (dnin_plane ** 2).flatten(1).sum(1),
                     vm.flatten(1).sum(1).clamp_min(1.0),
+                    sample_weight=den_w,
                 )
                 if bool(aux.get("is_v11_1", False)):
                     # v11.1 decoupled HF/clutter supervision: supervise pre_denoiser strictly on
@@ -1391,20 +1502,42 @@ class CompoundInversionLoss(nn.Module):
                     l_din_hf = _charbonnier_rmse(
                         (err_in_hf ** 2).flatten(1).sum(1),
                         (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                        sample_weight=den_w,
                     )
                     l_lowk_in = _charbonnier_rmse(
                         (dnin_lp ** 2).flatten(1).sum(1),
                         (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                        sample_weight=den_w,
                     )
-                    l_denoise = 0.70 * l_denoise + 0.30 * (
-                        0.55 * l_din_hf + 0.45 * l_gin + 0.25 * l_lowk_in + 0.30 * l_planein
-                    )
+                    l_in_term = 0.55 * l_din_hf + 0.45 * l_gin + 0.25 * l_lowk_in + 0.30 * l_planein
                 else:
                     l_din = _charbonnier_rmse(
                         (err_in ** 2).flatten(1).sum(1),
                         (d_clean_dt ** 2).flatten(1).sum(1) + 1e-6,
+                        sample_weight=den_w,
                     )
-                    l_denoise = 0.70 * l_denoise + 0.30 * (0.65 * l_din + 0.35 * l_gin + 0.30 * l_planein)
+                    l_in_term = 0.65 * l_din + 0.35 * l_gin + 0.30 * l_planein
+                if has_d64:
+                    l_denoise = 0.70 * l_denoise + 0.30 * l_in_term
+                elif has_dmid:
+                    l_denoise = 0.40 * l_denoise + 0.60 * l_in_term
+                else:
+                    l_denoise = l_in_term
+
+        l_ftg_data = torch.zeros((), device=m_pred.device, dtype=m_pred.dtype)
+        if (
+            is_v13
+            and self.ftg_forward_op is not None
+            and ftg_clean is not None
+            and z_obs_ftg is not None
+            and self.lambda_ftg_data > 0.0
+        ):
+            from v13.losses import compute_v13_ftg_data_loss
+            l_ftg_data = compute_v13_ftg_data_loss(
+                m_pred, m_true, ftg_clean, z_obs_ftg,
+                None if aux is None else aux.get("valid_ftg"),
+                self.ftg_forward_op, level_stride=2,
+            )
 
         w_sup = l_sup
         w_cls = mt_s * self.lambda_cls * l_cls
@@ -1417,13 +1550,14 @@ class CompoundInversionLoss(nn.Module):
         w_rho_init = mt_s * self.lambda_rho_init * l_rho_init
         w_nll = eff_lambda_nll * l_nll
         w_data = self.lambda_data * l_data
+        w_ftg_data = self.lambda_ftg_data * l_ftg_data
         w_peak_amp = mt_s * eff_lambda_peak * l_peak_amp
         w_focus = eff_lambda_focus * l_focus
         w_iter_data = l_iter_data
 
         total = (w_sup + w_cls + w_coherence + w_keel + w_denoise + w_edt
                  + w_coarse + w_tier + w_rho_init
-                 + w_nll + w_data + w_peak_amp + w_focus
+                 + w_nll + w_data + w_ftg_data + w_peak_amp + w_focus
                  + w_iter_data)
         stat_tensors = {
             "loss_total": total.detach(),
@@ -1464,6 +1598,9 @@ class CompoundInversionLoss(nn.Module):
         if eff_lambda_denoise > 0.0 or is_v9_2:
             stat_tensors["loss_denoise"] = l_denoise.detach()
             stat_tensors["wloss_denoise"] = w_denoise.detach()
+        if is_v13:
+            stat_tensors["loss_ftg_data"] = l_ftg_data.detach()
+            stat_tensors["wloss_ftg_data"] = w_ftg_data.detach()
         if stats_as_tensors:
             return total, stat_tensors
         # Single batched GPU->CPU transfer (1 sync instead of 34 separate .item() stalls)
@@ -1546,6 +1683,91 @@ class CompoundInversionLoss(nn.Module):
             ens_spread_fg = ((std_vox * w_act).flatten(1).sum(1) / w_act.flatten(1).sum(1).clamp_min(1.0)).mean()
         return l_crps, ens_spread_fg
 
+    @staticmethod
+    def compute_clean_twin_consistency(
+        pred_student: torch.Tensor,
+        pred_teacher: torch.Tensor,
+        m_true: torch.Tensor,
+        sub_mask: torch.Tensor | None = None,
+        logits_student: torch.Tensor | None = None,
+        logits_teacher: torch.Tensor | None = None,
+        probs_student: torch.Tensor | None = None,
+        probs_teacher: torch.Tensor | None = None,
+        t2_student: torch.Tensor | None = None,
+        t2_teacher: torch.Tensor | None = None,
+        kl_temp: float = 2.0,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Stop-gradient clean-teacher -> noisy-student self-distillation (LUPI consistency).
+
+        Aligns the noisy student's 3D density, lithology distribution, and 2D encoder bottleneck
+        tokens ``enc_t2`` to the stop-gradient clean twin of the exact same geology, isolating
+        noise/Bouguer/void degradation from the irreducible potential-field nullspace.
+
+        Zero at exact match. Strictly detaches every teacher tensor so gradients flow only into
+        the noisy student pathway.
+        """
+        ps = pred_student.float()
+        pt = pred_teacher.detach().float()
+        yt = m_true.detach().float()
+        mask = torch.ones_like(ps) if sub_mask is None else sub_mask.detach().to(device=ps.device, dtype=ps.dtype)
+
+        with torch.no_grad():
+            a = torch.maximum(
+                yt.abs().amax(dim=(1, 2, 3, 4), keepdim=True),
+                pt.abs().amax(dim=(1, 2, 3, 4), keepdim=True),
+            ).clamp_min(0.05)
+            u_act = (
+                ((yt != 0) | (pt.abs() > 0.05 * a) | (ps.detach().abs() > 0.05 * a)).to(ps.dtype)
+                * mask
+            )
+            u_den = u_act.flatten(1).sum(1).clamp_min(16.0)
+            mass_den = (0.5 * (pt.abs() + yt.abs()) * mask).flatten(1).sum(1).clamp_min(
+                a.flatten(1).squeeze(1) * 16.0
+            )
+
+        diff = (ps - pt).abs()
+        l_rho_act = ((diff / a) * u_act).flatten(1).sum(1) / u_den
+        l_rho_glob = (diff * mask).flatten(1).sum(1) / mass_den
+        l_rho = 0.55 * l_rho_act.mean() + 0.45 * l_rho_glob.mean()
+
+        has_kl = False
+        l_kl = torch.zeros((), device=ps.device, dtype=ps.dtype)
+        if logits_student is not None and logits_teacher is not None:
+            inv_t = 1.0 / max(float(kl_temp), 1e-3)
+            lt = logits_teacher.detach().float() * inv_t
+            ls = logits_student.float() * inv_t
+            p_t = F.softmax(lt, dim=1)
+            kl_vox = (
+                p_t * (F.log_softmax(lt, dim=1) - F.log_softmax(ls, dim=1))
+            ).sum(dim=1, keepdim=True).clamp_min(0.0)
+            l_kl = ((kl_vox * u_act).flatten(1).sum(1) / u_den).mean()
+            has_kl = True
+        elif probs_student is not None and probs_teacher is not None:
+            p_t = probs_teacher.detach().float().clamp_min(1e-4)
+            p_s = probs_student.float().clamp_min(1e-4)
+            kl_vox = (p_t * (p_t.log() - p_s.log())).sum(dim=1, keepdim=True).clamp_min(0.0)
+            l_kl = ((kl_vox * u_act).flatten(1).sum(1) / u_den).mean()
+            has_kl = True
+
+        has_feat = False
+        l_feat = torch.zeros((), device=ps.device, dtype=ps.dtype)
+        if t2_student is not None and t2_teacher is not None:
+            c_dim = (int(t2_student.shape[-1]),)
+            t2_s_n = F.layer_norm(t2_student.float(), c_dim)
+            t2_t_n = F.layer_norm(t2_teacher.detach().float(), c_dim)
+            l_feat = F.smooth_l1_loss(t2_s_n, t2_t_n, beta=1.0)
+            has_feat = True
+
+        if has_kl and has_feat:
+            l_cons = 0.50 * l_rho + 0.25 * l_kl + 0.25 * l_feat
+        elif has_kl:
+            l_cons = 0.65 * l_rho + 0.35 * l_kl
+        elif has_feat:
+            l_cons = 0.70 * l_rho + 0.30 * l_feat
+        else:
+            l_cons = l_rho
+        return l_cons, {"rho": l_rho.detach(), "kl": l_kl.detach(), "feat": l_feat.detach()}
+
     def forward_fgn_ensemble(
         self,
         preds_k,
@@ -1560,6 +1782,8 @@ class CompoundInversionLoss(nn.Module):
         mean_anchor_weight: float = 0.55,
         max_unit_id: int | None = None,
         stats_as_tensors: bool = False,
+        ftg_clean=None,
+        z_obs_ftg=None,
     ):
         """Phase-2 FGN posterior ensemble loss preventing single-truth posterior collapse.
 
@@ -1584,28 +1808,10 @@ class CompoundInversionLoss(nn.Module):
         d_rep = None if d_clean is None else d_clean.repeat_interleave(k, dim=0)
         z_rep = None if z_obs is None else z_obs.repeat_interleave(k, dim=0)
         u_rep = None if unit_id is None else unit_id.repeat_interleave(k, dim=0)
+        ftg_rep = None if ftg_clean is None else ftg_clean.repeat_interleave(k, dim=0)
+        z_ftg_rep = None if z_obs_ftg is None else z_obs_ftg.repeat_interleave(k, dim=0)
 
-        orig_asp = getattr(self.forward_op, "aspect_indices", None) if self.forward_op is not None else None
-        if orig_asp is not None and len(orig_asp) == b:
-            if isinstance(orig_asp, (list, tuple)):
-                self.forward_op.aspect_indices = [v for v in orig_asp for _ in range(k)]
-            else:
-                self.forward_op.aspect_indices = orig_asp.repeat_interleave(k, dim=0)
-        try:
-            base_loss, stats = self.forward(
-                pred_flat, y_rep, d_clean=d_rep, z_obs=z_rep, aux=aux_k, unit_id=u_rep,
-                pointwise_scale=(pointwise_scale if use_crps else 1.0),
-                member_target_scale=(member_target_scale if use_crps else 1.0),
-                max_unit_id=max_unit_id,
-                stats_as_tensors=stats_as_tensors,
-            )
-        finally:
-            if orig_asp is not None and self.forward_op is not None:
-                self.forward_op.aspect_indices = orig_asp
-
-        if not use_crps:
-            return base_loss, stats
-
+        # Precompute ground-truth 3D masks & dilations ONCE on (B, ...) instead of 5x across K draws + pred_mean
         sub_mask = None
         occ_k = None
         if aux_k is not None:
@@ -1613,6 +1819,70 @@ class CompoundInversionLoss(nn.Module):
                 sub_mask = aux_k["mask"][::k]
             if "occ" in aux_k and aux_k["occ"] is not None:
                 occ_k = aux_k["occ"].reshape(b, k, *aux_k["occ"].shape[1:]).permute(1, 0, 2, 3, 4, 5).contiguous()
+
+        force_v3_ens = bool(aux_k is not None and aux_k.get("use_v3_loss", False))
+        is_v9_ens = bool(aux_k is not None and aux_k.get("is_v9", False))
+        is_v9_2_ens = bool(aux_k is not None and aux_k.get("is_v9_2", False))
+        is_v7_ens = bool(aux_k is not None and aux_k.get("is_v7", False))
+        is_v6_ens = False if (force_v3_ens or is_v9_ens) else bool(
+            self.use_v6_losses
+            or unit_id is not None
+            or is_v7_ens
+            or (aux_k is not None and (aux_k.get("is_v6", False) or "rho_init" in aux_k))
+        )
+        use_uid_v9_2_ens = bool(is_v9_2_ens and (not force_v3_ens))
+        m_true_f = m_true.float()
+        fg_m_1 = (m_true_f != 0).float()
+        sub_m_1 = torch.ones_like(fg_m_1) if sub_mask is None else sub_mask
+        a_1 = m_true_f.abs().amax(dim=(1, 2, 3, 4), keepdim=True).clamp_min(0.05)
+        tn_1 = m_true_f / a_1
+        aux_1 = None
+        if is_v6_ens and aux_k is not None:
+            aux_1 = {
+                ak: (av[::k] if isinstance(av, torch.Tensor) and av.shape[0] == b * k else av)
+                for ak, av in aux_k.items()
+                if ak in ("terr", "clr", "mask")
+            }
+        w_z_1 = self._compute_depth_weight(
+            m_true_f, sub_m_1, aux_1, None if z_obs is None else z_obs.float(), is_v6_ens,
+        )
+        t_cache_1 = self._build_truth_geometry_cache(
+            tn_1, fg_m_1, sub_m_1, fg_m_1 * w_z_1, unit_id,
+            is_v6_ens, use_uid_v9_2_ens, max_unit_id,
+            want_edt=(aux_k is not None and "edt" in aux_k),
+        )
+        t_cache_k = self._repeat_truth_cache(t_cache_1, k)
+
+        orig_asp = getattr(self.forward_op, "aspect_indices", None) if self.forward_op is not None else None
+        orig_ftg_asp = getattr(self.ftg_forward_op, "aspect_indices", None) if self.ftg_forward_op is not None else None
+        if orig_asp is not None and len(orig_asp) == b:
+            if isinstance(orig_asp, (list, tuple)):
+                self.forward_op.aspect_indices = [v for v in orig_asp for _ in range(k)]
+            else:
+                self.forward_op.aspect_indices = orig_asp.repeat_interleave(k, dim=0)
+        if orig_ftg_asp is not None and len(orig_ftg_asp) == b:
+            if isinstance(orig_ftg_asp, (list, tuple)):
+                self.ftg_forward_op.aspect_indices = [v for v in orig_ftg_asp for _ in range(k)]
+            else:
+                self.ftg_forward_op.aspect_indices = orig_ftg_asp.repeat_interleave(k, dim=0)
+        try:
+            base_loss, stats = self.forward(
+                pred_flat, y_rep, d_clean=d_rep, z_obs=z_rep, aux=aux_k, unit_id=u_rep,
+                pointwise_scale=(pointwise_scale if use_crps else 1.0),
+                member_target_scale=(member_target_scale if use_crps else 1.0),
+                max_unit_id=max_unit_id,
+                stats_as_tensors=stats_as_tensors,
+                ftg_clean=ftg_rep, z_obs_ftg=z_ftg_rep,
+                _truth_cache=t_cache_k,
+            )
+        finally:
+            if orig_asp is not None and self.forward_op is not None:
+                self.forward_op.aspect_indices = orig_asp
+            if orig_ftg_asp is not None and self.ftg_forward_op is not None:
+                self.ftg_forward_op.aspect_indices = orig_ftg_asp
+
+        if not use_crps:
+            return base_loss, stats
 
         # Anchor the ensemble mean's 3D geometry & keel without clamping individual draws
         w_mean_anchor = torch.zeros((), device=preds_k.device, dtype=preds_k.dtype)
@@ -1623,6 +1893,7 @@ class CompoundInversionLoss(nn.Module):
                 "is_v9_1": bool(aux_k.get("is_v9_1", False)) if aux_k is not None else False,
                 "is_v9_2": bool(aux_k.get("is_v9_2", False)) if aux_k is not None else False,
                 "is_v11": bool(aux_k.get("is_v11", False)) if aux_k is not None else False,
+                "is_v12": bool(aux_k.get("is_v12", False)) if aux_k is not None else False,
             }
             if aux_k is not None and aux_k.get("use_v3_loss", False):
                 aux_mean["use_v3_loss"] = True
@@ -1633,6 +1904,7 @@ class CompoundInversionLoss(nn.Module):
                 pointwise_scale=1.0, member_target_scale=1.0,
                 max_unit_id=max_unit_id,
                 stats_as_tensors=stats_as_tensors,
+                _truth_cache=t_cache_1,
             )
             w_mean_anchor = float(mean_anchor_weight) * mean_loss
             # Merge ensemble-mean sup/keel into wloss_sup / wloss_keel so wloss_* still sums to loss_total
