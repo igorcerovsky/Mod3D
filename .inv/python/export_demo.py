@@ -194,20 +194,21 @@ def _evaluate_checkpoint_to_bundle(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 
-    ck = torch.load(checkpoint, map_location="cpu")
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
     g = ck.get("grid", {"nx": NX, "ny": NY, "nz": NZ, "cell": CELL})
     grid = (g["nx"], g["ny"], g["nz"], g["cell"], g["cell"], g["cell"])
     arch = ck.get("arch", {})
     variant = str(arch.get("variant", "v5"))
     model = create_model(g["nx"], g["ny"], g["nz"], **arch)
-    model.load_state_dict(ck["model_state_dict"])
+    model.load_state_dict(ck.get("ema_state_dict") or ck["model_state_dict"])
     model.to(device).eval()
 
+    is_v14 = variant == "v14"
     is_v13_ground = variant == "v13_ground"
     is_v13 = variant == "v13"
-    is_v6_variant = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground") and (not v3_data)
+    is_v6_variant = variant in ("v6", "v7", "v8", "v9", "v9.1", "v9.2", "v11", "v11.1", "v12", "v13", "v13_ground", "v14") and (not v3_data)
     ck_gcfg_raw = ck.get("ground_config") or {}
-    eval_ground_only = bool(is_v13_ground or ck_gcfg_raw.get("ground_only", False)) and (not v3_data)
+    eval_ground_only = bool(is_v13_ground or is_v14 or ck_gcfg_raw.get("ground_only", False)) and (not v3_data)
     ck_gcfg = ck_gcfg_raw if (ck_gcfg_raw and bool(ck_gcfg_raw.get("ground_only", False)) == eval_ground_only) else {}
     g_clr_lo = float(ck_gcfg.get("ground_clearance_range", (0.30, 0.45))[0] if ck_gcfg else 0.30)
     g_clr_hi = float(
@@ -226,7 +227,7 @@ def _evaluate_checkpoint_to_bundle(
     )
     eval_bg = (
         float(ck_gcfg["bouguer_err_prob"]) if "bouguer_err_prob" in ck_gcfg
-        else (0.25 if (eval_ground_only and (is_v13 or is_v13_ground)) else (0.0 if eval_ground_only else None))
+        else (0.25 if (eval_ground_only and (is_v13 or is_v13_ground or is_v14)) else (0.0 if eval_ground_only else None))
     )
     h_min = (-max(25.0, g_clr_hi + 5.0)) if eval_ground_only else (-220.0 if is_v6_variant else -85.0)
     op = TerrainGravityOperator(*grid, h_min=h_min).to(device)
@@ -264,6 +265,7 @@ def export_demo_models(
     include_base=False,
     device=None,
     append=False,
+    prepend=False,
 ):
     """Export one or more models into ``demo_<id>.js`` + ``demo_models.js`` + ``index.html``."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -271,9 +273,10 @@ def export_demo_models(
         out_dir = os.path.normpath(os.path.join(script_dir, "..", "demo"))
     os.makedirs(out_dir, exist_ok=True)
 
-    manifest = _load_existing_manifest(out_dir) if append else []
+    manifest = _load_existing_manifest(out_dir) if (append or prepend) else []
     by_id = {m["id"]: i for i, m in enumerate(manifest)}
     written_files = []
+    prepended_entries = []
 
     for spec in model_specs:
         model_id = spec["id"]
@@ -312,11 +315,19 @@ def export_demo_models(
             "best_epoch": bundle["best_epoch"],
             "n_samples": bundle["n_samples"],
         }
-        if model_id in by_id:
+        if prepend:
+            if model_id in by_id:
+                manifest = [m for m in manifest if m["id"] != model_id]
+                by_id = {m["id"]: i for i, m in enumerate(manifest)}
+            prepended_entries.append(entry)
+        elif model_id in by_id:
             manifest[by_id[model_id]] = entry
         else:
             by_id[model_id] = len(manifest)
             manifest.append(entry)
+
+    if prepend and prepended_entries:
+        manifest = prepended_entries + manifest
 
     manifest_path = os.path.join(out_dir, "demo_models.js")
     _atomic_write(
@@ -432,6 +443,12 @@ def main():
         default=False,
         help="Append/update models in existing demo_models.js instead of replacing it",
     )
+    p.add_argument(
+        "--prepend",
+        action="store_true",
+        default=False,
+        help="Prepend/update models at the top of existing demo_models.js (makes the new model default)",
+    )
     default_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--device", default=default_dev)
     args = p.parse_args()
@@ -456,6 +473,7 @@ def main():
         include_base=args.include_base,
         device=args.device,
         append=args.append,
+        prepend=args.prepend,
     )
     for m in summary["models"]:
         print(f"  - {m['id']}: {m['label']} (Epoch {m['best_epoch']}, {m['n_samples']} scenes -> {m['file']})")
