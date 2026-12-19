@@ -62,50 +62,81 @@ Unconstrained 3D vertex meshes easily self-intersect or flip triangle normals (w
 
 ---
 
-### 2.3 The Neural Amoeba Architecture (`p1` Roadmap)
+### 2.3 The Closed-Loop Neural Amoeba Architecture (`p1`, `model_p1.py`)
 
 ```mermaid
 flowchart LR
-    OBS["Surface Gravity gz + Terrain + Optional Prior"] --> ENC["2D Encoder + K Body Queries"]
-    ENC --> SEED["Step 0: Compact Ellipsoidal Seeds (pos, scale, rho, conf)"]
+    OBS["Surface Gravity gz + Terrain + Optional Prior"] --> ENC["Scale-Invariant 2D ResNet-FPN + Salience Map"]
+    ENC --> SEED["Step 0: Salience-NMS Compact Seeds (pos, compact r, rho, exist)"]
     SEED --> POH["Exact Analytical Pohanka gz"]
-    POH --> RES["2D Residual: gz_obs - gz_pred"]
-    RES --> EVOLVE["Amoeba Refinement Step (t = 1..T): Smooth Slice & Density Updates"]
-    EVOLVE -->|"Repeat T = 3..4 steps"| POH
-    EVOLVE --> OUT["Mod3D Watertight Polyhedra (Editable Sections + Optional C++ pfld Polish)"]
+    POH --> RES["Live 2D Residual: gz_obs - gz_pred"]
+    RES --> PROBE["Multi-Ring Perimeter & Center Probing (0.55r, 1.00r, 1.45r)"]
+    PROBE --> EVOLVE["Shared AmoebaEvolutionBlock (t = 1..T): Grow / Shrink / Tilt / Density Updates"]
+    EVOLVE -->|"Repeat T = 4 damped steps"| POH
+    EVOLVE --> OUT["Mod3D Watertight Polyhedra + Optional Analytical Pohanka Polish"]
 ```
 
-1. **Step 0 — Seed Placement**: A lightweight 2D gravity/terrain encoder + $K$ DETR-style body queries predicts $K$ compact initial seeds (location, rough radii, initial constant $\Delta\rho_k$, existence probability $p_k$).
-2. **Steps $t = 1 \dots T$ — Physics-Guided Evolution**: At each iteration, exact analytical Pohanka $g_z$ evaluates the live gravity residual $r^{(t)} = g_z^{\text{obs}} - \sum_k G_{\text{Pohanka}}(\mathcal{P}_k^{(t)}, \Delta\rho_k^{(t)})$, feeding residual features (and optionally analytical vertex sensitivities) into a lightweight refinement block that grows, tilts, and shapes each amoeba to match the anomaly.
-3. **Training Objective (4 clean terms)**:
-   - Hungarian bipartite matching between the $K$ predicted seeds and $M$ true bodies
-   - Existence BCE + constant body density L1 ($|\Delta\hat{\rho}_k - \Delta\rho_k|$)
-   - 3D slice/surface geometry loss + gentle `smoothness_loss`
-   - Deep-supervised exact analytical Pohanka data misfit at every evolution step $t = 1 \dots T$
+1. **Step 0 — Two-Stage Salience-NMS Compact Seed Placement (`SeedInitHead`)**:
+   - A scale-invariant 2D gravity+terrain ResNet-FPN (`FieldEncoder2D`) produces full-resolution FPN features, coarse spatial tokens, and a physics-guided 2D anomaly salience map (`|gn| + grad_mag + learned CNN`).
+   - Greedy spatial non-maximum suppression (`nms_radius = 420 m`) selects $K$ spatially separated candidate anomaly anchors — **eliminating DETR slot collapse by construction**.
+   - Each anchor query coordinates with sibling slots via Transformer attention and drops a **compact circular/ellipsoidal initial seed** (`slice_drift_xy = 0`, higher harmonics $h \ge 1 = 0$, compact bounded radius `~105–215 m`), forcing the evolution loop to genuinely grow or shrink each amoeba to fit the gravity field.
+   - Zero-initialized `prior_mlp` preserves exact blind parity (`0.00e+00`) when no `v14`-format 7-float geological prior is provided.
+2. **Steps $t = 1 \dots T$ — Closed-Loop Grow/Shrink Amoeba Evolution (`AmoebaEvolutionBlock`)**:
+   - At each step, exact analytical Pohanka $g_z$ evaluates the live 2D residual $r^{(t-1)} = (g_z^{\text{obs}} - \hat{g}_z^{(t-1)}) / s$.
+   - Differentiable `F.grid_sample` (`sample_map_at_xy`, aligned with Mod3D's `(H=x, W=y)` convention) probes the residual at every slice center and **three concentric perimeter rings** (`0.55 r`, `1.00 r`, `1.45 r`) across all $M$ vertices.
+   - Multiplying probed residuals by $\tanh(2.5\,\Delta\rho_k)$ converts both positive intrusions and negative cavities into a unified **sign-invariant grow/shrink force** (`> 0` pushes outward to grow, `< 0` pulls inward to shrink), projected directly onto the exact Fourier radial basis via the Moore–Penrose pseudoinverse.
+   - 1D depth-slice residual convolutions, global residual cross-attention, and cross-body self-attention apply trust-region damped updates to center, dip drift, slice depths, Fourier radii, density, and existence logits.
+3. **Optional Post-Inference Analytical Polish (`polish_amoeba_state`)**:
+   - Runs 20–30 direct analytical Pohanka Adam steps on active predicted bodies to refine the field fit to ~1–3% relative misfit.
+4. **Training Objective (`losses_p1.py`)**:
+   - Hungarian bipartite matching (`scipy.optimize.linear_sum_assignment`) on final step $T$, applied consistently across every step $t = 0 \dots T$.
+   - Deep-supervised across all steps with geometrically increasing weights (`0.60^(T - t)`), combining exact analytical Pohanka data misfit (relative L2 + 0.35 L1), matched 3D geometry (centroid, slice depths/XY, contour radii, log-volume), constant body density Smooth L1, existence BCE, CenterNet Gaussian heatmap salience BCE, geological smoothness, pairwise repulsion, and density prior bounds.
 
 ---
 
 ## 3. Package Layout
 
 - `pohanka_torch.py` — Differentiable PyTorch Pohanka (1988) triangle-mesh gravity (`pohanka_mesh_gz`, `pohanka_mesh_g`, `mesh_volume_and_centroid`).
-- `amoeba.py` — `StackedPolygonAmoeba`, `MultiBodyAmoeba`, `build_stacked_prism_faces`, `rasterize_amoeba_grid`, and `to_mod3d_dict()` Mod3D export.
-- `test_phase0.py` — Verification suite: FP64 physics parity vs. Nagy prisms, `torch.autograd.gradcheck`, closed-manifold & terrain safety checks, MPS timing, and pure-gradient amoeba evolution experiments.
+- `amoeba.py` — `StackedPolygonAmoeba`, `MultiBodyAmoeba`, batched functional `AmoebaConfig` / `AmoebaState` / `decode_amoeba_batch` / `amoeba_batch_forward_gz` / `sample_map_at_xy`, voxel rasterizers, and `to_mod3d_dict()` Mod3D export.
+- `dataset_p1.py` — Infinite on-the-fly multi-body polyhedral scene generator (`air_cavity`, `water_cavity`, `coal_light`, `sediment_basin`, `salt_dome`, `mafic_intrusion`, `ore_body`) + batched MPS/CPU Pohanka synthesis.
+- `losses_p1.py` — Hungarian bipartite matching + multi-step deep-supervised `PolyhedralAmoebaLoss`.
+- `model_p1.py` — `PolyhedralAmoebaNet` (`2.24M` params) and `polish_amoeba_state`.
+- `train_p1.py` — Training loop with EMA validation, 3D voxelized IoU benchmarking, per-step `t=0..T` misfit logging, checkpointing, and XZ evolution preview PNG (`evolution_preview.png`).
+- `test_phase0.py` — Phase-0 physics, autograd, manifold, and pure-gradient evolution tests.
+- `test_p1.py` — Phase-1 orientation, dataset/blind-parity, grad-flow, overfit grow/shrink + polish, and CLI smoke tests.
 
 ---
 
-## 4. Running Verification & Phase-0 Results
+## 4. Running Verification & Training
+
+### Phase-0 & Phase-1 Verification Suites
 
 ```bash
 .inv/python/.venv/bin/python .inv/polyhedral/test_phase0.py
+.inv/python/.venv/bin/python .inv/polyhedral/test_p1.py
 ```
 
-Verified on Apple Silicon MPS:
-- **Pohanka FP64 parity vs. Nagy prism**: max abs error `1.02e-14 mGal` (including directly above prism corners and 0.5 m above the top face); `torch.autograd.gradcheck` w.r.t. both vertices and density **PASSED**.
-- **Manifold integrity**: 100% closed oriented 2-manifold (`144` triangles, `74` vertices per body), strictly positive signed volume, strictly below undulating terrain.
-- **Experiment A (Dipping Air Cavity `−2.67 g/cm³`, starting from an offset sphere with `0.000` initial IoU)**:
-  - Relative gravity misfit: `0.889 → 0.0130` (1.3%)
-  - 3D volumetric IoU: `0.000 → 0.715`
-  - Centroid accuracy: `xy = 8.4 m`, `dz = 11.1 m`, volume ratio `0.987`
-  - Speed: `10.54 ms / iter` (forward + full autograd backward, 576 stations × 144 triangles on MPS)
-- **Experiment B (2-Body Dipole, unknown densities)**:
-  - Relative gravity misfit: `0.0070` (0.7%), 3D volumetric IoU `0.631` (illustrating the density–volume trade-off that Phase-1 neural seed/prior conditioning will anchor).
+### Training `p1` Polyhedral Neural Amoeba (Apple Silicon MPS)
+
+```bash
+caffeinate -i .inv/python/.venv/bin/python -u .inv/polyhedral/train_p1.py \
+  --epochs 60 --steps 200 --batch-size 4 --grad-accum 2 \
+  --lr 3.0e-4 --evo-steps 4 --max-bodies 3 --max-slots 4 \
+  --grid-n 24 --workers 2 --polish-eval-steps 15 \
+  --save-dir .inv/polyhedral/checkpoints_p1
+```
+
+### Verified Results (Apple Silicon MPS)
+
+- **Phase 0**:
+  - **Pohanka FP64 parity vs. Nagy prism**: max abs error `1.02e-14 mGal`; `torch.autograd.gradcheck` w.r.t. vertices and density **PASSED**.
+  - **Manifold integrity**: 100% closed oriented 2-manifold (`144` triangles, `74` vertices per body), strictly positive signed volume, strictly below undulating terrain.
+  - **Dipping Air Cavity (`−2.67 g/cm³`, pure Pohanka autograd)**: misfit `0.889 → 0.0130`, 3D IoU `0.000 → 0.715`, centroid error `xy = 8.4 m, dz = 11.1 m`, `7.7 ms/iter`.
+  - **2-Body Dipole (unknown densities)**: misfit `0.0070`, 3D IoU `0.631`.
+- **Phase 1 (`p1`)**:
+  - `sample_map_at_xy` `(H=x, W=y)` parity: `9.54e-7`; zero-prior blind parity: `0.00e+00`.
+  - Full grad flow across encoder, seed dropper, and evolver (`463.6 ms` for `B=2, K=4, T=4` on MPS).
+  - 3-scene multi-body grow/shrink overfit check (50 AdamW steps, `20.8 s` on MPS):
+    - Total loss `6.236 → 0.669`, per-step Pohanka misfit `0.200 → 0.125 → 0.076 → 0.056 → 0.059`, 3D volumetric IoU **`0.717`**.
+    - Optional 20-step post-inference analytical Pohanka polish: misfit **`0.0191`** (1.9%).
+  - 2-epoch multi-worker `train_p1.py` CLI smoke test (checkpoints + `history_p1.json` + `evolution_preview.png`) **PASSED**.

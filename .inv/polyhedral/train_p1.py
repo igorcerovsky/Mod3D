@@ -1,0 +1,580 @@
+"""Training, validation, and evolution preview script for Phase-1 (`p1`) Polyhedral Neural Amoeba.
+
+Run from ``.inv/`` or anywhere using Mod3D's Python venv::
+
+    .inv/python/.venv/bin/python -m polyhedral.train_p1 --epochs 60 --steps 250 --save-dir .inv/polyhedral/checkpoints_p1
+"""
+
+from __future__ import annotations
+
+import argparse
+from copy import deepcopy
+from dataclasses import asdict
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+# Allow direct script execution (`python .inv/polyhedral/train_p1.py`) as well as `-m polyhedral.train_p1`,
+# and propagate `_PARENT_DIR` to macOS `spawn` DataLoader workers via PYTHONPATH.
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PARENT_DIR = os.path.dirname(_THIS_DIR)
+if _PARENT_DIR not in sys.path:
+    sys.path.insert(0, _PARENT_DIR)
+_cur_pp = os.environ.get("PYTHONPATH", "")
+if _PARENT_DIR not in _cur_pp.split(os.pathsep):
+    os.environ["PYTHONPATH"] = f"{_PARENT_DIR}{os.pathsep}{_cur_pp}" if _cur_pp else _PARENT_DIR
+
+from polyhedral.amoeba import AmoebaConfig, rasterize_decoded_amoeba
+from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
+from polyhedral.losses_p1 import PolyhedralAmoebaLoss, hungarian_match_amoebas
+from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
+
+
+def resolve_device(requested: str = "auto") -> torch.device:
+    if requested != "auto":
+        return torch.device(requested)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def _update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
+    with torch.no_grad():
+        for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+            p_ema.lerp_(p, 1.0 - decay)
+        for b_ema, b in zip(ema_model.buffers(), model.buffers()):
+            b_ema.copy_(b)
+
+
+def _compute_voxel_iou(pred_vol: torch.Tensor, gt_vol: torch.Tensor, thresh: float = 0.05) -> float:
+    """Sign-aware 3D volumetric IoU on Mod3D's (32, 64, 64) voxel grid."""
+    p_pos = pred_vol > thresh
+    g_pos = gt_vol > thresh
+    p_neg = pred_vol < -thresh
+    g_neg = gt_vol < -thresh
+    inter = int((p_pos & g_pos).sum().item() + (p_neg & g_neg).sum().item())
+    union = int((p_pos | g_pos).sum().item() + (p_neg | g_neg).sum().item())
+    return float(inter) / float(max(1, union))
+
+
+@torch.no_grad()
+def _save_evolution_preview(
+    out_path: str,
+    sample_batch: dict[str, torch.Tensor],
+    model_out: dict,
+    cfg: AmoebaConfig,
+    epoch: int,
+    val_summary: dict,
+) -> None:
+    """Render a crisp 2x4 evolution monitor PNG showing gz fit and t=0..T amoeba growth/shrink."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return
+
+    bi = 0
+    obs = sample_batch["obs_gz"][bi, 0].detach().cpu().numpy()
+    clean = sample_batch["clean_gz"][bi, 0].detach().cpu().numpy()
+    terrain = sample_batch["terrain"][bi, 0].detach().cpu().numpy()
+    h_n, w_n = obs.shape
+    traj = model_out["trajectory"]
+    n_steps = len(traj)
+
+    pred_final = traj[-1]["gz_pred"][bi].reshape(h_n, w_n).detach().cpu().numpy()
+    res_final = obs - pred_final
+
+    # Choose Y-slice passing through the primary ground-truth body centroid
+    gt_dec = sample_batch["gt_dec"]
+    gt_mask = sample_batch["gt_mask"][bi].detach().cpu().numpy()
+    active_gt = [i for i, m in enumerate(gt_mask) if m > 0.5]
+    if active_gt:
+        y_cut_m = float(gt_dec["centroid"][bi, active_gt[0], 1].detach().cpu().item())
+    else:
+        y_cut_m = 0.5 * cfg.domain_y_m
+    iy_cut = int(np.clip(round((y_cut_m / cfg.domain_y_m) * (w_n - 1)), 0, w_n - 1))
+    xs_line = np.linspace(0.0, cfg.domain_x_m, h_n)
+    terr_line = terrain[:, iy_cut]
+
+    vmax = max(0.2, float(np.max(np.abs(obs))))
+    rmax = max(0.05, float(np.max(np.abs(res_final))))
+
+    fig, axes = plt.subplots(2, 4, figsize=(16.5, 8.2), dpi=135)
+    fig.patch.set_facecolor("#0f172a")
+    for ax in axes.ravel():
+        ax.set_facecolor("#111827")
+        ax.tick_params(colors="#cbd5e1", labelsize=8)
+        for sp in ax.spines.values():
+            sp.set_color("#334155")
+
+    # Row 0: Obs gz, Pred gz, Residual gz, Step Misfit Curve
+    extent_xy = [0.0, cfg.domain_y_m, 0.0, cfg.domain_x_m]
+    im0 = axes[0, 0].imshow(obs, origin="lower", extent=extent_xy, cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+    axes[0, 0].set_title(f"Obs gz [mGal] (Ep {epoch})", color="#f8fafc", fontsize=10)
+    axes[0, 0].set_xlabel("Y [m]", color="#94a3b8", fontsize=8)
+    axes[0, 0].set_ylabel("X [m]", color="#94a3b8", fontsize=8)
+    fig.colorbar(im0, ax=axes[0, 0], fraction=0.046, pad=0.04)
+
+    im1 = axes[0, 1].imshow(pred_final, origin="lower", extent=extent_xy, cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+    axes[0, 1].set_title(f"Pred gz t={n_steps - 1} [mGal]", color="#f8fafc", fontsize=10)
+    axes[0, 1].set_xlabel("Y [m]", color="#94a3b8", fontsize=8)
+    fig.colorbar(im1, ax=axes[0, 1], fraction=0.046, pad=0.04)
+
+    im2 = axes[0, 2].imshow(res_final, origin="lower", extent=extent_xy, cmap="PuOr_r", vmin=-rmax, vmax=rmax)
+    axes[0, 2].set_title("Residual (Obs - Pred) [mGal]", color="#f8fafc", fontsize=10)
+    axes[0, 2].set_xlabel("Y [m]", color="#94a3b8", fontsize=8)
+    fig.colorbar(im2, ax=axes[0, 2], fraction=0.046, pad=0.04)
+
+    # Misfit progression across steps (both sample and full validation mean)
+    steps_x = list(range(n_steps))
+    val_misfits = [val_summary.get(f"misfit_t{t}", float("nan")) for t in steps_x]
+    samp_rms = max(0.05, float(np.sqrt(np.mean(clean ** 2))))
+    samp_misfits = [
+        float(np.sqrt(np.mean((traj[t]["gz_pred"][bi].reshape(h_n, w_n).detach().cpu().numpy() - clean) ** 2)) / samp_rms)
+        for t in steps_x
+    ]
+    axes[0, 3].plot(steps_x, val_misfits, "-o", color="#38bdf8", lw=2.0, label="Val mean misfit")
+    axes[0, 3].plot(steps_x, samp_misfits, "--s", color="#f59e0b", lw=1.6, label="Preview scene")
+    axes[0, 3].set_xticks(steps_x)
+    axes[0, 3].set_xticklabels([f"t={t}" for t in steps_x])
+    axes[0, 3].set_ylabel("Rel L2 Misfit", color="#94a3b8", fontsize=8)
+    axes[0, 3].set_title(
+        f"Grow/Shrink Fit | IoU={val_summary.get('iou_3d', 0.0):.3f} | |dz|={val_summary.get('ctr_dz', 0.0):.0f}m",
+        color="#f8fafc", fontsize=9.5,
+    )
+    axes[0, 3].grid(True, color="#1e293b", lw=0.7)
+    axes[0, 3].legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
+
+    # Row 1: XZ cross-section projection at 4 key steps (t=0 seed -> intermediate -> final)
+    show_steps = sorted(set([0, min(1, n_steps - 1), max(0, n_steps // 2), n_steps - 1]))
+    while len(show_steps) < 4:
+        show_steps.append(n_steps - 1)
+    show_steps = show_steps[:4]
+
+    def _draw_body_xz(ax, dec_dict, idx_k: int, color: str, ls: str, lw: float, fill_alpha: float, label: str = ""):
+        z_s = dec_dict["z_all"][bi, idx_k].detach().cpu().numpy()     # (S,)
+        xy_s = dec_dict["xy"][bi, idx_k].detach().cpu().numpy()       # (S, 2)
+        rad_s = dec_dict["radii"][bi, idx_k].detach().cpu().numpy()   # (S, M)
+        # X-extent at angle 0 (+x) and angle M//2 (-x)
+        m_n = rad_s.shape[1]
+        x_right = xy_s[:, 0] + rad_s[:, 0]
+        x_left = xy_s[:, 0] - rad_s[:, m_n // 2]
+        poly_x = np.concatenate([x_right, x_left[::-1], x_right[:1]])
+        poly_z = np.concatenate([z_s, z_s[::-1], z_s[:1]])
+        if fill_alpha > 0.0:
+            ax.fill(poly_x, poly_z, color=color, alpha=fill_alpha)
+        ax.plot(poly_x, poly_z, color=color, linestyle=ls, linewidth=lw, label=label)
+
+    for col_i, st_i in enumerate(show_steps):
+        ax = axes[1, col_i]
+        ax.fill_between(xs_line, 0.0, terr_line, color="#1e293b", alpha=0.85)
+        ax.plot(xs_line, terr_line, color="#94a3b8", lw=1.2)
+        # Ground-truth bodies (dashed emerald / rose)
+        for gm in active_gt:
+            g_rho = float(gt_dec["rho"][bi, gm].detach().cpu().item())
+            g_col = "#fb7185" if g_rho >= 0 else "#38bdf8"
+            _draw_body_xz(ax, gt_dec, gm, g_col, "--", 1.8, 0.08, label=f"GT {g_rho:+.2f}")
+        # Predicted active amoebas at step st_i
+        dec_t = traj[st_i]["decoded"]
+        probs = dec_t["exist_prob"][bi].detach().cpu().numpy()
+        for pk in range(len(probs)):
+            if probs[pk] < 0.35:
+                continue
+            p_rho = float(dec_t["rho"][bi, pk].detach().cpu().item())
+            p_col = "#f97316" if p_rho >= 0 else "#22d3ee"
+            _draw_body_xz(ax, dec_t, pk, p_col, "-", 2.0, 0.24 * float(probs[pk]), label=f"P{pk} {p_rho:+.2f} (p={probs[pk]:.2f})")
+
+        ax.set_xlim(0.0, cfg.domain_x_m)
+        ax.set_ylim(cfg.z_floor_m, 0.0)
+        tag = "Seed" if st_i == 0 else ("Final" if st_i == n_steps - 1 else "Grow/Shrink")
+        ax.set_title(f"XZ Evolution t={st_i} ({tag}) | mis={samp_misfits[st_i]:.3f}", color="#f8fafc", fontsize=9.5)
+        ax.set_xlabel("X [m]", color="#94a3b8", fontsize=8)
+        if col_i == 0:
+            ax.set_ylabel("Depth Z [m]", color="#94a3b8", fontsize=8)
+        ax.grid(True, color="#1e293b", lw=0.6)
+        handles, labels = ax.get_legend_handles_labels()
+        if handles:
+            ax.legend(handles[:5], labels[:5], loc="lower right", facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=7)
+
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+
+@torch.no_grad()
+def evaluate_p1(
+    model: PolyhedralAmoebaNet,
+    criterion: PolyhedralAmoebaLoss,
+    val_batches: list[dict[str, torch.Tensor]],
+    cfg: AmoebaConfig,
+    iou_max_samples: int = 16,
+    polish_steps: int = 0,
+) -> tuple[dict[str, float], dict]:
+    """Run deterministic validation across fixed scenes, returning summary metrics & first-batch output."""
+    model.eval()
+    n_evo = model.n_evo_steps
+    accum: dict[str, float] = {
+        "loss": 0.0,
+        "geom": 0.0,
+        "rho_loss": 0.0,
+        "exist": 0.0,
+        "rho_mae": 0.0,
+        "ctr_xy": 0.0,
+        "ctr_dz": 0.0,
+        "cnt_acc": 0.0,
+        "iou_3d": 0.0,
+        "misfit_drop": 0.0,
+    }
+    for t in range(n_evo + 1):
+        accum[f"misfit_t{t}"] = 0.0
+    if polish_steps > 0:
+        accum["polish_misfit"] = 0.0
+        accum["polish_iou"] = 0.0
+
+    n_batches = len(val_batches)
+    n_scenes = 0
+    n_matched_total = 0
+    n_iou_done = 0
+    first_out = None
+
+    for bi_idx, syn in enumerate(val_batches):
+        out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
+        if first_out is None:
+            first_out = out
+        loss, stats = criterion(
+            out["trajectory"], syn["clean_gz"], syn["gt_dec"], syn["gt_mask"], syn["prior_vec"],
+            salience_tok=out.get("salience_tok"), tok_coords_01=out.get("tok_coords_01"),
+        )
+
+        accum["loss"] += float(loss.item())
+        accum["geom"] += stats["geom"]
+        accum["rho_loss"] += stats["rho"]
+        accum["exist"] += stats["exist"]
+        accum["misfit_drop"] += stats["misfit_drop"]
+        for t in range(n_evo + 1):
+            accum[f"misfit_t{t}"] += stats[f"misfit_t{t}"]
+
+        final_dec = out["final"]["decoded"]
+        matches = hungarian_match_amoebas(final_dec, syn["gt_dec"], syn["gt_mask"], cfg)
+        b_sz = syn["obs_gz"].shape[0]
+        n_scenes += b_sz
+
+        for bi in range(b_sz):
+            n_gt = int((syn["gt_mask"][bi] > 0.5).sum().item())
+            n_pr = int((final_dec["exist_prob"][bi] >= 0.5).sum().item())
+            if n_gt == n_pr:
+                accum["cnt_acc"] += 1.0
+
+            p_idx, g_idx = matches[bi]
+            for pk, gm in zip(p_idx, g_idx):
+                n_matched_total += 1
+                accum["rho_mae"] += float((final_dec["rho"][bi, pk] - syn["gt_dec"]["rho"][bi, gm]).abs().item())
+                p_c = final_dec["centroid"][bi, pk]
+                g_c = syn["gt_dec"]["centroid"][bi, gm]
+                accum["ctr_xy"] += float(torch.hypot(p_c[0] - g_c[0], p_c[1] - g_c[1]).item())
+                accum["ctr_dz"] += float((p_c[2] - g_c[2]).abs().item())
+
+            if n_iou_done < iou_max_samples:
+                p_vol = rasterize_decoded_amoeba(final_dec, batch_idx=bi, exist_thresh=0.5)
+                g_vol = rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5)
+                accum["iou_3d"] += _compute_voxel_iou(p_vol, g_vol)
+                n_iou_done += 1
+
+        if polish_steps > 0 and bi_idx == 0:
+            with torch.enable_grad():
+                pol = polish_amoeba_state(
+                    out["final"]["state"], syn["obs_gz"], syn["terrain"], syn["stations"],
+                    cfg, prior_vec=syn["prior_vec"], steps=polish_steps,
+                )
+            clean_f = syn["clean_gz"].reshape(b_sz, -1)
+            rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
+            p_mis = ((pol["gz_pred"] - clean_f).pow(2).mean(dim=1).sqrt() / rms).mean().item()
+            accum["polish_misfit"] = float(p_mis)
+            pol_ious = [
+                _compute_voxel_iou(
+                    rasterize_decoded_amoeba(pol["decoded"], batch_idx=bi, exist_thresh=0.5),
+                    rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5),
+                )
+                for bi in range(b_sz)
+            ]
+            accum["polish_iou"] = float(sum(pol_ious) / max(1, len(pol_ious)))
+
+    res = {
+        "loss": accum["loss"] / max(1, n_batches),
+        "geom": accum["geom"] / max(1, n_batches),
+        "rho_loss": accum["rho_loss"] / max(1, n_batches),
+        "exist": accum["exist"] / max(1, n_batches),
+        "misfit_drop": accum["misfit_drop"] / max(1, n_batches),
+        "cnt_acc": accum["cnt_acc"] / max(1, n_scenes),
+        "rho_mae": accum["rho_mae"] / max(1, n_matched_total),
+        "ctr_xy": accum["ctr_xy"] / max(1, n_matched_total),
+        "ctr_dz": accum["ctr_dz"] / max(1, n_matched_total),
+        "iou_3d": accum["iou_3d"] / max(1, n_iou_done),
+    }
+    for t in range(n_evo + 1):
+        res[f"misfit_t{t}"] = accum[f"misfit_t{t}"] / max(1, n_batches)
+    if polish_steps > 0:
+        res["polish_misfit"] = accum["polish_misfit"]
+        res["polish_iou"] = accum["polish_iou"]
+
+    final_mis = res[f"misfit_t{n_evo}"]
+    res["sel"] = (
+        0.50 * res["iou_3d"]
+        + 0.30 * max(0.0, 1.0 - final_mis)
+        + 0.20 * max(0.0, 1.0 - res["rho_mae"])
+    )
+    return res, first_out
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Train Phase-1 (p1) Polyhedral Neural Amoeba")
+    p.add_argument("--epochs", type=int, default=60)
+    p.add_argument("--steps", type=int, default=200, help="Optimizer batches per epoch (before grad-accum)")
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--lr", type=float, default=3.0e-4)
+    p.add_argument("--min-lr", type=float, default=1.0e-5)
+    p.add_argument("--warmup-epochs", type=int, default=3)
+    p.add_argument("--weight-decay", type=float, default=1.0e-4)
+    p.add_argument("--grad-clip", type=float, default=2.0)
+    p.add_argument("--ema-decay", type=float, default=0.992)
+
+    p.add_argument("--grid-n", type=int, default=24)
+    p.add_argument("--min-bodies", type=int, default=1)
+    p.add_argument("--max-bodies", type=int, default=3)
+    p.add_argument("--max-slots", type=int, default=4)
+    p.add_argument("--evo-steps", type=int, default=4)
+    p.add_argument("--d-model", type=int, default=128)
+    p.add_argument("--station-chunk", type=int, default=192)
+    p.add_argument("--prior-dropout", type=float, default=0.35)
+    p.add_argument("--workers", type=int, default=2)
+
+    p.add_argument("--val-samples", type=int, default=32)
+    p.add_argument("--val-iou-samples", type=int, default=16)
+    p.add_argument("--polish-eval-steps", type=int, default=0, help="If >0, run test-time Pohanka polish on val batch 0")
+
+    p.add_argument("--save-dir", type=str, default="./checkpoints_p1")
+    p.add_argument("--resume", type=str, default="")
+    p.add_argument("--warm-restart", action="store_true")
+    p.add_argument("--reset-best", action="store_true")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="auto")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_argparser().parse_args(argv)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    os.makedirs(args.save_dir, exist_ok=True)
+
+    device = resolve_device(args.device)
+    cfg = AmoebaConfig()
+
+    model = PolyhedralAmoebaNet(
+        cfg=cfg,
+        max_slots=args.max_slots,
+        n_evo_steps=args.evo_steps,
+        d_model=args.d_model,
+        station_chunk=args.station_chunk,
+    ).to(device)
+    ema_model = deepcopy(model).to(device)
+    ema_model.eval()
+    criterion = PolyhedralAmoebaLoss(cfg=cfg).to(device)
+
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(
+        f"p1 PolyhedralAmoebaNet | device={device} | params={n_params / 1e6:.2f}M | "
+        f"grid={args.grid_n}x{args.grid_n} | slots={args.max_slots} | bodies={args.min_bodies}..{args.max_bodies} | "
+        f"evo_steps={args.evo_steps} | batch={args.batch_size}x{args.grad_accum}",
+        flush=True,
+    )
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+
+    start_epoch = 1
+    best_sel = -1.0
+    history: list[dict] = []
+
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state"])
+        ema_model.load_state_dict(ckpt.get("ema_state", ckpt["model_state"]))
+        if not args.warm_restart and "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        if not args.reset_best:
+            best_sel = float(ckpt.get("best_sel", -1.0))
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        hist_path = os.path.join(args.save_dir, "history_p1.json")
+        if os.path.exists(hist_path):
+            try:
+                with open(hist_path, "r", encoding="utf-8") as f:
+                    history = json.load(f)
+            except Exception:
+                history = []
+        print(f"Resumed from {args.resume} (starting epoch {start_epoch}, best_sel={best_sel:.4f})", flush=True)
+
+    end_epoch = start_epoch + args.epochs - 1
+
+    def _lr_for_epoch(ep_offset: int) -> float:
+        if ep_offset < args.warmup_epochs:
+            return args.lr * float(ep_offset + 1) / float(max(1, args.warmup_epochs))
+        prog = float(ep_offset - args.warmup_epochs) / float(max(1, args.epochs - args.warmup_epochs))
+        prog = min(1.0, max(0.0, prog))
+        return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
+
+    # Pre-synthesize deterministic validation bank once
+    val_ds = PolyhedralSceneDataset(
+        n_samples=args.val_samples,
+        cfg=cfg,
+        grid_n=args.grid_n,
+        min_bodies=args.min_bodies,
+        max_bodies=args.max_bodies,
+        max_slots=args.max_slots,
+        prior_dropout=args.prior_dropout,
+        seed=100000 + args.seed,
+    )
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    val_batches = [synthesize_p1_batch(b, cfg, device, station_chunk=args.station_chunk) for b in val_loader]
+
+    # On-the-fly infinite-style training dataset
+    train_ds = PolyhedralSceneDataset(
+        n_samples=args.steps * args.batch_size,
+        cfg=cfg,
+        grid_n=args.grid_n,
+        min_bodies=args.min_bodies,
+        max_bodies=args.max_bodies,
+        max_slots=args.max_slots,
+        prior_dropout=args.prior_dropout,
+        seed=None,
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.workers,
+        persistent_workers=(args.workers > 0),
+        drop_last=True,
+    )
+
+    for ep_i, epoch in enumerate(range(start_epoch, end_epoch + 1)):
+        t0 = time.perf_counter()
+        lr_now = _lr_for_epoch(ep_i)
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr_now
+
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        tr_accum = {"loss": 0.0, "misfit_t0": 0.0, f"misfit_t{args.evo_steps}": 0.0, "geom": 0.0, "rho": 0.0, "exist": 0.0}
+        n_tr = 0
+
+        for step_idx, raw_batch in enumerate(train_loader, start=1):
+            syn = synthesize_p1_batch(raw_batch, cfg, device, station_chunk=args.station_chunk)
+            out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
+            loss, stats = criterion(
+                out["trajectory"], syn["clean_gz"], syn["gt_dec"], syn["gt_mask"], syn["prior_vec"],
+                salience_tok=out.get("salience_tok"), tok_coords_01=out.get("tok_coords_01"),
+            )
+            (loss / float(args.grad_accum)).backward()
+
+            if step_idx % args.grad_accum == 0 or step_idx == len(train_loader):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                _update_ema(ema_model, model, args.ema_decay)
+
+            tr_accum["loss"] += float(loss.detach().item())
+            tr_accum["misfit_t0"] += stats["misfit_t0"]
+            tr_accum[f"misfit_t{args.evo_steps}"] += stats[f"misfit_t{args.evo_steps}"]
+            tr_accum["geom"] += stats["geom"]
+            tr_accum["rho"] += stats["rho"]
+            tr_accum["exist"] += stats["exist"]
+            n_tr += 1
+
+        val_res, first_out = evaluate_p1(
+            ema_model,
+            criterion,
+            val_batches,
+            cfg,
+            iou_max_samples=args.val_iou_samples,
+            polish_steps=args.polish_eval_steps,
+        )
+        dt_s = time.perf_counter() - t0
+
+        tr_loss = tr_accum["loss"] / max(1, n_tr)
+        tr_m0 = tr_accum["misfit_t0"] / max(1, n_tr)
+        tr_mT = tr_accum[f"misfit_t{args.evo_steps}"] / max(1, n_tr)
+
+        step_str = " -> ".join(f"{val_res[f'misfit_t{t}']:.3f}" for t in range(args.evo_steps + 1))
+        pol_str = (
+            f" | pol mis {val_res['polish_misfit']:.3f} IoU {val_res['polish_iou']:.3f}"
+            if args.polish_eval_steps > 0 else ""
+        )
+        print(
+            f"Epoch {epoch:03d}/{end_epoch:03d} [{dt_s:5.1f}s] lr {lr_now:.2e} | "
+            f"tr loss {tr_loss:.3f} mis {tr_m0:.3f}->{tr_mT:.3f} | "
+            f"val loss {val_res['loss']:.3f} sel {val_res['sel']:.4f} "
+            f"IoU {val_res['iou_3d']:.3f} cnt {val_res['cnt_acc']:.2f} "
+            f"rhoMAE {val_res['rho_mae']:.3f} xy {val_res['ctr_xy']:.0f}m |dz| {val_res['ctr_dz']:.0f}m | "
+            f"mis [{step_str}]{pol_str}",
+            flush=True,
+        )
+
+        rec = {
+            "epoch": epoch,
+            "lr": lr_now,
+            "elapsed_s": round(dt_s, 2),
+            "train_loss": tr_loss,
+            "train_misfit_t0": tr_m0,
+            "train_misfit_tT": tr_mT,
+            **{f"val_{k}": v for k, v in val_res.items()},
+        }
+        history.append(rec)
+        with open(os.path.join(args.save_dir, "history_p1.json"), "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
+
+        ckpt_payload = {
+            "epoch": epoch,
+            "best_sel": max(best_sel, val_res["sel"]),
+            "cfg": asdict(cfg),
+            "model_kwargs": {
+                "max_slots": args.max_slots,
+                "n_evo_steps": args.evo_steps,
+                "d_model": args.d_model,
+                "station_chunk": args.station_chunk,
+            },
+            "model_state": model.state_dict(),
+            "ema_state": ema_model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "val_metrics": val_res,
+        }
+        torch.save(ckpt_payload, os.path.join(args.save_dir, "last_p1.pt"))
+
+        is_best = val_res["sel"] > best_sel
+        if is_best:
+            best_sel = val_res["sel"]
+            ckpt_payload["best_sel"] = best_sel
+            torch.save(ckpt_payload, os.path.join(args.save_dir, "best_p1.pt"))
+
+        if is_best or ep_i == 0 or epoch == end_epoch:
+            _save_evolution_preview(
+                os.path.join(args.save_dir, "evolution_preview.png"),
+                val_batches[0],
+                first_out,
+                cfg,
+                epoch,
+                val_res,
+            )
+
+
+if __name__ == "__main__":
+    main()

@@ -13,6 +13,7 @@ This matches Mod3D's native section-stack polyhedral representation directly whi
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Callable
 
@@ -378,5 +379,323 @@ def rasterize_amoeba_grid(
             r_edge = (r0 * r1 * math.sin(dtheta)) / denom.clamp_min(1e-6)
             inside = dist <= r_edge
             out[iz] = torch.where(inside, out[iz] + rho_val, out[iz])
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Vectorized Batched Functional Amoeba API (used by Phase-1 p1 Neural Amoeba)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AmoebaConfig:
+    """Geometry & physical bounds for batched Mod3D stacked-section amoeba bodies."""
+    n_slices: int = 6
+    n_angles: int = 12
+    n_harmonics: int = 3
+    domain_x_m: float = 3200.0
+    domain_y_m: float = 3200.0
+    z_floor_m: float = 1600.0
+    scale_m: float = 100.0
+    min_radius_m: float = 20.0
+    max_radius_m: float = 950.0
+    min_slice_dz_m: float = 20.0
+    max_slice_dz_m: float = 320.0
+    min_clearance_m: float = 8.0
+    rho_min: float = -2.67
+    rho_max: float = 1.85
+
+    @property
+    def n_radial_coeffs(self) -> int:
+        return 1 + 2 * self.n_harmonics
+
+    @property
+    def n_verts(self) -> int:
+        return self.n_slices * self.n_angles + 2
+
+    @property
+    def n_faces(self) -> int:
+        return 2 * self.n_slices * self.n_angles
+
+
+@dataclass
+class AmoebaState:
+    """Unconstrained batched state of ``K`` evolving amoeba bodies per scene.
+
+    All tensors are batched over ``(B, K, ...)``:
+      * ``center_xy_raw``: ``(B, K, 2)`` -> sigmoid mapped into ``[margin, domain - margin]``
+      * ``slice_drift_xy``: ``(B, K, S, 2)`` in ``scale_m`` units (zero-meaned across S)
+      * ``z_top_raw``: ``(B, K)`` -> softplus offset below terrain in ``scale_m`` units
+      * ``dz_raw``: ``(B, K, S-1)`` -> bounded per-slice thickness
+      * ``radial_coeffs``: ``(B, K, S, 1 + 2H)`` -> smooth Fourier radial basis in ``scale_m`` units
+      * ``rho_raw``: ``(B, K)`` -> tanh mapped into ``[rho_min, rho_max]``
+      * ``exist_logit``: ``(B, K)`` -> sigmoid existence gate ``p_k in (0, 1)``
+    """
+    center_xy_raw: torch.Tensor
+    slice_drift_xy: torch.Tensor
+    z_top_raw: torch.Tensor
+    dz_raw: torch.Tensor
+    radial_coeffs: torch.Tensor
+    rho_raw: torch.Tensor
+    exist_logit: torch.Tensor
+
+    def detach_clone(self) -> "AmoebaState":
+        return AmoebaState(
+            center_xy_raw=self.center_xy_raw.detach().clone(),
+            slice_drift_xy=self.slice_drift_xy.detach().clone(),
+            z_top_raw=self.z_top_raw.detach().clone(),
+            dz_raw=self.dz_raw.detach().clone(),
+            radial_coeffs=self.radial_coeffs.detach().clone(),
+            rho_raw=self.rho_raw.detach().clone(),
+            exist_logit=self.exist_logit.detach().clone(),
+        )
+
+
+def sample_map_at_xy(
+    field_bchw: torch.Tensor,
+    xy_m: torch.Tensor,
+    domain_x_m: float,
+    domain_y_m: float,
+    padding_mode: str = "border",
+) -> torch.Tensor:
+    """Differentiably sample a ``(B, C, H=nx, W=ny)`` map at arbitrary ``(B, ..., 2)`` ``(x_m, y_m)`` coords.
+
+    Respects Mod3D's ``(H=x, W=y)`` tensor convention: ``grid[..., 0]`` indexes ``W=y`` and
+    ``grid[..., 1]`` indexes ``H=x``.
+
+    Returns:
+        Sampled features of shape ``(B, ..., C)``.
+    """
+    b, c = field_bchw.shape[:2]
+    spatial_shape = xy_m.shape[1:-1]
+    pts = xy_m.reshape(b, -1, 2)
+    # Map [0, domain] -> [-1, +1] for align_corners=True
+    gx = (2.0 * (pts[..., 1] / max(1e-6, domain_y_m)) - 1.0).clamp(-1.05, 1.05)  # W = y
+    gy = (2.0 * (pts[..., 0] / max(1e-6, domain_x_m)) - 1.0).clamp(-1.05, 1.05)  # H = x
+    grid = torch.stack([gx, gy], dim=-1).unsqueeze(2)  # (B, N, 1, 2)
+    sampled = F.grid_sample(
+        field_bchw, grid, mode="bilinear", padding_mode=padding_mode, align_corners=True,
+    )  # (B, C, N, 1)
+    sampled = sampled.squeeze(-1).transpose(1, 2)  # (B, N, C)
+    return sampled.reshape(b, *spatial_shape, c)
+
+
+def decode_amoeba_batch(
+    state: AmoebaState,
+    cfg: AmoebaConfig,
+    fourier_basis: torch.Tensor,
+    cos_a: torch.Tensor,
+    sin_a: torch.Tensor,
+    faces: torch.Tensor,
+    terrain_depth_b1hw: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Decode batched unconstrained ``AmoebaState`` into watertight 3D polyhedra & physical stats.
+
+    All operations are strictly vectorized across ``(B, K)`` with zero Python loops and
+    guaranteed watertight outward-normal meshes strictly below terrain.
+    """
+    b, k = state.z_top_raw.shape
+    s_n, m_n = cfg.n_slices, cfg.n_angles
+    margin_x = 0.04 * cfg.domain_x_m
+    margin_y = 0.04 * cfg.domain_y_m
+
+    # 1. Center XY & zero-mean slice drift (clamped smoothly to domain)
+    c_sig = torch.sigmoid(state.center_xy_raw)  # (B, K, 2)
+    cx_base = margin_x + (cfg.domain_x_m - 2.0 * margin_x) * c_sig[..., 0]
+    cy_base = margin_y + (cfg.domain_y_m - 2.0 * margin_y) * c_sig[..., 1]
+    base_xy = torch.stack([cx_base, cy_base], dim=-1)  # (B, K, 2)
+
+    # Bound drift magnitude smoothly (~ +/- 450 m) so slices stay coherent
+    drift_raw = 4.5 * torch.tanh(state.slice_drift_xy / 4.5)
+    drift = (drift_raw - drift_raw.mean(dim=2, keepdim=True)) * cfg.scale_m  # (B, K, S, 2)
+    xy = base_xy.unsqueeze(2) + drift  # (B, K, S, 2)
+    xy = torch.stack([
+        xy[..., 0].clamp(0.0, cfg.domain_x_m),
+        xy[..., 1].clamp(0.0, cfg.domain_y_m),
+    ], dim=-1)
+
+    # 2. Terrain-clamped strictly monotonic slice depths z_0 < z_1 < ... < z_{S-1}
+    if terrain_depth_b1hw is not None:
+        z_terr = sample_map_at_xy(
+            terrain_depth_b1hw, xy[:, :, 0, :], cfg.domain_x_m, cfg.domain_y_m,
+        ).squeeze(-1) + cfg.min_clearance_m  # (B, K)
+    else:
+        z_terr = xy.new_full((b, k), cfg.min_clearance_m)
+
+    max_z_top = (cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1) - 10.0)
+    z0_span = (max_z_top - z_terr).clamp_min(10.0)
+    z0 = z_terr + z0_span * torch.sigmoid(state.z_top_raw)  # (B, K)
+
+    dz_span = cfg.max_slice_dz_m - cfg.min_slice_dz_m
+    dz = cfg.min_slice_dz_m + dz_span * torch.sigmoid(state.dz_raw)  # (B, K, S-1)
+    z_cum = torch.cumsum(dz, dim=-1)  # (B, K, S-1)
+    total_h = z_cum[..., -1].clamp_min(1.0)
+    avail_h = (cfg.z_floor_m - z0).clamp_min(cfg.min_slice_dz_m * (s_n - 1))
+    scale_h = torch.minimum(torch.ones_like(total_h), avail_h / total_h)
+    z_all = torch.cat([z0.unsqueeze(-1), z0.unsqueeze(-1) + z_cum * scale_h.unsqueeze(-1)], dim=-1)  # (B, K, S)
+
+    # 3. Smooth positive Fourier radial contours (B, K, S, M)
+    # fourier_basis: (M, 1 + 2H)
+    raw_r = torch.einsum("bksc,mc->bksm", state.radial_coeffs, fourier_basis)
+    radii = cfg.min_radius_m + (cfg.max_radius_m - cfg.min_radius_m) * torch.sigmoid(raw_r)
+
+    # 4. Assemble watertight triangle vertices (B, K, S*M + 2, 3)
+    x_ring = xy[..., 0:1] + radii * cos_a.view(1, 1, 1, m_n)
+    y_ring = xy[..., 1:2] + radii * sin_a.view(1, 1, 1, m_n)
+    z_ring = z_all.unsqueeze(-1).expand_as(x_ring)
+    ring_verts = torch.stack([x_ring, y_ring, z_ring], dim=-1).reshape(b, k, s_n * m_n, 3)
+
+    top_c = torch.stack([xy[:, :, 0, 0], xy[:, :, 0, 1], z_all[:, :, 0]], dim=-1).unsqueeze(2)
+    bot_c = torch.stack([xy[:, :, -1, 0], xy[:, :, -1, 1], z_all[:, :, -1]], dim=-1).unsqueeze(2)
+    verts = torch.cat([ring_verts, top_c, bot_c], dim=2)  # (B, K, V, 3)
+
+    # 5. Physical density contrast & smooth existence probability
+    rho_mid = 0.5 * (cfg.rho_min + cfg.rho_max)
+    rho_half = 0.5 * (cfg.rho_max - cfg.rho_min)
+    rho = rho_mid + rho_half * torch.tanh(state.rho_raw)  # (B, K)
+    exist_prob = torch.sigmoid(state.exist_logit)         # (B, K)
+
+    vol_flat, ctr_flat = mesh_volume_and_centroid(verts.reshape(b * k, -1, 3), faces)
+    volume = vol_flat.reshape(b, k)
+    centroid = ctr_flat.reshape(b, k, 3)
+
+    return {
+        "verts": verts,           # (B, K, V, 3)
+        "z_all": z_all,           # (B, K, S)
+        "xy": xy,                 # (B, K, S, 2)
+        "radii": radii,           # (B, K, S, M)
+        "rho": rho,               # (B, K)
+        "exist_prob": exist_prob, # (B, K)
+        "exist_logit": state.exist_logit,
+        "volume": volume,         # (B, K)
+        "centroid": centroid,     # (B, K, 3)
+    }
+
+
+def amoeba_batch_forward_gz(
+    decoded: dict[str, torch.Tensor],
+    faces: torch.Tensor,
+    stations_bn3: torch.Tensor,
+    station_chunk: int = 192,
+    use_exist_gate: bool = True,
+    g_const: float = G_MGAL,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Evaluate exact analytical Pohanka ``gz`` for ``(B, K)`` decoded amoebas in one batched pass.
+
+    Args:
+        decoded: output dict from ``decode_amoeba_batch``.
+        faces: ``(F, 3)`` triangle indices.
+        stations_bn3: ``(B, N, 3)`` station coordinates in metres.
+        station_chunk: chunk size along ``N`` to keep peak MPS memory low.
+        use_exist_gate: if True, multiply each body's ``rho`` by its smooth ``exist_prob``.
+
+    Returns:
+        ``(gz_total (B, N), gz_per_body (B, K, N))`` in mGal.
+    """
+    verts = decoded["verts"]  # (B, K, V, 3)
+    b, k, v_n, _ = verts.shape
+    n_obs = stations_bn3.shape[1]
+    eff_rho = decoded["rho"] * decoded["exist_prob"] if use_exist_gate else decoded["rho"]
+
+    st_rep = stations_bn3.unsqueeze(1).expand(b, k, n_obs, 3).reshape(b * k, n_obs, 3)
+    gz_bk = pohanka_mesh_gz(
+        verts.reshape(b * k, v_n, 3),
+        faces,
+        eff_rho.reshape(b * k),
+        st_rep,
+        station_chunk=station_chunk,
+        g_const=g_const,
+    ).reshape(b, k, n_obs)
+    return gz_bk.sum(dim=1), gz_bk
+
+
+def amoeba_batch_smoothness(state: AmoebaState, cfg: AmoebaConfig, weights_bk: torch.Tensor | None = None) -> torch.Tensor:
+    """Geological smoothness regularizer for batched ``AmoebaState``."""
+    b, k = state.z_top_raw.shape
+    w = torch.ones((b, k), device=state.z_top_raw.device, dtype=state.z_top_raw.dtype) if weights_bk is None else weights_bk
+    w_sum = w.sum().clamp_min(1.0)
+
+    # 1. Angular harmonic roughness weighted by h^2
+    h_pen = state.radial_coeffs.new_zeros((b, k))
+    for h in range(1, cfg.n_harmonics + 1):
+        ch = state.radial_coeffs[:, :, :, 2 * h - 1 : 2 * h + 1]
+        h_pen = h_pen + (h * h) * (ch * ch).mean(dim=(-1, -2))
+
+    # 2. Slice-to-slice second-order curvature & drift smoothness
+    if cfg.n_slices >= 3:
+        r_d2 = state.radial_coeffs[:, :, 2:, :] - 2.0 * state.radial_coeffs[:, :, 1:-1, :] + state.radial_coeffs[:, :, :-2, :]
+        r_curv = (r_d2 * r_d2).mean(dim=(-1, -2))
+        c_d2 = state.slice_drift_xy[:, :, 2:, :] - 2.0 * state.slice_drift_xy[:, :, 1:-1, :] + state.slice_drift_xy[:, :, :-2, :]
+        c_curv = (c_d2 * c_d2).mean(dim=(-1, -2))
+    else:
+        r_curv = h_pen.new_zeros((b, k))
+        c_curv = h_pen.new_zeros((b, k))
+    c_d1 = state.slice_drift_xy[:, :, 1:, :] - state.slice_drift_xy[:, :, :-1, :]
+    c_shear = (c_d1 * c_d1).mean(dim=(-1, -2))
+    # Encourage reasonable per-slice dz uniformity (avoid collapsed paper-thin slices)
+    dz_d1 = state.dz_raw[:, :, 1:] - state.dz_raw[:, :, :-1]
+    dz_var = (dz_d1 * dz_d1).mean(dim=-1)
+
+    per_body = 0.04 * h_pen + 0.20 * r_curv + 0.40 * c_curv + 0.04 * c_shear + 0.05 * dz_var
+    return (per_body * w).sum() / w_sum
+
+
+@torch.no_grad()
+def rasterize_decoded_amoeba(
+    decoded: dict[str, torch.Tensor],
+    batch_idx: int = 0,
+    exist_thresh: float = 0.5,
+    nx: int = 64,
+    ny: int = 64,
+    nz: int = 32,
+    cell: float = 50.0,
+) -> torch.Tensor:
+    """Rasterize active bodies of sample ``batch_idx`` from ``decode_amoeba_batch`` to ``(nz, nx, ny)``."""
+    z_all_k = decoded["z_all"][batch_idx]      # (K, S)
+    xy_k = decoded["xy"][batch_idx]            # (K, S, 2)
+    rad_k = decoded["radii"][batch_idx]        # (K, S, M)
+    rho_k = decoded["rho"][batch_idx]          # (K,)
+    prob_k = decoded["exist_prob"][batch_idx]  # (K,)
+
+    dev, dt = z_all_k.device, z_all_k.dtype
+    k_n, s_n, m_n = rad_k.shape
+    xs = (torch.arange(nx, device=dev, dtype=dt) + 0.5) * cell
+    ys = (torch.arange(ny, device=dev, dtype=dt) + 0.5) * cell
+    zs = (torch.arange(nz, device=dev, dtype=dt) + 0.5) * cell
+    xx, yy = torch.meshgrid(xs, ys, indexing="ij")
+    out = torch.zeros((nz, nx, ny), device=dev, dtype=dt)
+    dtheta = 2.0 * math.pi / m_n
+
+    for ik in range(k_n):
+        if float(prob_k[ik].item()) < exist_thresh:
+            continue
+        z_all = z_all_k[ik]
+        xy = xy_k[ik]
+        radii = rad_k[ik]
+        rho_val = rho_k[ik]
+        for iz in range(nz):
+            zv = zs[iz]
+            if zv < z_all[0] or zv > z_all[-1]:
+                continue
+            s_idx = int(torch.searchsorted(z_all, zv, right=True).item()) - 1
+            s_idx = max(0, min(s_n - 2, s_idx))
+            w_z = (zv - z_all[s_idx]) / (z_all[s_idx + 1] - z_all[s_idx]).clamp_min(1e-6)
+            cx = (1.0 - w_z) * xy[s_idx, 0] + w_z * xy[s_idx + 1, 0]
+            cy = (1.0 - w_z) * xy[s_idx, 1] + w_z * xy[s_idx + 1, 1]
+            r_ring = (1.0 - w_z) * radii[s_idx] + w_z * radii[s_idx + 1]
+
+            dx = xx - cx
+            dy = yy - cy
+            dist = torch.sqrt(dx * dx + dy * dy + 1e-12)
+            ang = torch.atan2(dy, dx) % (2.0 * math.pi)
+            pos = ang / dtheta
+            m0 = torch.floor(pos).long() % m_n
+            m1 = (m0 + 1) % m_n
+            a_local = (pos - torch.floor(pos)) * dtheta
+            r0 = r_ring[m0]
+            r1 = r_ring[m1]
+            denom = r1 * torch.sin(dtheta - a_local) + r0 * torch.sin(a_local)
+            r_edge = (r0 * r1 * math.sin(dtheta)) / denom.clamp_min(1e-6)
+            out[iz] = torch.where(dist <= r_edge, out[iz] + rho_val, out[iz])
 
     return out
