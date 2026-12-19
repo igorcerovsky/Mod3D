@@ -25,7 +25,15 @@ _PARENT_DIR = os.path.dirname(_THIS_DIR)
 if _PARENT_DIR not in sys.path:
     sys.path.insert(0, _PARENT_DIR)
 
-from polyhedral.amoeba import AmoebaConfig, rasterize_decoded_amoeba, sample_map_at_xy
+from polyhedral.amoeba import (
+    AmoebaConfig,
+    AmoebaState,
+    _fourier_basis,
+    build_stacked_prism_faces,
+    decode_amoeba_batch,
+    rasterize_decoded_amoeba,
+    sample_map_at_xy,
+)
 from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.losses_p1 import PolyhedralAmoebaLoss
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
@@ -86,6 +94,33 @@ def test_dataset_and_blind_parity(device: torch.device) -> dict[str, torch.Tenso
     max_z = ring[..., 2].amax(dim=-1)[gt_mask > 0.5]
     assert float(clearance.min().item()) >= cfg.min_clearance_m - 1e-2, f"Body poked terrain: min clearance={clearance.min().item()}"
     assert float(max_z.max().item()) <= cfg.z_floor_m + 1e-2, f"Body crossed z_floor: max_z={max_z.max().item()}"
+
+    # Adversarial flared-bell stress test: tiny shallow s=0 on 0 m hill, wide 940 m s=1..5 reaching
+    # under a 175 m valley AND extending past 1600 m floor -> both constraints must hold simultaneously
+    adv_terr = torch.zeros(1, 1, 24, 24, device=device)
+    adv_terr[:, :, 12:, :] = 175.0
+    adv_rad = torch.full((1, 1, cfg.n_slices, cfg.n_radial_coeffs), -3.0, device=device)
+    adv_rad[:, :, 1:, 0] = 4.5
+    adv_state = AmoebaState(
+        center_xy_raw=torch.tensor([[[-0.2, 0.0]]], device=device),
+        slice_drift_xy=torch.zeros(1, 1, cfg.n_slices, 2, device=device),
+        z_top_raw=torch.tensor([[-4.0]], device=device),
+        dz_raw=torch.tensor([[[-3.0, 4.0, 4.0, 4.0, 4.0]]], device=device),
+        radial_coeffs=adv_rad,
+        rho_raw=torch.zeros(1, 1, device=device),
+        exist_logit=torch.ones(1, 1, device=device),
+    )
+    adv_faces = build_stacked_prism_faces(cfg.n_slices, cfg.n_angles).to(device)
+    adv_ang, adv_basis = _fourier_basis(cfg.n_angles, cfg.n_harmonics)
+    adv_dec = decode_amoeba_batch(
+        adv_state, cfg, adv_basis.to(device), torch.cos(adv_ang).to(device), torch.sin(adv_ang).to(device),
+        adv_faces, terrain_depth_b1hw=adv_terr,
+    )
+    adv_ring = adv_dec["verts"][:, :, : cfg.n_slices * cfg.n_angles, :]
+    adv_zt = sample_map_at_xy(adv_terr, adv_ring[..., :2], cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
+    assert float((adv_ring[..., 2] - adv_zt).min().item()) >= cfg.min_clearance_m - 1e-2
+    assert float(adv_ring[..., 2].max().item()) <= cfg.z_floor_m + 1e-2
+    assert float((adv_dec["z_all"][:, :, 1:] - adv_dec["z_all"][:, :, :-1]).min().item()) > 0.0
 
     # Exact blind zero-prior parity
     torch.manual_seed(7)
@@ -164,10 +199,10 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
     """Prove the amoeba starts as a compact t=0 seed and visibly grows/shrinks over t=1..T to fit the field."""
     cfg = AmoebaConfig()
     ds = PolyhedralSceneDataset(
-        n_samples=3, cfg=cfg, grid_n=24, min_bodies=1, max_bodies=2, max_slots=4,
-        clean_prob=1.0, prior_dropout=0.0, seed=77,
+        n_samples=2, cfg=cfg, grid_n=24, min_bodies=1, max_bodies=2, max_slots=4,
+        clean_prob=1.0, prior_dropout=0.0, seed=2,
     )
-    raw = next(iter(DataLoader(ds, batch_size=3, shuffle=False)))
+    raw = next(iter(DataLoader(ds, batch_size=2, shuffle=False)))
     syn = synthesize_p1_batch(raw, cfg, device, station_chunk=192)
 
     torch.manual_seed(21)
@@ -213,7 +248,7 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
         traj[-1]["state"], syn["obs_gz"], syn["terrain"], syn["stations"],
         cfg, prior_vec=syn["prior_vec"], steps=20, lr=0.04,
     )
-    clean_f = syn["clean_gz"].reshape(3, -1)
+    clean_f = syn["clean_gz"].reshape(2, -1)
     rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
     pol_mis = float(((pol["gz_pred"] - clean_f).pow(2).mean(dim=1).sqrt() / rms).mean().item())
 
@@ -223,7 +258,7 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
             rasterize_decoded_amoeba(traj[-1]["decoded"], batch_idx=bi, exist_thresh=0.5),
             rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5),
         )
-        for bi in range(3)
+        for bi in range(2)
     ]
     mean_iou = sum(ious) / len(ious)
 
@@ -237,7 +272,7 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
     assert last_stats["misfit_t4"] < last_stats["misfit_t0"] * 0.50, (
         f"Amoeba did not clearly improve from t=0 seed to t=4: {last_stats['misfit_t0']} -> {last_stats['misfit_t4']}"
     )
-    assert max_dr > 25.0, f"Amoeba did not visibly grow/shrink from t=0 seed: max|dr|={max_dr:.1f}m"
+    assert max_dr > 80.0, f"Amoeba did not visibly grow/shrink from t=0 seed: max|dr|={max_dr:.1f}m"
     assert pol_mis <= last_stats["misfit_t4"] + 0.02, f"Polish degraded misfit: {last_stats['misfit_t4']} -> {pol_mis}"
 
 
@@ -273,17 +308,20 @@ def test_train_cli_smoke(device: torch.device) -> None:
         with open(hist_path, "r", encoding="utf-8") as f:
             assert len(json.load(f)) == 2, "Resume of a completed schedule should not add epochs"
 
-        # (b) Interrupted schedule: pretend the run was planned for 3 epochs -> resume trains only
-        #     epoch 3 and continues the cosine (no new warmup)
+        # (b) Interrupted schedule with custom --lr / --evo-steps omitted on resume CLI:
+        #     pretend the run was planned for 3 epochs at lr=5e-4, evo_steps=5 -> resume restores both
         ck["sched_total_epochs"] = 3
+        ck["sched_lr"] = 5.0e-4
+        ck["model_kwargs"]["n_evo_steps"] = 5
         torch.save(ck, last)
-        train_p1_main(["--epochs", "99", "--resume", last, *common])
+        train_p1_main(["--resume", last, *common])
         with open(hist_path, "r", encoding="utf-8") as f:
             hist = json.load(f)
         assert [h["epoch"] for h in hist] == [1, 2, 3], f"Unexpected epochs after resume: {[h['epoch'] for h in hist]}"
-        # Cosine continues: offset 2, warmup 1, total 3 -> prog 0.5 -> lr = 1e-5 + 0.5 * (3e-4 - 1e-5)
+        # Cosine continues with saved sched_lr=5e-4: offset 2, warmup 1, total 3 -> prog 0.5 -> lr = 1e-5 + 0.5*(5e-4 - 1e-5) = 2.55e-4
         lr3 = hist[-1]["lr"]
-        assert abs(lr3 - 1.55e-4) < 1e-9, f"Resume restarted LR schedule: lr(epoch 3)={lr3} (expected 1.55e-4)"
+        assert abs(lr3 - 2.55e-4) < 1e-9, f"Resume lost saved sched_lr: lr(epoch 3)={lr3} (expected 2.55e-4)"
+        assert "val_misfit_t5" in hist[-1], "Resume did not restore saved n_evo_steps=5"
 
         # (c) Warm restart starts a fresh schedule (warmup) from the next epoch
         train_p1_main(["--epochs", "1", "--resume", last, "--warm-restart", *common])

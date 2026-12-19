@@ -393,7 +393,9 @@ def build_argparser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
     args = build_argparser().parse_args(argv)
+    explicit_evo_steps = any(a == "--evo-steps" or a.startswith("--evo-steps=") for a in raw_argv)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     os.makedirs(args.save_dir, exist_ok=True)
@@ -412,7 +414,9 @@ def main(argv: list[str] | None = None) -> None:
             if key in mk and int(mk[key]) != int(getattr(args, attr)):
                 print(f"[resume] overriding --{attr.replace('_', '-')} {getattr(args, attr)} -> {mk[key]} (from checkpoint)", flush=True)
                 setattr(args, attr, int(mk[key]))
-        # n_evo_steps / station_chunk do not change parameter shapes: CLI values are honoured
+        if "n_evo_steps" in mk and not explicit_evo_steps and int(mk["n_evo_steps"]) != int(args.evo_steps):
+            print(f"[resume] restoring --evo-steps {mk['n_evo_steps']} from checkpoint", flush=True)
+            args.evo_steps = int(mk["n_evo_steps"])
 
     model = PolyhedralAmoebaNet(
         cfg=cfg,
@@ -440,6 +444,9 @@ def main(argv: list[str] | None = None) -> None:
     history: list[dict] = []
     sched_start = 1
     sched_total = int(args.epochs)
+    sched_lr = float(args.lr)
+    sched_min_lr = float(args.min_lr)
+    sched_warmup = int(args.warmup_epochs)
 
     if ckpt is not None:
         model.load_state_dict(ckpt["model_state"])
@@ -451,10 +458,14 @@ def main(argv: list[str] | None = None) -> None:
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         if args.warm_restart:
             sched_start, sched_total = start_epoch, int(args.epochs)
+            sched_lr, sched_min_lr, sched_warmup = float(args.lr), float(args.min_lr), int(args.warmup_epochs)
         else:
-            # Continue the original schedule (pre-metadata checkpoints: assume it began at epoch 1)
+            # Continue the original schedule (pre-metadata checkpoints: fall back to CLI flags)
             sched_start = int(ckpt.get("sched_start_epoch", 1))
             sched_total = int(ckpt.get("sched_total_epochs", args.epochs))
+            sched_lr = float(ckpt.get("sched_lr", args.lr))
+            sched_min_lr = float(ckpt.get("sched_min_lr", args.min_lr))
+            sched_warmup = int(ckpt.get("sched_warmup_epochs", args.warmup_epochs))
         hist_path = os.path.join(args.save_dir, "history_p1.json")
         if os.path.exists(hist_path):
             try:
@@ -481,11 +492,11 @@ def main(argv: list[str] | None = None) -> None:
 
     def _lr_for_epoch(epoch: int) -> float:
         ep_offset = epoch - sched_start
-        if ep_offset < args.warmup_epochs:
-            return args.lr * float(ep_offset + 1) / float(max(1, args.warmup_epochs))
-        prog = float(ep_offset - args.warmup_epochs) / float(max(1, sched_total - args.warmup_epochs))
+        if ep_offset < sched_warmup:
+            return sched_lr * float(ep_offset + 1) / float(max(1, sched_warmup))
+        prog = float(ep_offset - sched_warmup) / float(max(1, sched_total - sched_warmup))
         prog = min(1.0, max(0.0, prog))
-        return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
+        return sched_min_lr + 0.5 * (sched_lr - sched_min_lr) * (1.0 + math.cos(math.pi * prog))
 
     def _binary_weight(epoch: int) -> float:
         frac = float(epoch - sched_start) / float(max(1, sched_total - 1))
@@ -614,6 +625,9 @@ def main(argv: list[str] | None = None) -> None:
             "best_sel": max(best_sel, val_res["sel"]),
             "sched_start_epoch": sched_start,
             "sched_total_epochs": sched_total,
+            "sched_lr": sched_lr,
+            "sched_min_lr": sched_min_lr,
+            "sched_warmup_epochs": sched_warmup,
             "cfg": asdict(cfg),
             "model_kwargs": {
                 "max_slots": args.max_slots,

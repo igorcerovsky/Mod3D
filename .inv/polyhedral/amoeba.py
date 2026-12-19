@@ -546,22 +546,26 @@ def decode_amoeba_batch(
     x_ring = xy[..., 0:1] + radii * cos_a.view(1, 1, 1, m_n)
     y_ring = xy[..., 1:2] + radii * sin_a.view(1, 1, 1, m_n)
 
-    # 4b. Per-vertex terrain clearance: wide/shallow bodies (e.g. sediment basins) can otherwise
-    # poke above undulating ground away from the top-slice centre. Shift the body down rigidly,
-    # and softly re-clamp bottom slices to z_floor_m if the shift crosses the domain floor.
+    # 4b. Per-vertex terrain & floor clearance: anchor slice 0 on the top-ring max terrain
+    # and apply an exact piecewise-linear floor clamp above z_piv = max(z_top, max(z_req))
+    # so EVERY ring vertex is guaranteed >= z_terr + min_clearance_m AND <= z_floor_m.
     if terrain_depth_b1hw is not None:
         ring_xy = torch.stack([x_ring, y_ring], dim=-1)  # (B, K, S, M, 2)
         z_terr_v = sample_map_at_xy(
             terrain_depth_b1hw, ring_xy, cfg.domain_x_m, cfg.domain_y_m,
         ).squeeze(-1)  # (B, K, S, M)
-        violation = (z_terr_v + cfg.min_clearance_m - z_all.unsqueeze(-1)).amax(dim=(-1, -2))  # (B, K)
+        z_req_s = z_terr_v.amax(dim=-1) + cfg.min_clearance_m  # (B, K, S)
+        violation = (z_req_s - z_all).amax(dim=-1)             # (B, K)
         terrain_shift = F.relu(violation)
         z_shifted = z_all + terrain_shift.unsqueeze(-1)
-        z_top_s = z_shifted[..., 0].clamp_max(cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1))
-        span_s = (z_shifted[..., -1] - z_shifted[..., 0]).clamp_min(1.0)
-        avail_s = (cfg.z_floor_m - z_top_s).clamp_min(cfg.min_slice_dz_m * (s_n - 1))
-        scale_s = torch.minimum(torch.ones_like(span_s), avail_s / span_s)
-        z_all = z_top_s.unsqueeze(-1) + (z_shifted - z_shifted[..., 0:1]) * scale_s.unsqueeze(-1)
+        max_top_allow = cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1)
+        z_piv = torch.maximum(z_shifted[..., 0], z_req_s.amax(dim=-1)).clamp_max(max_top_allow)  # (B, K)
+        above_piv = F.relu(z_shifted - z_piv.unsqueeze(-1))
+        below_piv = torch.minimum(z_shifted, z_piv.unsqueeze(-1))
+        avail_s = (cfg.z_floor_m - z_piv).clamp_min(1.0)
+        span_s = (z_shifted[..., -1] - z_piv).clamp_min(1.0)
+        alpha_s = torch.minimum(torch.ones_like(span_s), avail_s / span_s)
+        z_all = below_piv + above_piv * alpha_s.unsqueeze(-1)
     else:
         terrain_shift = z_all.new_zeros((b, k))
 
