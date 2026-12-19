@@ -112,7 +112,8 @@ flowchart LR
 - `dataset_p1.py` — Infinite on-the-fly multi-body polyhedral scene generator (`air_cavity`, `water_cavity`, `coal_light`, `sediment_basin`, `salt_dome`, `mafic_intrusion`, `ore_body`) + batched MPS/CPU Pohanka synthesis.
 - `losses_p1.py` — Hungarian bipartite matching + multi-step deep-supervised `PolyhedralAmoebaLoss`.
 - `model_p1.py` — `PolyhedralAmoebaNet` (`2.24M` params) and `polish_amoeba_state`.
-- `train_p1.py` — Training loop with EMA validation, 3D voxelized IoU benchmarking, per-step `t=0..T` misfit logging, checkpointing, and XZ evolution preview PNG (`evolution_preview.png`).
+- `dashboard_p1.py` — Interactive HTML5/WebGL2 `p1` training dashboard (`dashboard.html`) with live `file://` polling, 4-panel 3D + Residual + 2D Surface Gravity Field viewer, `2D | 3D | 2D+3D` profile, `p1` KPI/SVG charts, and an interactive **`Amoeba Step` (`t=0 Seed .. Final | Polish | ▶ Grow`)** animation player (`--sync-dir` / `--watch` CLI supported for running jobs).
+- `train_p1.py` — Training loop with EMA validation, 3D voxelized IoU benchmarking, live WebGL2 dashboard sidecars, checkpointing, and XZ evolution preview PNG (`evolution_preview.png`).
 - `test_phase0.py` — Phase-0 physics, autograd, manifold, and pure-gradient evolution tests.
 - `test_p1.py` — Phase-1 orientation, dataset/blind-parity, grad-flow, overfit grow/shrink + polish, and CLI smoke tests.
 

@@ -236,16 +236,15 @@ class PolyhedralAmoebaLoss(nn.Module):
         p_ex = pred_dec["exist_prob"]
         l_bin = (p_ex * (1.0 - p_ex)).mean()
 
-        total = (
-            self.lambda_data * l_data
-            + self.lambda_geom * l_geom
-            + self.lambda_rho * l_rho
-            + self.lambda_exist * l_exist
-            + self.lambda_smooth * l_smooth
-            + self.lambda_repulse * l_rep
-            + self.lambda_prior * l_prior
-            + self.lambda_binary * l_bin
-        )
+        w_data = self.lambda_data * l_data
+        w_geom = self.lambda_geom * l_geom
+        w_rho = self.lambda_rho * l_rho
+        w_exist = self.lambda_exist * l_exist
+        w_smooth = self.lambda_smooth * l_smooth
+        w_rep = self.lambda_repulse * l_rep
+        w_prior = self.lambda_prior * l_prior
+        w_bin = self.lambda_binary * l_bin
+        total = w_data + w_geom + w_rho + w_exist + w_smooth + w_rep + w_prior + w_bin
         stats = {
             "total": float(total.detach().item()),
             "data": float(rel_l2.mean().detach().item()),
@@ -256,6 +255,14 @@ class PolyhedralAmoebaLoss(nn.Module):
             "repulse": float(l_rep.detach().item()),
             "prior": float(l_prior.detach().item()),
             "binary": float(l_bin.detach().item()),
+            "w_data": float(w_data.detach().item()),
+            "w_geom": float(w_geom.detach().item()),
+            "w_rho": float(w_rho.detach().item()),
+            "w_exist": float(w_exist.detach().item()),
+            "w_smooth": float(w_smooth.detach().item()),
+            "w_repulse": float(w_rep.detach().item()),
+            "w_prior": float(w_prior.detach().item()),
+            "w_binary": float(w_bin.detach().item()),
         }
         return total, stats, rel_l2.mean()
 
@@ -283,6 +290,8 @@ class PolyhedralAmoebaLoss(nn.Module):
         step_misfits: list[float] = []
         step_rel_tensors: list[torch.Tensor] = []
         final_stats: dict[str, float] = {}
+        wcomp_keys = ("w_data", "w_geom", "w_rho", "w_exist", "w_smooth", "w_repulse", "w_prior", "w_binary")
+        wcomp_acc = {k: 0.0 for k in wcomp_keys}
         for t, (rec, wt) in enumerate(zip(trajectory, step_weights)):
             lt, st, rel_t = self._step_loss(
                 rec["state"], rec["decoded"], rec["gz_pred"],
@@ -291,6 +300,8 @@ class PolyhedralAmoebaLoss(nn.Module):
             total_loss = total_loss + wt * lt
             step_misfits.append(st["data"])
             step_rel_tensors.append(rel_t)
+            for wk in wcomp_keys:
+                wcomp_acc[wk] += wt * st[wk]
             if t == n_steps - 1:
                 final_stats = dict(st)
 
@@ -300,9 +311,15 @@ class PolyhedralAmoebaLoss(nn.Module):
             l_mono = l_mono + F.relu(step_rel_tensors[t] - step_rel_tensors[t - 1])
 
         l_sal = _salience_heatmap_loss(salience_tok, tok_coords_01, gt_dec, gt_mask, self.cfg)
-        total_loss = total_loss + self.lambda_salience * l_sal + self.lambda_mono * l_mono
+        w_sal = self.lambda_salience * l_sal
+        w_mono = self.lambda_mono * l_mono
+        total_loss = total_loss + w_sal + w_mono
         final_stats["salience"] = float(l_sal.detach().item())
         final_stats["mono"] = float(l_mono.detach().item())
+        for wk, wv in wcomp_acc.items():
+            final_stats[wk] = wv
+        final_stats["w_salience"] = float(w_sal.detach().item())
+        final_stats["w_mono"] = float(w_mono.detach().item())
         final_stats["loss_total"] = float(total_loss.detach().item())
         for t, m_val in enumerate(step_misfits):
             final_stats[f"misfit_t{t}"] = m_val

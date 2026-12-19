@@ -31,6 +31,7 @@ if _PARENT_DIR not in _cur_pp.split(os.pathsep):
     os.environ["PYTHONPATH"] = f"{_PARENT_DIR}{os.pathsep}{_cur_pp}" if _cur_pp else _PARENT_DIR
 
 from polyhedral.amoeba import AmoebaConfig, amoeba_batch_forward_gz, rasterize_decoded_amoeba
+from polyhedral.dashboard_p1 import PolyhedralDashboardMonitor
 from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.losses_p1 import PolyhedralAmoebaLoss, hungarian_match_amoebas
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
@@ -211,6 +212,49 @@ def _save_evolution_preview(
     plt.close(fig)
 
 
+_WLOSS_NAMES = ("data", "geom", "rho", "exist", "salience", "smooth", "repulse", "prior", "mono", "binary")
+
+
+def _concat_decoded_list(dec_list: list[dict[str, torch.Tensor]], max_n: int) -> dict[str, torch.Tensor]:
+    out = {}
+    for k in dec_list[0].keys():
+        out[k] = torch.cat([d[k].detach().cpu() for d in dec_list], dim=0)[:max_n]
+    return out
+
+
+def _concat_vis_bundles(
+    syn_list: list[dict[str, torch.Tensor]],
+    out_list: list[dict],
+    pol_list: list[dict] | None,
+    max_n: int,
+) -> tuple[dict[str, torch.Tensor], dict, dict | None]:
+    vis_syn = {
+        "obs_gz": torch.cat([s["obs_gz"].detach().cpu() for s in syn_list], dim=0)[:max_n],
+        "clean_gz": torch.cat([s["clean_gz"].detach().cpu() for s in syn_list], dim=0)[:max_n],
+        "terrain": torch.cat([s["terrain"].detach().cpu() for s in syn_list], dim=0)[:max_n],
+        "stations": torch.cat([s["stations"].detach().cpu() for s in syn_list], dim=0)[:max_n],
+        "prior_vec": torch.cat([s["prior_vec"].detach().cpu() for s in syn_list], dim=0)[:max_n],
+        "gt_mask": torch.cat([s["gt_mask"].detach().cpu() for s in syn_list], dim=0)[:max_n],
+        "gt_dec": _concat_decoded_list([s["gt_dec"] for s in syn_list], max_n),
+    }
+    n_steps = len(out_list[0]["trajectory"])
+    traj = []
+    for t in range(n_steps):
+        traj.append({
+            "step": t,
+            "decoded": _concat_decoded_list([o["trajectory"][t]["decoded"] for o in out_list], max_n),
+            "gz_pred": torch.cat([o["trajectory"][t]["gz_pred"].detach().cpu() for o in out_list], dim=0)[:max_n],
+        })
+    vis_out = {"trajectory": traj, "final": traj[-1]}
+    vis_pol = None
+    if pol_list and len(pol_list) == len(syn_list):
+        vis_pol = {
+            "decoded": _concat_decoded_list([p["decoded"] for p in pol_list], max_n),
+            "gz_pred": torch.cat([p["gz_pred"].detach().cpu() for p in pol_list], dim=0)[:max_n],
+        }
+    return vis_syn, vis_out, vis_pol
+
+
 @torch.no_grad()
 def evaluate_p1(
     model: PolyhedralAmoebaNet,
@@ -219,8 +263,9 @@ def evaluate_p1(
     cfg: AmoebaConfig,
     iou_max_samples: int = 16,
     polish_steps: int = 0,
-) -> tuple[dict[str, float], dict]:
-    """Run deterministic validation across fixed scenes, returning summary metrics & first-batch output."""
+    vis_max_samples: int = 12,
+) -> tuple[dict[str, float], dict, tuple[dict[str, torch.Tensor], dict, dict | None] | None]:
+    """Run deterministic validation across fixed scenes, returning summary metrics, first output, and vis bundle."""
     model.eval()
     n_evo = model.n_evo_steps
     accum: dict[str, float] = {
@@ -236,6 +281,8 @@ def evaluate_p1(
         "misfit_hard": 0.0,
         "misfit_drop": 0.0,
     }
+    for wn in _WLOSS_NAMES:
+        accum[f"wloss_{wn}"] = 0.0
     for t in range(n_evo + 1):
         accum[f"misfit_t{t}"] = 0.0
     if polish_steps > 0:
@@ -246,7 +293,12 @@ def evaluate_p1(
     n_scenes = 0
     n_matched_total = 0
     n_iou_done = 0
+    n_pol_batches = 0
     first_out = None
+    vis_syns: list[dict[str, torch.Tensor]] = []
+    vis_outs: list[dict] = []
+    vis_pols: list[dict] = []
+    vis_collected = 0
 
     for bi_idx, syn in enumerate(val_batches):
         out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
@@ -262,6 +314,8 @@ def evaluate_p1(
         accum["rho_loss"] += stats["rho"]
         accum["exist"] += stats["exist"]
         accum["misfit_drop"] += stats["misfit_drop"]
+        for wn in _WLOSS_NAMES:
+            accum[f"wloss_{wn}"] += stats.get(f"w_{wn}", 0.0)
         for t in range(n_evo + 1):
             accum[f"misfit_t{t}"] += stats[f"misfit_t{t}"]
 
@@ -269,6 +323,11 @@ def evaluate_p1(
         matches = hungarian_match_amoebas(final_dec, syn["gt_dec"], syn["gt_mask"], cfg)
         b_sz = syn["obs_gz"].shape[0]
         n_scenes += b_sz
+        need_vis = vis_max_samples > 0 and vis_collected < vis_max_samples
+        if need_vis:
+            vis_syns.append(syn)
+            vis_outs.append(out)
+            vis_collected += b_sz
 
         # Hard-gated misfit: field of exactly the bodies that get exported (p >= 0.5, full density)
         hard_dec = dict(final_dec)
@@ -301,16 +360,18 @@ def evaluate_p1(
                 accum["iou_3d"] += _compute_voxel_iou(p_vol, g_vol)
                 n_iou_done += 1
 
-        if polish_steps > 0 and bi_idx == 0:
+        if polish_steps > 0 and (bi_idx == 0 or need_vis):
             with torch.enable_grad():
                 pol = polish_amoeba_state(
                     out["final"]["state"], syn["obs_gz"], syn["terrain"], syn["stations"],
                     cfg, prior_vec=syn["prior_vec"], steps=polish_steps,
                 )
+            if need_vis:
+                vis_pols.append(pol)
             clean_f = syn["clean_gz"].reshape(b_sz, -1)
             rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
             p_mis = ((pol["gz_pred"] - clean_f).pow(2).mean(dim=1).sqrt() / rms).mean().item()
-            accum["polish_misfit"] = float(p_mis)
+            accum["polish_misfit"] += float(p_mis)
             pol_ious = [
                 _compute_voxel_iou(
                     rasterize_decoded_amoeba(pol["decoded"], batch_idx=bi, exist_thresh=0.5),
@@ -318,7 +379,8 @@ def evaluate_p1(
                 )
                 for bi in range(b_sz)
             ]
-            accum["polish_iou"] = float(sum(pol_ious) / max(1, len(pol_ious)))
+            accum["polish_iou"] += float(sum(pol_ious) / max(1, len(pol_ious)))
+            n_pol_batches += 1
 
     res = {
         "loss": accum["loss"] / max(1, n_batches),
@@ -333,11 +395,13 @@ def evaluate_p1(
         "iou_3d": accum["iou_3d"] / max(1, n_iou_done),
         "misfit_hard": accum["misfit_hard"] / max(1, n_batches),
     }
+    for wn in _WLOSS_NAMES:
+        res[f"wloss_{wn}"] = accum[f"wloss_{wn}"] / max(1, n_batches)
     for t in range(n_evo + 1):
         res[f"misfit_t{t}"] = accum[f"misfit_t{t}"] / max(1, n_batches)
-    if polish_steps > 0:
-        res["polish_misfit"] = accum["polish_misfit"]
-        res["polish_iou"] = accum["polish_iou"]
+    if polish_steps > 0 and n_pol_batches > 0:
+        res["polish_misfit"] = accum["polish_misfit"] / n_pol_batches
+        res["polish_iou"] = accum["polish_iou"] / n_pol_batches
 
     # Selection uses the hard-gated misfit (what the exported model actually produces)
     final_mis = res["misfit_hard"]
@@ -346,7 +410,8 @@ def evaluate_p1(
         + 0.30 * max(0.0, 1.0 - final_mis)
         + 0.20 * max(0.0, 1.0 - res["rho_mae"])
     )
-    return res, first_out
+    vis_bundle = _concat_vis_bundles(vis_syns, vis_outs, vis_pols if vis_pols else None, vis_max_samples) if vis_syns else None
+    return res, first_out, vis_bundle
 
 
 def build_argparser() -> argparse.ArgumentParser:
@@ -384,6 +449,10 @@ def build_argparser() -> argparse.ArgumentParser:
                    help="Schedule fractions where the binarization penalty ramps 0 -> --lambda-binary")
 
     p.add_argument("--save-dir", type=str, default="./checkpoints_p1")
+    p.add_argument("--vol3d-stride", type=int, default=5, help="Epoch stride for saving 3D dashboard keyframe snapshots")
+    p.add_argument("--dashboard-samples", type=int, default=12, help="Number of validation scenes tracked in interactive dashboard")
+    p.add_argument("--refresh-sec", type=int, default=30, help="Default dashboard live auto-refresh interval [s]")
+    p.add_argument("--no-dashboard", action="store_true", help="Disable interactive HTML5/WebGL2 dashboard sidecar output")
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--warm-restart", action="store_true")
     p.add_argument("--reset-best", action="store_true")
@@ -541,6 +610,17 @@ def main(argv: list[str] | None = None) -> None:
         drop_last=True,
     )
 
+    dash_mon = None
+    if not args.no_dashboard:
+        dash_mon = PolyhedralDashboardMonitor(
+            save_dir=args.save_dir,
+            cfg=cfg,
+            vol3d_stride=args.vol3d_stride,
+            n_vis_samples=min(args.dashboard_samples, args.val_samples),
+            refresh_sec=args.refresh_sec,
+        )
+        print(f"Dashboard: {os.path.join(args.save_dir, 'dashboard.html')}", flush=True)
+
     for ep_i, epoch in enumerate(range(start_epoch, end_epoch + 1)):
         t0 = time.perf_counter()
         lr_now = _lr_for_epoch(epoch)
@@ -551,6 +631,8 @@ def main(argv: list[str] | None = None) -> None:
         model.train()
         optimizer.zero_grad(set_to_none=True)
         tr_accum = {"loss": 0.0, "misfit_t0": 0.0, f"misfit_t{args.evo_steps}": 0.0, "geom": 0.0, "rho": 0.0, "exist": 0.0}
+        for wn in _WLOSS_NAMES:
+            tr_accum[f"wloss_{wn}"] = 0.0
         n_tr = 0
 
         for step_idx, raw_batch in enumerate(train_loader, start=1):
@@ -574,15 +656,18 @@ def main(argv: list[str] | None = None) -> None:
             tr_accum["geom"] += stats["geom"]
             tr_accum["rho"] += stats["rho"]
             tr_accum["exist"] += stats["exist"]
+            for wn in _WLOSS_NAMES:
+                tr_accum[f"wloss_{wn}"] += stats.get(f"w_{wn}", 0.0)
             n_tr += 1
 
-        val_res, first_out = evaluate_p1(
+        val_res, first_out, vis_bundle = evaluate_p1(
             ema_model,
             criterion,
             val_batches,
             cfg,
             iou_max_samples=args.val_iou_samples,
             polish_steps=args.polish_eval_steps,
+            vis_max_samples=(min(args.dashboard_samples, args.val_samples) if dash_mon is not None else 0),
         )
         dt_s = time.perf_counter() - t0
 
@@ -614,6 +699,7 @@ def main(argv: list[str] | None = None) -> None:
             "train_loss": tr_loss,
             "train_misfit_t0": tr_m0,
             "train_misfit_tT": tr_mT,
+            **{f"train_wloss_{wn}": tr_accum[f"wloss_{wn}"] / max(1, n_tr) for wn in _WLOSS_NAMES},
             **{f"val_{k}": v for k, v in val_res.items()},
         }
         history.append(rec)
@@ -647,6 +733,10 @@ def main(argv: list[str] | None = None) -> None:
             best_sel = val_res["sel"]
             ckpt_payload["best_sel"] = best_sel
             torch.save(ckpt_payload, os.path.join(args.save_dir, "best_p1.pt"))
+
+        if dash_mon is not None and vis_bundle is not None:
+            vis_syn, vis_out, vis_pol = vis_bundle
+            dash_mon.update(rec, vis_syn, vis_out, vis_polish=vis_pol, is_best=is_best)
 
         if is_best or ep_i == 0 or epoch == end_epoch:
             _save_evolution_preview(

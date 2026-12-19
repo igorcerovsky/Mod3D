@@ -36,6 +36,7 @@ from .amoeba import (
 from .dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
 from .losses_p1 import PolyhedralAmoebaLoss, hungarian_match_amoebas
 from .model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
+from .dashboard_p1 import PolyhedralDashboardMonitor, build_p1_dashboard_html, sync_checkpoint_dir
 
 __all__ = [
     "G_MGAL",
@@ -59,4 +60,7 @@ __all__ = [
     "hungarian_match_amoebas",
     "PolyhedralAmoebaNet",
     "polish_amoeba_state",
+    "PolyhedralDashboardMonitor",
+    "build_p1_dashboard_html",
+    "sync_checkpoint_dir",
 ]

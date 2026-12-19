@@ -294,9 +294,17 @@ def test_train_cli_smoke(device: torch.device) -> None:
     ]
     try:
         train_p1_main(["--epochs", "2", "--polish-eval-steps", "5", *common])
-        for fname in ("best_p1.pt", "last_p1.pt", "history_p1.json", "evolution_preview.png"):
+        for fname in (
+            "best_p1.pt", "last_p1.pt", "history_p1.json", "evolution_preview.png",
+            "dashboard.html", "training_history.js", "vol3d_meta.js",
+            "vol3d_latest.js", "vol3d_best.js", "vol3d_index.js", "training_monitor.png",
+        ):
             fpath = os.path.join(tmp_dir, fname)
             assert os.path.exists(fpath) and os.path.getsize(fpath) > 0, f"Missing/empty output: {fname}"
+        with open(os.path.join(tmp_dir, "vol3d_latest.json"), "r", encoding="utf-8") as f:
+            vlat = json.load(f)
+        assert "p1_steps" in vlat and "t0" in vlat["p1_steps"] and "polish" in vlat["p1_steps"], "Missing p1_steps in vol3d_latest.json"
+        assert "p1_bodies" in vlat and len(vlat["p1_bodies"]) > 0, "Missing p1_bodies metadata"
         last = os.path.join(tmp_dir, "last_p1.pt")
         hist_path = os.path.join(tmp_dir, "history_p1.json")
         ck = torch.load(last, map_location="cpu", weights_only=False)
