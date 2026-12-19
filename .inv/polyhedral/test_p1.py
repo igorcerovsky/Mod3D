@@ -29,7 +29,7 @@ from polyhedral.amoeba import AmoebaConfig, rasterize_decoded_amoeba, sample_map
 from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.losses_p1 import PolyhedralAmoebaLoss
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
-from polyhedral.train_p1 import main as train_p1_main, resolve_device
+from polyhedral.train_p1 import _compute_voxel_iou, main as train_p1_main, resolve_device
 
 
 def test_sample_map_orientation() -> None:
@@ -79,12 +79,13 @@ def test_dataset_and_blind_parity(device: torch.device) -> dict[str, torch.Tenso
     active_vols = gt_dec["volume"][gt_mask > 0.5]
     assert float(active_vols.min().item()) > 1e6, f"Degenerate body volume: {active_vols.min().item()}"
 
-    # Active top caps strictly below terrain
-    z_terr_top = sample_map_at_xy(
-        syn["terrain"], gt_dec["xy"][:, :, 0, :], cfg.domain_x_m, cfg.domain_y_m,
-    ).squeeze(-1)
-    clearance = (gt_dec["z_all"][:, :, 0] - z_terr_top)[gt_mask > 0.5]
+    # Every ring vertex strictly below terrain AND strictly within domain floor
+    ring = gt_dec["verts"][:, :, : cfg.n_slices * cfg.n_angles, :]  # (B, K, S*M, 3)
+    z_terr_v = sample_map_at_xy(syn["terrain"], ring[..., :2], cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
+    clearance = (ring[..., 2] - z_terr_v).amin(dim=-1)[gt_mask > 0.5]
+    max_z = ring[..., 2].amax(dim=-1)[gt_mask > 0.5]
     assert float(clearance.min().item()) >= cfg.min_clearance_m - 1e-2, f"Body poked terrain: min clearance={clearance.min().item()}"
+    assert float(max_z.max().item()) <= cfg.z_floor_m + 1e-2, f"Body crossed z_floor: max_z={max_z.max().item()}"
 
     # Exact blind zero-prior parity
     torch.manual_seed(7)
@@ -216,13 +217,14 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
     rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
     pol_mis = float(((pol["gz_pred"] - clean_f).pow(2).mean(dim=1).sqrt() / rms).mean().item())
 
-    # 3D voxel IoU check
-    ious = []
-    for bi in range(3):
-        pv = rasterize_decoded_amoeba(traj[-1]["decoded"], batch_idx=bi, exist_thresh=0.5)
-        gv = rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5)
-        p_m, g_m = pv.abs() > 0.05, gv.abs() > 0.05
-        ious.append(float((p_m & g_m).sum().item()) / float(max(1, (p_m | g_m).sum().item())))
+    # Sign-aware 3D voxel IoU check (unified with train_p1.py)
+    ious = [
+        _compute_voxel_iou(
+            rasterize_decoded_amoeba(traj[-1]["decoded"], batch_idx=bi, exist_thresh=0.5),
+            rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5),
+        )
+        for bi in range(3)
+    ]
     mean_iou = sum(ious) / len(ious)
 
     print(
@@ -240,31 +242,62 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
 
 
 def test_train_cli_smoke(device: torch.device) -> None:
-    """Run a fast 2-epoch train_p1.py CLI smoke test and verify checkpoints + preview PNG."""
+    """2-epoch train_p1.py CLI smoke test + resume schedule semantics."""
+    import json
+
     tmp_dir = tempfile.mkdtemp(prefix="mod3d_p1_smoke_")
+    common = [
+        "--steps", "4",
+        "--batch-size", "2",
+        "--grad-accum", "2",
+        "--val-samples", "4",
+        "--val-iou-samples", "4",
+        "--workers", "2",
+        "--warmup-epochs", "1",
+        "--save-dir", tmp_dir,
+        "--device", str(device),
+    ]
     try:
-        train_p1_main([
-            "--epochs", "2",
-            "--steps", "4",
-            "--batch-size", "2",
-            "--grad-accum", "2",
-            "--val-samples", "4",
-            "--val-iou-samples", "4",
-            "--workers", "2",
-            "--polish-eval-steps", "5",
-            "--save-dir", tmp_dir,
-            "--device", str(device),
-        ])
+        train_p1_main(["--epochs", "2", "--polish-eval-steps", "5", *common])
         for fname in ("best_p1.pt", "last_p1.pt", "history_p1.json", "evolution_preview.png"):
             fpath = os.path.join(tmp_dir, fname)
             assert os.path.exists(fpath) and os.path.getsize(fpath) > 0, f"Missing/empty output: {fname}"
-        print("[Test 5] train_p1.py 2-epoch CLI smoke test OK (checkpoints + history + evolution_preview.png)")
+        last = os.path.join(tmp_dir, "last_p1.pt")
+        hist_path = os.path.join(tmp_dir, "history_p1.json")
+        ck = torch.load(last, map_location="cpu", weights_only=False)
+        assert ck["sched_start_epoch"] == 1 and ck["sched_total_epochs"] == 2
+        assert "misfit_hard" in ck["val_metrics"]
+
+        # (a) Plain resume of a finished schedule must not train again (no silent LR restart)
+        train_p1_main(["--epochs", "2", "--resume", last, *common])
+        with open(hist_path, "r", encoding="utf-8") as f:
+            assert len(json.load(f)) == 2, "Resume of a completed schedule should not add epochs"
+
+        # (b) Interrupted schedule: pretend the run was planned for 3 epochs -> resume trains only
+        #     epoch 3 and continues the cosine (no new warmup)
+        ck["sched_total_epochs"] = 3
+        torch.save(ck, last)
+        train_p1_main(["--epochs", "99", "--resume", last, *common])
+        with open(hist_path, "r", encoding="utf-8") as f:
+            hist = json.load(f)
+        assert [h["epoch"] for h in hist] == [1, 2, 3], f"Unexpected epochs after resume: {[h['epoch'] for h in hist]}"
+        # Cosine continues: offset 2, warmup 1, total 3 -> prog 0.5 -> lr = 1e-5 + 0.5 * (3e-4 - 1e-5)
+        lr3 = hist[-1]["lr"]
+        assert abs(lr3 - 1.55e-4) < 1e-9, f"Resume restarted LR schedule: lr(epoch 3)={lr3} (expected 1.55e-4)"
+
+        # (c) Warm restart starts a fresh schedule (warmup) from the next epoch
+        train_p1_main(["--epochs", "1", "--resume", last, "--warm-restart", *common])
+        with open(hist_path, "r", encoding="utf-8") as f:
+            hist = json.load(f)
+        assert hist[-1]["epoch"] == 4 and abs(hist[-1]["lr"] - 3.0e-4) < 1e-9, "Warm restart schedule wrong"
+        print("[Test 5] train_p1.py CLI smoke + resume/warm-restart schedule semantics OK")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> None:
-    device = resolve_device("auto")
+    req_dev = os.environ.get("P1_TEST_DEVICE", "auto")
+    device = resolve_device(req_dev)
     print(f"=== Running Phase-1 (p1) Verification Suite on {device} ===")
     test_sample_map_orientation()
     syn = test_dataset_and_blind_parity(device)

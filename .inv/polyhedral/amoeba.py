@@ -492,7 +492,10 @@ def decode_amoeba_batch(
     """Decode batched unconstrained ``AmoebaState`` into watertight 3D polyhedra & physical stats.
 
     All operations are strictly vectorized across ``(B, K)`` with zero Python loops and
-    guaranteed watertight outward-normal meshes strictly below terrain.
+    guaranteed watertight outward-normal meshes. When ``terrain_depth_b1hw`` is given, every
+    ring vertex is kept at least ``cfg.min_clearance_m`` below the (bilinearly interpolated)
+    terrain: the top depth is first anchored at the top-slice centre, then the whole body is
+    shifted down by the worst per-vertex terrain violation (exact, differentiable ``relu(max)``).
     """
     b, k = state.z_top_raw.shape
     s_n, m_n = cfg.n_slices, cfg.n_angles
@@ -542,6 +545,26 @@ def decode_amoeba_batch(
     # 4. Assemble watertight triangle vertices (B, K, S*M + 2, 3)
     x_ring = xy[..., 0:1] + radii * cos_a.view(1, 1, 1, m_n)
     y_ring = xy[..., 1:2] + radii * sin_a.view(1, 1, 1, m_n)
+
+    # 4b. Per-vertex terrain clearance: wide/shallow bodies (e.g. sediment basins) can otherwise
+    # poke above undulating ground away from the top-slice centre. Shift the body down rigidly,
+    # and softly re-clamp bottom slices to z_floor_m if the shift crosses the domain floor.
+    if terrain_depth_b1hw is not None:
+        ring_xy = torch.stack([x_ring, y_ring], dim=-1)  # (B, K, S, M, 2)
+        z_terr_v = sample_map_at_xy(
+            terrain_depth_b1hw, ring_xy, cfg.domain_x_m, cfg.domain_y_m,
+        ).squeeze(-1)  # (B, K, S, M)
+        violation = (z_terr_v + cfg.min_clearance_m - z_all.unsqueeze(-1)).amax(dim=(-1, -2))  # (B, K)
+        terrain_shift = F.relu(violation)
+        z_shifted = z_all + terrain_shift.unsqueeze(-1)
+        z_top_s = z_shifted[..., 0].clamp_max(cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1))
+        span_s = (z_shifted[..., -1] - z_shifted[..., 0]).clamp_min(1.0)
+        avail_s = (cfg.z_floor_m - z_top_s).clamp_min(cfg.min_slice_dz_m * (s_n - 1))
+        scale_s = torch.minimum(torch.ones_like(span_s), avail_s / span_s)
+        z_all = z_top_s.unsqueeze(-1) + (z_shifted - z_shifted[..., 0:1]) * scale_s.unsqueeze(-1)
+    else:
+        terrain_shift = z_all.new_zeros((b, k))
+
     z_ring = z_all.unsqueeze(-1).expand_as(x_ring)
     ring_verts = torch.stack([x_ring, y_ring, z_ring], dim=-1).reshape(b, k, s_n * m_n, 3)
 
@@ -569,6 +592,7 @@ def decode_amoeba_batch(
         "exist_logit": state.exist_logit,
         "volume": volume,         # (B, K)
         "centroid": centroid,     # (B, K, 3)
+        "terrain_shift": terrain_shift,  # (B, K) metres pushed down for per-vertex clearance
     }
 
 
@@ -650,52 +674,53 @@ def rasterize_decoded_amoeba(
     nz: int = 32,
     cell: float = 50.0,
 ) -> torch.Tensor:
-    """Rasterize active bodies of sample ``batch_idx`` from ``decode_amoeba_batch`` to ``(nz, nx, ny)``."""
-    z_all_k = decoded["z_all"][batch_idx]      # (K, S)
-    xy_k = decoded["xy"][batch_idx]            # (K, S, 2)
-    rad_k = decoded["radii"][batch_idx]        # (K, S, M)
-    rho_k = decoded["rho"][batch_idx]          # (K,)
-    prob_k = decoded["exist_prob"][batch_idx]  # (K,)
+    """Rasterize active bodies of sample ``batch_idx`` from ``decode_amoeba_batch`` to ``(nz, nx, ny)``.
 
-    dev, dt = z_all_k.device, z_all_k.dtype
+    Runs on CPU (one host transfer per call instead of hundreds of tiny MPS kernels + syncs) and is
+    vectorized over all depth layers of each body. Returns a CPU float32 tensor.
+    """
+    z_all_k = decoded["z_all"][batch_idx].detach().float().cpu()      # (K, S)
+    xy_k = decoded["xy"][batch_idx].detach().float().cpu()            # (K, S, 2)
+    rad_k = decoded["radii"][batch_idx].detach().float().cpu()        # (K, S, M)
+    rho_k = decoded["rho"][batch_idx].detach().float().cpu()          # (K,)
+    prob_k = decoded["exist_prob"][batch_idx].detach().float().cpu()  # (K,)
+
     k_n, s_n, m_n = rad_k.shape
-    xs = (torch.arange(nx, device=dev, dtype=dt) + 0.5) * cell
-    ys = (torch.arange(ny, device=dev, dtype=dt) + 0.5) * cell
-    zs = (torch.arange(nz, device=dev, dtype=dt) + 0.5) * cell
-    xx, yy = torch.meshgrid(xs, ys, indexing="ij")
-    out = torch.zeros((nz, nx, ny), device=dev, dtype=dt)
+    xs = (torch.arange(nx, dtype=torch.float32) + 0.5) * cell
+    ys = (torch.arange(ny, dtype=torch.float32) + 0.5) * cell
+    zs = (torch.arange(nz, dtype=torch.float32) + 0.5) * cell
+    xx, yy = torch.meshgrid(xs, ys, indexing="ij")  # (nx, ny)
+    out = torch.zeros((nz, nx, ny), dtype=torch.float32)
     dtheta = 2.0 * math.pi / m_n
 
     for ik in range(k_n):
-        if float(prob_k[ik].item()) < exist_thresh:
+        if float(prob_k[ik]) < exist_thresh:
             continue
-        z_all = z_all_k[ik]
-        xy = xy_k[ik]
-        radii = rad_k[ik]
-        rho_val = rho_k[ik]
-        for iz in range(nz):
-            zv = zs[iz]
-            if zv < z_all[0] or zv > z_all[-1]:
-                continue
-            s_idx = int(torch.searchsorted(z_all, zv, right=True).item()) - 1
-            s_idx = max(0, min(s_n - 2, s_idx))
-            w_z = (zv - z_all[s_idx]) / (z_all[s_idx + 1] - z_all[s_idx]).clamp_min(1e-6)
-            cx = (1.0 - w_z) * xy[s_idx, 0] + w_z * xy[s_idx + 1, 0]
-            cy = (1.0 - w_z) * xy[s_idx, 1] + w_z * xy[s_idx + 1, 1]
-            r_ring = (1.0 - w_z) * radii[s_idx] + w_z * radii[s_idx + 1]
+        z_all = z_all_k[ik].contiguous()
+        in_z = (zs >= z_all[0]) & (zs <= z_all[-1])
+        if not bool(in_z.any()):
+            continue
+        zi = zs[in_z]  # (Z,)
+        s_idx = (torch.searchsorted(z_all, zi, right=True) - 1).clamp(0, s_n - 2)  # (Z,)
+        z_lo = z_all[s_idx]
+        z_hi = z_all[s_idx + 1]
+        w_z = ((zi - z_lo) / (z_hi - z_lo).clamp_min(1e-6)).unsqueeze(-1)  # (Z, 1)
+        ctr = (1.0 - w_z) * xy_k[ik, s_idx] + w_z * xy_k[ik, s_idx + 1]            # (Z, 2)
+        r_ring = (1.0 - w_z) * rad_k[ik, s_idx] + w_z * rad_k[ik, s_idx + 1]       # (Z, M)
 
-            dx = xx - cx
-            dy = yy - cy
-            dist = torch.sqrt(dx * dx + dy * dy + 1e-12)
-            ang = torch.atan2(dy, dx) % (2.0 * math.pi)
-            pos = ang / dtheta
-            m0 = torch.floor(pos).long() % m_n
-            m1 = (m0 + 1) % m_n
-            a_local = (pos - torch.floor(pos)) * dtheta
-            r0 = r_ring[m0]
-            r1 = r_ring[m1]
-            denom = r1 * torch.sin(dtheta - a_local) + r0 * torch.sin(a_local)
-            r_edge = (r0 * r1 * math.sin(dtheta)) / denom.clamp_min(1e-6)
-            out[iz] = torch.where(dist <= r_edge, out[iz] + rho_val, out[iz])
+        dx = xx.unsqueeze(0) - ctr[:, 0].view(-1, 1, 1)  # (Z, nx, ny)
+        dy = yy.unsqueeze(0) - ctr[:, 1].view(-1, 1, 1)
+        dist = torch.sqrt(dx * dx + dy * dy + 1e-12)
+        ang = torch.atan2(dy, dx) % (2.0 * math.pi)
+        pos = ang / dtheta
+        m0 = torch.floor(pos).long() % m_n
+        m1 = (m0 + 1) % m_n
+        a_local = (pos - torch.floor(pos)) * dtheta
+        n_z = zi.shape[0]
+        r0 = torch.gather(r_ring, 1, m0.reshape(n_z, -1)).view_as(dist)
+        r1 = torch.gather(r_ring, 1, m1.reshape(n_z, -1)).view_as(dist)
+        denom = r1 * torch.sin(dtheta - a_local) + r0 * torch.sin(a_local)
+        r_edge = (r0 * r1 * math.sin(dtheta)) / denom.clamp_min(1e-6)
+        out[in_z] = out[in_z] + torch.where(dist <= r_edge, rho_k[ik], torch.zeros_like(dist))
 
     return out

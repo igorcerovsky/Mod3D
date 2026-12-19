@@ -134,6 +134,8 @@ class PolyhedralAmoebaLoss(nn.Module):
         lambda_repulse: float = 0.25,
         lambda_prior: float = 0.50,
         lambda_salience: float = 1.20,
+        lambda_binary: float = 0.0,
+        lambda_mono: float = 0.35,
         unmatched_exist_weight: float = 0.5,
     ):
         super().__init__()
@@ -146,6 +148,11 @@ class PolyhedralAmoebaLoss(nn.Module):
         self.lambda_repulse = float(lambda_repulse)
         self.lambda_prior = float(lambda_prior)
         self.lambda_salience = float(lambda_salience)
+        # Penalty on in-between existence probabilities p(1-p). Physics uses rho * p during training,
+        # while exported/rasterized bodies are hard-gated at p >= 0.5; ramping this up late in training
+        # removes "phantom" partial slots that absorb residual and closes that train/export gap.
+        self.lambda_binary = float(lambda_binary)
+        self.lambda_mono = float(lambda_mono)
         self.unmatched_exist_weight = float(unmatched_exist_weight)
 
     def _step_loss(
@@ -226,6 +233,8 @@ class PolyhedralAmoebaLoss(nn.Module):
         l_smooth = amoeba_batch_smoothness(state, cfg, weights_bk=matched_mask.clamp_min(0.15))
         l_rep = _pairwise_repulsion_loss(pred_dec)
         l_prior = _prior_bounds_loss(pred_dec, prior_vec)
+        p_ex = pred_dec["exist_prob"]
+        l_bin = (p_ex * (1.0 - p_ex)).mean()
 
         total = (
             self.lambda_data * l_data
@@ -235,6 +244,7 @@ class PolyhedralAmoebaLoss(nn.Module):
             + self.lambda_smooth * l_smooth
             + self.lambda_repulse * l_rep
             + self.lambda_prior * l_prior
+            + self.lambda_binary * l_bin
         )
         stats = {
             "total": float(total.detach().item()),
@@ -245,8 +255,9 @@ class PolyhedralAmoebaLoss(nn.Module):
             "smooth": float(l_smooth.detach().item()),
             "repulse": float(l_rep.detach().item()),
             "prior": float(l_prior.detach().item()),
+            "binary": float(l_bin.detach().item()),
         }
-        return total, stats
+        return total, stats, rel_l2.mean()
 
     def forward(
         self,
@@ -270,20 +281,28 @@ class PolyhedralAmoebaLoss(nn.Module):
 
         total_loss = clean_gz.new_zeros(())
         step_misfits: list[float] = []
+        step_rel_tensors: list[torch.Tensor] = []
         final_stats: dict[str, float] = {}
         for t, (rec, wt) in enumerate(zip(trajectory, step_weights)):
-            lt, st = self._step_loss(
+            lt, st, rel_t = self._step_loss(
                 rec["state"], rec["decoded"], rec["gz_pred"],
                 clean_gz, gt_dec, matches, prior_vec,
             )
             total_loss = total_loss + wt * lt
             step_misfits.append(st["data"])
+            step_rel_tensors.append(rel_t)
             if t == n_steps - 1:
                 final_stats = dict(st)
 
+        # Penalize any step t where Pohanka misfit worsens relative to step t-1 (prevents late-step overshoot)
+        l_mono = clean_gz.new_zeros(())
+        for t in range(1, n_steps):
+            l_mono = l_mono + F.relu(step_rel_tensors[t] - step_rel_tensors[t - 1])
+
         l_sal = _salience_heatmap_loss(salience_tok, tok_coords_01, gt_dec, gt_mask, self.cfg)
-        total_loss = total_loss + self.lambda_salience * l_sal
+        total_loss = total_loss + self.lambda_salience * l_sal + self.lambda_mono * l_mono
         final_stats["salience"] = float(l_sal.detach().item())
+        final_stats["mono"] = float(l_mono.detach().item())
         final_stats["loss_total"] = float(total_loss.detach().item())
         for t, m_val in enumerate(step_misfits):
             final_stats[f"misfit_t{t}"] = m_val

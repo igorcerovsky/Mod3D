@@ -380,11 +380,14 @@ class SeedInitHead(nn.Module):
         q_loc = torch.cat([q, local_f, anchor_sal.unsqueeze(-1)], dim=-1)  # (B, K, d_model + 5)
 
         # 4. Compact seed depth & uniform slice thickness
-        z_top_raw = (-1.3 + 1.5 * torch.tanh(self.head_z_top(q_loc).squeeze(-1)))  # ~120..520 m below terrain
-        dz_scalar = (-1.9 + 1.0 * torch.tanh(self.head_dz(q_loc).squeeze(-1)))     # compact ~45..115 m/slice
+        # z_top fraction sigmoid(-2.8..0.2) ~ 0.06..0.55 of the available span -> ~85..820 m below terrain
+        z_top_raw = (-1.3 + 1.5 * torch.tanh(self.head_z_top(q_loc).squeeze(-1)))
+        # dz fraction sigmoid(-2.9..-0.9) ~ 0.05..0.29 of [20, 320] m -> ~36..106 m per slice
+        dz_scalar = (-1.9 + 1.0 * torch.tanh(self.head_dz(q_loc).squeeze(-1)))
         dz_raw = dz_scalar.unsqueeze(-1).expand(b, k, s_n - 1).clone()
 
-        # Compact isotropic seed radius (~105..215 m), strictly zero higher harmonics & zero drift
+        # Compact isotropic seed radius: sigmoid(-2.75..-1.40 incl. taper) of [20, 950] m -> ~75..205 m,
+        # strictly zero higher harmonics & zero drift
         a0_base = (-1.95 + 0.55 * torch.tanh(self.head_r0(q_loc).squeeze(-1)))  # (B, K)
         radial_coeffs = q.new_zeros((b, k, s_n, n_c))
         radial_coeffs[:, :, :, 0] = a0_base.unsqueeze(-1) + self.seed_taper.view(1, 1, s_n)
@@ -853,11 +856,14 @@ def polish_amoeba_state(
     lambda_smooth: float = 0.05,
     lambda_prior: float = 0.50,
     station_chunk: int = 192,
+    hard_gate: bool = True,
 ) -> dict:
     """Optional test-time analytical Pohanka Adam polish on a predicted ``AmoebaState``.
 
-    Freezes slot existence probabilities and directly refines geometry + constant density
-    of active amoebas against the exact analytical Pohanka surface gravity field.
+    Freezes slot existence and directly refines geometry + constant density of active amoebas
+    against the exact analytical Pohanka surface gravity field. With ``hard_gate=True`` (default)
+    existence is binarized at ``p >= 0.5`` first, so the polished field is exactly the field of
+    the bodies that get exported/rasterized (no partial-density phantom slots).
     """
     dev = obs_gz.device
     dt = obs_gz.dtype
@@ -875,6 +881,8 @@ def polish_amoeba_state(
     p_rad = init_state.radial_coeffs.detach().clone().requires_grad_(True)
     p_rho = init_state.rho_raw.detach().clone().requires_grad_(True)
     fixed_exist = init_state.exist_logit.detach().clone()
+    if hard_gate:
+        fixed_exist = torch.where(fixed_exist >= 0.0, torch.full_like(fixed_exist, 20.0), torch.full_like(fixed_exist, -20.0))
 
     params = [p_cxy, p_drift, p_ztop, p_dz, p_rad, p_rho]
     opt = torch.optim.Adam(params, lr=lr)

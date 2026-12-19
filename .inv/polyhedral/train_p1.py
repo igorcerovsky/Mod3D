@@ -30,7 +30,7 @@ _cur_pp = os.environ.get("PYTHONPATH", "")
 if _PARENT_DIR not in _cur_pp.split(os.pathsep):
     os.environ["PYTHONPATH"] = f"{_PARENT_DIR}{os.pathsep}{_cur_pp}" if _cur_pp else _PARENT_DIR
 
-from polyhedral.amoeba import AmoebaConfig, rasterize_decoded_amoeba
+from polyhedral.amoeba import AmoebaConfig, amoeba_batch_forward_gz, rasterize_decoded_amoeba
 from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.losses_p1 import PolyhedralAmoebaLoss, hungarian_match_amoebas
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
@@ -183,12 +183,13 @@ def _save_evolution_preview(
             g_rho = float(gt_dec["rho"][bi, gm].detach().cpu().item())
             g_col = "#fb7185" if g_rho >= 0 else "#38bdf8"
             _draw_body_xz(ax, gt_dec, gm, g_col, "--", 1.8, 0.08, label=f"GT {g_rho:+.2f}")
-        # Predicted active amoebas at step st_i
+        # Predicted active amoebas at step st_i (fallback to top slot if none >= 0.5 early in training)
         dec_t = traj[st_i]["decoded"]
         probs = dec_t["exist_prob"][bi].detach().cpu().numpy()
-        for pk in range(len(probs)):
-            if probs[pk] < 0.35:
-                continue
+        draw_pks = [pk for pk in range(len(probs)) if probs[pk] >= 0.5]
+        if not draw_pks and len(probs) > 0 and float(np.max(probs)) >= 0.25:
+            draw_pks = [int(np.argmax(probs))]
+        for pk in draw_pks:
             p_rho = float(dec_t["rho"][bi, pk].detach().cpu().item())
             p_col = "#f97316" if p_rho >= 0 else "#22d3ee"
             _draw_body_xz(ax, dec_t, pk, p_col, "-", 2.0, 0.24 * float(probs[pk]), label=f"P{pk} {p_rho:+.2f} (p={probs[pk]:.2f})")
@@ -232,6 +233,7 @@ def evaluate_p1(
         "ctr_dz": 0.0,
         "cnt_acc": 0.0,
         "iou_3d": 0.0,
+        "misfit_hard": 0.0,
         "misfit_drop": 0.0,
     }
     for t in range(n_evo + 1):
@@ -267,6 +269,16 @@ def evaluate_p1(
         matches = hungarian_match_amoebas(final_dec, syn["gt_dec"], syn["gt_mask"], cfg)
         b_sz = syn["obs_gz"].shape[0]
         n_scenes += b_sz
+
+        # Hard-gated misfit: field of exactly the bodies that get exported (p >= 0.5, full density)
+        hard_dec = dict(final_dec)
+        hard_dec["exist_prob"] = (final_dec["exist_prob"] >= 0.5).to(final_dec["exist_prob"].dtype)
+        gz_hard, _ = amoeba_batch_forward_gz(
+            hard_dec, model.faces, syn["stations"], station_chunk=model.station_chunk, use_exist_gate=True,
+        )
+        clean_hf = syn["clean_gz"].reshape(b_sz, -1)
+        rms_h = clean_hf.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
+        accum["misfit_hard"] += float(((gz_hard - clean_hf).pow(2).mean(dim=1).sqrt() / rms_h).mean().item())
 
         for bi in range(b_sz):
             n_gt = int((syn["gt_mask"][bi] > 0.5).sum().item())
@@ -319,6 +331,7 @@ def evaluate_p1(
         "ctr_xy": accum["ctr_xy"] / max(1, n_matched_total),
         "ctr_dz": accum["ctr_dz"] / max(1, n_matched_total),
         "iou_3d": accum["iou_3d"] / max(1, n_iou_done),
+        "misfit_hard": accum["misfit_hard"] / max(1, n_batches),
     }
     for t in range(n_evo + 1):
         res[f"misfit_t{t}"] = accum[f"misfit_t{t}"] / max(1, n_batches)
@@ -326,7 +339,8 @@ def evaluate_p1(
         res["polish_misfit"] = accum["polish_misfit"]
         res["polish_iou"] = accum["polish_iou"]
 
-    final_mis = res[f"misfit_t{n_evo}"]
+    # Selection uses the hard-gated misfit (what the exported model actually produces)
+    final_mis = res["misfit_hard"]
     res["sel"] = (
         0.50 * res["iou_3d"]
         + 0.30 * max(0.0, 1.0 - final_mis)
@@ -337,7 +351,10 @@ def evaluate_p1(
 
 def build_argparser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train Phase-1 (p1) Polyhedral Neural Amoeba")
-    p.add_argument("--epochs", type=int, default=60)
+    p.add_argument("--epochs", type=int, default=60,
+                   help="Schedule length. Fresh run / --warm-restart: new schedule of this many epochs. "
+                        "Plain --resume: continues the checkpoint's original schedule (this flag is used only "
+                        "for checkpoints saved before schedule metadata existed).")
     p.add_argument("--steps", type=int, default=200, help="Optimizer batches per epoch (before grad-accum)")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=2)
@@ -361,6 +378,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--val-samples", type=int, default=32)
     p.add_argument("--val-iou-samples", type=int, default=16)
     p.add_argument("--polish-eval-steps", type=int, default=0, help="If >0, run test-time Pohanka polish on val batch 0")
+    p.add_argument("--lambda-binary", type=float, default=0.5,
+                   help="Final weight of the p(1-p) existence-binarization penalty (ramped in, see --binary-ramp)")
+    p.add_argument("--binary-ramp", type=float, nargs=2, default=(0.4, 0.8), metavar=("START", "END"),
+                   help="Schedule fractions where the binarization penalty ramps 0 -> --lambda-binary")
 
     p.add_argument("--save-dir", type=str, default="./checkpoints_p1")
     p.add_argument("--resume", type=str, default="")
@@ -379,6 +400,19 @@ def main(argv: list[str] | None = None) -> None:
 
     device = resolve_device(args.device)
     cfg = AmoebaConfig()
+
+    # Load checkpoint first so architecture-defining settings come from it, not the CLI
+    ckpt = None
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if "cfg" in ckpt and isinstance(ckpt["cfg"], dict):
+            cfg = AmoebaConfig(**ckpt["cfg"])
+        mk = ckpt.get("model_kwargs", {})
+        for key, attr in (("max_slots", "max_slots"), ("d_model", "d_model")):
+            if key in mk and int(mk[key]) != int(getattr(args, attr)):
+                print(f"[resume] overriding --{attr.replace('_', '-')} {getattr(args, attr)} -> {mk[key]} (from checkpoint)", flush=True)
+                setattr(args, attr, int(mk[key]))
+        # n_evo_steps / station_chunk do not change parameter shapes: CLI values are honoured
 
     model = PolyhedralAmoebaNet(
         cfg=cfg,
@@ -404,9 +438,10 @@ def main(argv: list[str] | None = None) -> None:
     start_epoch = 1
     best_sel = -1.0
     history: list[dict] = []
+    sched_start = 1
+    sched_total = int(args.epochs)
 
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+    if ckpt is not None:
         model.load_state_dict(ckpt["model_state"])
         ema_model.load_state_dict(ckpt.get("ema_state", ckpt["model_state"]))
         if not args.warm_restart and "optimizer_state" in ckpt:
@@ -414,23 +449,52 @@ def main(argv: list[str] | None = None) -> None:
         if not args.reset_best:
             best_sel = float(ckpt.get("best_sel", -1.0))
         start_epoch = int(ckpt.get("epoch", 0)) + 1
+        if args.warm_restart:
+            sched_start, sched_total = start_epoch, int(args.epochs)
+        else:
+            # Continue the original schedule (pre-metadata checkpoints: assume it began at epoch 1)
+            sched_start = int(ckpt.get("sched_start_epoch", 1))
+            sched_total = int(ckpt.get("sched_total_epochs", args.epochs))
         hist_path = os.path.join(args.save_dir, "history_p1.json")
         if os.path.exists(hist_path):
             try:
                 with open(hist_path, "r", encoding="utf-8") as f:
-                    history = json.load(f)
+                    history = [h for h in json.load(f) if int(h.get("epoch", 0)) < start_epoch]
             except Exception:
                 history = []
-        print(f"Resumed from {args.resume} (starting epoch {start_epoch}, best_sel={best_sel:.4f})", flush=True)
+        print(
+            f"Resumed from {args.resume} (starting epoch {start_epoch}, best_sel={best_sel:.4f}, "
+            f"schedule epochs {sched_start}..{sched_start + sched_total - 1}"
+            f"{', warm restart' if args.warm_restart else ''})",
+            flush=True,
+        )
+        del ckpt
 
-    end_epoch = start_epoch + args.epochs - 1
+    end_epoch = sched_start + sched_total - 1
+    if start_epoch > end_epoch:
+        print(
+            f"Schedule already complete (ended at epoch {end_epoch}). "
+            f"Use --warm-restart --epochs N to train further.",
+            flush=True,
+        )
+        return
 
-    def _lr_for_epoch(ep_offset: int) -> float:
+    def _lr_for_epoch(epoch: int) -> float:
+        ep_offset = epoch - sched_start
         if ep_offset < args.warmup_epochs:
             return args.lr * float(ep_offset + 1) / float(max(1, args.warmup_epochs))
-        prog = float(ep_offset - args.warmup_epochs) / float(max(1, args.epochs - args.warmup_epochs))
+        prog = float(ep_offset - args.warmup_epochs) / float(max(1, sched_total - args.warmup_epochs))
         prog = min(1.0, max(0.0, prog))
         return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
+
+    def _binary_weight(epoch: int) -> float:
+        frac = float(epoch - sched_start) / float(max(1, sched_total - 1))
+        r0, r1 = float(args.binary_ramp[0]), float(args.binary_ramp[1])
+        if frac <= r0:
+            return 0.0
+        if frac >= r1 or r1 <= r0:
+            return float(args.lambda_binary)
+        return float(args.lambda_binary) * (frac - r0) / (r1 - r0)
 
     # Pre-synthesize deterministic validation bank once
     val_ds = PolyhedralSceneDataset(
@@ -468,9 +532,10 @@ def main(argv: list[str] | None = None) -> None:
 
     for ep_i, epoch in enumerate(range(start_epoch, end_epoch + 1)):
         t0 = time.perf_counter()
-        lr_now = _lr_for_epoch(ep_i)
+        lr_now = _lr_for_epoch(epoch)
         for pg in optimizer.param_groups:
             pg["lr"] = lr_now
+        criterion.lambda_binary = _binary_weight(epoch)
 
         model.train()
         optimizer.zero_grad(set_to_none=True)
@@ -525,13 +590,15 @@ def main(argv: list[str] | None = None) -> None:
             f"val loss {val_res['loss']:.3f} sel {val_res['sel']:.4f} "
             f"IoU {val_res['iou_3d']:.3f} cnt {val_res['cnt_acc']:.2f} "
             f"rhoMAE {val_res['rho_mae']:.3f} xy {val_res['ctr_xy']:.0f}m |dz| {val_res['ctr_dz']:.0f}m | "
-            f"mis [{step_str}]{pol_str}",
+            f"mis [{step_str}] hard {val_res['misfit_hard']:.3f}{pol_str}"
+            f"{f' | bin {criterion.lambda_binary:.2f}' if criterion.lambda_binary > 0 else ''}",
             flush=True,
         )
 
         rec = {
             "epoch": epoch,
             "lr": lr_now,
+            "lambda_binary": criterion.lambda_binary,
             "elapsed_s": round(dt_s, 2),
             "train_loss": tr_loss,
             "train_misfit_t0": tr_m0,
@@ -545,6 +612,8 @@ def main(argv: list[str] | None = None) -> None:
         ckpt_payload = {
             "epoch": epoch,
             "best_sel": max(best_sel, val_res["sel"]),
+            "sched_start_epoch": sched_start,
+            "sched_total_epochs": sched_total,
             "cfg": asdict(cfg),
             "model_kwargs": {
                 "max_slots": args.max_slots,

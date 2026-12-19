@@ -45,7 +45,17 @@ Signed mesh volume and exact 3D centroid are evaluated analytically via the dive
 
 ### 2.2 Mod3D-Native Stacked-Section Amoeba Parameterization (`amoeba.py`)
 
-Unconstrained 3D vertex meshes easily self-intersect or flip triangle normals (which inverts the sign of Pohanka's integral). Instead, each body $k$ is parameterized as a **Mod3D-native stacked cross-section polyhedron** (`StackedPolygonAmoeba`) that is **mathematically guaranteed watertight, outward-normal, non-self-intersecting, and strictly below terrain**:
+Unconstrained 3D vertex meshes easily self-intersect or flip triangle normals (which inverts the sign of Pohanka's integral). Instead, each body $k$ is parameterized as a **Mod3D-native stacked cross-section polyhedron** that is **guaranteed watertight, outward-normal, and non-self-intersecting** (every cross-section between two slices is a star-shaped polygon around the interpolated centre). Two parameterizations share this topology:
+
+- **Phase 0 — `StackedPolygonAmoeba`** (single body, direct autograd fitting): softplus-based depths and radii, $H = 4$ harmonics, terrain checked at the top-slice centre. Described by the formulas below.
+- **Phase 1 — batched functional API** (`AmoebaConfig`, `AmoebaState`, `decode_amoeba_batch`; used by `p1`): every quantity is **bounded** so the network can never produce degenerate geometry:
+  - centre: $c = m + (L - 2m)\,\sigma(\tilde c)$ with a 4% margin; slice drift $4.5\tanh(\delta/4.5)$ (±450 m), zero-meaned across slices;
+  - top depth: $z_0 = z_{\text{terr}}(c_0) + c_{\min} + \text{span}\cdot\sigma(\tilde z_0)$; slice thickness $\Delta z \in [20, 320]$ m via sigmoid, rescaled to stay above $z_{\text{floor}}$;
+  - radii: $r_s(\theta_m) = r_{\min} + (r_{\max} - r_{\min})\,\sigma(\cdot)$ with $r \in [20, 950]$ m and $H = 3$ harmonics;
+  - **per-vertex terrain & floor clearance**: after decoding, the body is shifted down rigidly by $\operatorname{relu}\big(\max_v (z_{\text{terr}}(x_v, y_v) + c_{\min} - z_v)\big)$ and softly re-clamped to $z_{\text{floor}}$, so every ring vertex stays at least $c_{\min}$ = 8 m below ground and $\le 1600$ m;
+  - density $\tanh$-bounded in $[-2.67, 1.85]$ g/cm³, existence $p_k = \sigma(\text{logit})$.
+
+Phase-0 details:
 
 - **Topology**: $S$ horizontal polygon slices (default $S = 6$) × $M$ angular vertices per slice (default $M = 12$) + top and bottom cap centers:
   - Vertices: $V = S M + 2$ (`74` vertices for $S=6, M=12$)
@@ -79,7 +89,7 @@ flowchart LR
 1. **Step 0 — Two-Stage Salience-NMS Compact Seed Placement (`SeedInitHead`)**:
    - A scale-invariant 2D gravity+terrain ResNet-FPN (`FieldEncoder2D`) produces full-resolution FPN features, coarse spatial tokens, and a physics-guided 2D anomaly salience map (`|gn| + grad_mag + learned CNN`).
    - Greedy spatial non-maximum suppression (`nms_radius = 420 m`) selects $K$ spatially separated candidate anomaly anchors — **eliminating DETR slot collapse by construction**.
-   - Each anchor query coordinates with sibling slots via Transformer attention and drops a **compact circular/ellipsoidal initial seed** (`slice_drift_xy = 0`, higher harmonics $h \ge 1 = 0$, compact bounded radius `~105–215 m`), forcing the evolution loop to genuinely grow or shrink each amoeba to fit the gravity field.
+   - Each anchor query coordinates with sibling slots via Transformer attention and drops a **compact circular/ellipsoidal initial seed** (`slice_drift_xy = 0`, higher harmonics $h \ge 1 = 0$, compact bounded radius `~75–205 m`), forcing the evolution loop to genuinely grow or shrink each amoeba to fit the gravity field.
    - Zero-initialized `prior_mlp` preserves exact blind parity (`0.00e+00`) when no `v14`-format 7-float geological prior is provided.
 2. **Steps $t = 1 \dots T$ — Closed-Loop Grow/Shrink Amoeba Evolution (`AmoebaEvolutionBlock`)**:
    - At each step, exact analytical Pohanka $g_z$ evaluates the live 2D residual $r^{(t-1)} = (g_z^{\text{obs}} - \hat{g}_z^{(t-1)}) / s$.
@@ -87,10 +97,11 @@ flowchart LR
    - Multiplying probed residuals by $\tanh(2.5\,\Delta\rho_k)$ converts both positive intrusions and negative cavities into a unified **sign-invariant grow/shrink force** (`> 0` pushes outward to grow, `< 0` pulls inward to shrink), projected directly onto the exact Fourier radial basis via the Moore–Penrose pseudoinverse.
    - 1D depth-slice residual convolutions, global residual cross-attention, and cross-body self-attention apply trust-region damped updates to center, dip drift, slice depths, Fourier radii, density, and existence logits.
 3. **Optional Post-Inference Analytical Polish (`polish_amoeba_state`)**:
-   - Runs 20–30 direct analytical Pohanka Adam steps on active predicted bodies to refine the field fit to ~1–3% relative misfit.
+   - Runs 20–30 direct analytical Pohanka Adam steps on active predicted bodies to refine the field fit to ~1–3% relative misfit. Existence is binarized at p ≥ 0.5 first (`hard_gate=True`), so the polished field is exactly the field of the exported bodies.
 4. **Training Objective (`losses_p1.py`)**:
    - Hungarian bipartite matching (`scipy.optimize.linear_sum_assignment`) on final step $T$, applied consistently across every step $t = 0 \dots T$.
-   - Deep-supervised across all steps with geometrically increasing weights (`0.60^(T - t)`), combining exact analytical Pohanka data misfit (relative L2 + 0.35 L1), matched 3D geometry (centroid, slice depths/XY, contour radii, log-volume), constant body density Smooth L1, existence BCE, CenterNet Gaussian heatmap salience BCE, geological smoothness, pairwise repulsion, and density prior bounds.
+   - Deep-supervised across all steps with geometrically increasing weights (`0.60^(T - t)`), combining exact analytical Pohanka data misfit (relative L2 + 0.35 L1), monotonic step-improvement margin (`lambda_mono`), matched 3D geometry (centroid, slice depths/XY, contour radii, log-volume), constant body density Smooth L1, existence BCE, CenterNet Gaussian heatmap salience BCE, geological smoothness, pairwise repulsion, and density prior bounds.
+   - **Existence binarization**: during training the physics sees $\Delta\rho_k \cdot p_k$, but exported bodies are hard-gated at $p_k \ge 0.5$ with full density. A $p(1-p)$ penalty ramps in over the second half of the schedule (`--lambda-binary`, `--binary-ramp`), and validation reports `misfit_hard` (field of the hard-gated bodies), which is also what checkpoint selection uses.
 
 ---
 
