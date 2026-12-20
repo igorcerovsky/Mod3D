@@ -250,6 +250,8 @@ def _concat_vis_bundles(
         "gt_mask": torch.cat([s["gt_mask"].detach().cpu() for s in syn_list], dim=0)[:max_n],
         "gt_dec": _concat_decoded_list([s["gt_dec"] for s in syn_list], max_n),
     }
+    if all("scene_type_id" in s for s in syn_list):
+        vis_syn["scene_type_id"] = torch.cat([s["scene_type_id"].detach().cpu() for s in syn_list], dim=0)[:max_n]
     n_steps = len(out_list[0]["trajectory"])
     traj = []
     for t in range(n_steps):
@@ -453,6 +455,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--d-model", type=int, default=128)
     p.add_argument("--station-chunk", type=int, default=192)
     p.add_argument("--prior-dropout", type=float, default=0.35)
+    p.add_argument("--hard-prob", type=float, default=0.55,
+                   help="Fraction of scenes drawn from v14-style hard structural geology regimes")
+    p.add_argument("--clutter-prob", type=float, default=0.75,
+                   help="Probability of adding smooth correlated 2D geological background clutter to obs_gz")
     p.add_argument("--workers", type=int, default=2)
 
     p.add_argument("--val-samples", type=int, default=32)
@@ -517,6 +523,7 @@ def main(argv: list[str] | None = None) -> None:
     print(
         f"p1 PolyhedralAmoebaNet | device={device} | params={n_params / 1e6:.2f}M | "
         f"grid={args.grid_n}x{args.grid_n} | slots={args.max_slots} | bodies={args.min_bodies}..{args.max_bodies} | "
+        f"hard={args.hard_prob:.2f} clutter={args.clutter_prob:.2f} | "
         f"evo_steps={args.evo_steps} | batch={args.batch_size}x{args.grad_accum}",
         flush=True,
     )
@@ -605,6 +612,8 @@ def main(argv: list[str] | None = None) -> None:
         min_bodies=args.min_bodies,
         max_bodies=args.max_bodies,
         max_slots=args.max_slots,
+        hard_prob=args.hard_prob,
+        clutter_prob=args.clutter_prob,
         prior_dropout=args.prior_dropout,
         seed=100000 + args.seed,
     )
@@ -619,6 +628,8 @@ def main(argv: list[str] | None = None) -> None:
         min_bodies=args.min_bodies,
         max_bodies=args.max_bodies,
         max_slots=args.max_slots,
+        hard_prob=args.hard_prob,
+        clutter_prob=args.clutter_prob,
         prior_dropout=args.prior_dropout,
         seed=None,
     )
@@ -767,6 +778,8 @@ def main(argv: list[str] | None = None) -> None:
                 "grid_n": args.grid_n,
                 "min_bodies": args.min_bodies,
                 "max_bodies": args.max_bodies,
+                "hard_prob": args.hard_prob,
+                "clutter_prob": args.clutter_prob,
                 "prior_dropout": args.prior_dropout,
                 "seed": args.seed,
             },

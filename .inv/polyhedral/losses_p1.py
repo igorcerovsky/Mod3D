@@ -52,18 +52,26 @@ def hungarian_match_amoebas(
     return matches
 
 
-def _pairwise_repulsion_loss(pred_dec: dict[str, torch.Tensor], min_sep_m: float = 320.0) -> torch.Tensor:
-    """Soft repulsion preventing two active predicted amoebas from collapsing onto the same body."""
+def _pairwise_repulsion_loss(pred_dec: dict[str, torch.Tensor], min_sep_m: float = 220.0) -> torch.Tensor:
+    """Volume-aware soft repulsion preventing duplicate active slots from collapsing onto one body.
+
+    Weights repulsion by ``exp(-|log(V_i / V_j)|)`` so identical-scale duplicate clones still
+    strongly repel, while genuinely nested core-in-host envelopes (``V_host / V_core >= 4x``)
+    and abutting zero-gap contacts coexist naturally.
+    """
     ctr = pred_dec["centroid"]       # (B, K, 3)
     prob = pred_dec["exist_prob"]    # (B, K)
+    vol = pred_dec["volume"].clamp_min(1e4)  # (B, K)
     b, k, _ = ctr.shape
     if k < 2:
         return ctr.new_zeros(())
     diff = ctr.unsqueeze(2) - ctr.unsqueeze(1)  # (B, K, K, 3)
     dist = torch.sqrt((diff * diff).sum(dim=-1) + 1e-4)  # (B, K, K)
+    log_v = torch.log(vol)
+    vol_sim = torch.exp(-(log_v.unsqueeze(2) - log_v.unsqueeze(1)).abs())  # (B, K, K) in (0, 1]
     eye = torch.eye(k, device=ctr.device, dtype=torch.bool).unsqueeze(0)
     pair_w = (prob.unsqueeze(2) * prob.unsqueeze(1)).masked_fill(eye, 0.0)
-    viol = F.relu(1.0 - dist / min_sep_m).pow(2)
+    viol = F.relu(1.0 - dist / min_sep_m).pow(2) * vol_sim
     return (viol * pair_w).sum() / pair_w.sum().clamp_min(1.0)
 
 

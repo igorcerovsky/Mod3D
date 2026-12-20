@@ -34,8 +34,8 @@ from polyhedral.amoeba import (
     rasterize_decoded_amoeba,
     sample_map_at_xy,
 )
-from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
-from polyhedral.losses_p1 import PolyhedralAmoebaLoss
+from polyhedral.dataset_p1 import PolyhedralSceneDataset, SCENE_TYPE_LABELS, synthesize_p1_batch
+from polyhedral.losses_p1 import PolyhedralAmoebaLoss, _pairwise_repulsion_loss
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
 from polyhedral.train_p1 import _compute_voxel_iou, main as train_p1_main, resolve_device
 
@@ -304,10 +304,16 @@ def test_train_cli_smoke(device: torch.device) -> None:
         ):
             fpath = os.path.join(tmp_dir, fname)
             assert os.path.exists(fpath) and os.path.getsize(fpath) > 0, f"Missing/empty output: {fname}"
+        with open(os.path.join(tmp_dir, "vol3d_meta.json"), "r", encoding="utf-8") as f:
+            vmeta = json.load(f)
+        assert "p1_faces" in vmeta and len(vmeta["p1_faces"]) == 2 * 6 * 12 * 3, "Missing p1_faces topology in vol3d_meta.json"
+        assert "gt_meshes" in vmeta["samples"][0] and len(vmeta["samples"][0]["gt_meshes"]) >= 1, "Missing gt_meshes in vol3d_meta.json"
         with open(os.path.join(tmp_dir, "vol3d_latest.json"), "r", encoding="utf-8") as f:
             vlat = json.load(f)
         assert "p1_steps" in vlat and "t0" in vlat["p1_steps"] and "polish" in vlat["p1_steps"], "Missing p1_steps in vol3d_latest.json"
         assert "p1_bodies" in vlat and len(vlat["p1_bodies"]) > 0, "Missing p1_bodies metadata"
+        assert "pred_meshes" in vlat and len(vlat["pred_meshes"]) > 0, "Missing pred_meshes in vol3d_latest.json"
+        assert "pred_meshes" in vlat["p1_steps"]["t0"], "Missing pred_meshes in p1_steps.t0"
         last = os.path.join(tmp_dir, "last_p1.pt")
         hist_path = os.path.join(tmp_dir, "history_p1.json")
         ck = torch.load(last, map_location="cpu", weights_only=False)
@@ -344,12 +350,58 @@ def test_train_cli_smoke(device: torch.device) -> None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_hard_scenes_and_nested_repulsion(device: torch.device) -> None:
+    """Verify all 7 v-type hard geological regimes, terrain/floor safety, clutter, and nested repulsion."""
+    cfg = AmoebaConfig()
+    ds = PolyhedralSceneDataset(
+        n_samples=64, cfg=cfg, grid_n=24, min_bodies=1, max_bodies=4, max_slots=5,
+        hard_prob=0.85, clutter_prob=0.90, clean_prob=0.0, seed=777,
+    )
+    raw = next(iter(DataLoader(ds, batch_size=64, shuffle=False)))
+    syn = synthesize_p1_batch(raw, cfg, device, station_chunk=192)
+
+    assert torch.isfinite(syn["obs_gz"]).all() and torch.isfinite(syn["clean_gz"]).all()
+    st_ids = set(int(x) for x in syn["scene_type_id"].detach().cpu().tolist())
+    assert {1, 2, 3, 4, 5, 6, 7}.issubset(st_ids), f"Not all 7 hard regimes generated: got {sorted(st_ids)}"
+
+    gt_dec = syn["gt_dec"]
+    gt_mask = syn["gt_mask"]
+    ring = gt_dec["verts"][:, :, : cfg.n_slices * cfg.n_angles, :]
+    z_terr_v = sample_map_at_xy(syn["terrain"], ring[..., :2], cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
+    clearance = (ring[..., 2] - z_terr_v).amin(dim=-1)[gt_mask > 0.5]
+    max_z = ring[..., 2].amax(dim=-1)[gt_mask > 0.5]
+    assert float(clearance.min().item()) >= cfg.min_clearance_m - 1e-2, f"Hard scene poked terrain: {clearance.min().item()}"
+    assert float(max_z.max().item()) <= cfg.z_floor_m + 1e-2, f"Hard scene crossed z_floor: {max_z.max().item()}"
+    dz = gt_dec["z_all"][:, :, 1:] - gt_dec["z_all"][:, :, :-1]
+    assert float(dz.min().item()) > 10.0, f"Hard scene non-monotonic slices: {dz.min().item()}"
+
+    # Correlated clutter + noise must genuinely perturb obs_gz away from clean_gz
+    pert_rms = float((syn["obs_gz"] - syn["clean_gz"]).pow(2).mean().sqrt().item())
+    assert pert_rms > 1e-3, f"Expected non-trivial clutter/noise perturbation, got {pert_rms}"
+
+    # Volume-aware repulsion: identical-size clones strongly repel; 10x nested core-in-host is attenuated
+    ctr = torch.tensor([[[1600.0, 1600.0, 500.0], [1610.0, 1600.0, 500.0]]], device=device)
+    prob = torch.ones((1, 2), device=device)
+    rep_clone = float(_pairwise_repulsion_loss({"centroid": ctr, "exist_prob": prob, "volume": torch.tensor([[1e8, 1e8]], device=device)}).item())
+    rep_nested = float(_pairwise_repulsion_loss({"centroid": ctr, "exist_prob": prob, "volume": torch.tensor([[1e8, 1e7]], device=device)}).item())
+    assert rep_clone > 0.80 and rep_nested < 0.15 * rep_clone, (
+        f"Volume-aware repulsion failed: clone={rep_clone:.3f}, nested={rep_nested:.3f}"
+    )
+    n_active = int((gt_mask > 0.5).sum().item())
+    print(
+        f"[Test 2b] 64 v-type hard scenes ({n_active} polyhedra, regimes={len(st_ids)}/{len(SCENE_TYPE_LABELS)}) | "
+        f"min_clr={float(clearance.min().item()):.1f}m | max_z={float(max_z.max().item()):.1f}m | "
+        f"rep_clone={rep_clone:.3f} vs rep_nested={rep_nested:.3f} OK"
+    )
+
+
 def main() -> None:
     req_dev = os.environ.get("P1_TEST_DEVICE", "auto")
     device = resolve_device(req_dev)
     print(f"=== Running Phase-1 (p1) Verification Suite on {device} ===")
     test_sample_map_orientation()
     syn = test_dataset_and_blind_parity(device)
+    test_hard_scenes_and_nested_repulsion(device)
     test_grad_flow_and_speed(syn, device)
     test_overfit_grow_shrink_and_polish(device)
     test_train_cli_smoke(device)

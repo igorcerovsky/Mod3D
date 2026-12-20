@@ -42,8 +42,13 @@ from vol3d_io import (
     write_vol3d_sidecars,
 )
 
-from polyhedral.amoeba import AmoebaConfig, amoeba_batch_forward_gz, rasterize_decoded_amoeba
-from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
+from polyhedral.amoeba import (
+    AmoebaConfig,
+    amoeba_batch_forward_gz,
+    build_stacked_prism_faces,
+    rasterize_decoded_amoeba,
+)
+from polyhedral.dataset_p1 import SCENE_TYPE_LABELS, PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
 
 NX, NY, NZ = 64, 64, 32
@@ -86,9 +91,21 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
     )
     html = _replace_once(
         html,
+        '<h3>Ground Truth Density Contrast <span class="badge">&plusmn;True</span></h3>',
+        '<h3><span id="p1TruthTitle">Ground Truth 3D Polyhedra</span> <span class="badge">&plusmn;True</span></h3>',
+        "truth_title",
+    )
+    html = _replace_once(
+        html,
         '<h3>Swin-3D Inversion Prediction <span class="badge" id="predEpochBadge">Epoch --</span></h3>',
         '<h3>p1 Polyhedral Amoeba Prediction <span class="badge" id="predEpochBadge">Epoch --</span></h3>',
         "pred_title",
+    )
+    html = _replace_once(
+        html,
+        '<h3>Inversion Residual Error (Predicted &minus; Ground Truth) <span class="badge">&Delta;&rho; Error</span></h3>',
+        '<h3><span id="p1DiffTitle">3D Geometry Overlay (Pred Solid + GT Cage)</span> <span class="badge" id="p1DiffBadge">Poly Overlay</span></h3>',
+        "diff_title",
     )
 
     # 2. p1-native KPI cards (with direction arrows and hover tooltips)
@@ -110,14 +127,21 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
         "metrics_grid",
     )
 
-    # 3. Interactive Amoeba Step toolbar + Analytical Polyhedral Body Info bar inside the 3D/2D viewer
-    amoeba_bar_html = """  <div class="vol3d-toolbar" id="p1AmoebaBar" style="margin-top:6px;justify-content:space-between;display:none;">
+    # 3. Interactive Amoeba Step toolbar + Native 3D Polyhedral Mesh toggle + Body Info bar
+    amoeba_bar_html = """  <div class="vol3d-toolbar" id="p1AmoebaBar" style="margin-top:6px;justify-content:space-between;display:flex;flex-wrap:wrap;gap:6px;">
     <div class="vol3d-group" style="gap:4px;">
+      <span style="font-weight:700;color:var(--accent);" title="Switch between native analytical 3D polyhedral mesh rendering and 50 m rasterized voxel raycasting">3D:</span>
+      <button type="button" class="vol3d-btn active" id="btnP1RenderMesh" title="Render true analytical watertight 3D Pohanka polyhedra with Mod3D horizontal sections">Polyhedra</button>
+      <button type="button" class="vol3d-btn" id="btnP1RenderVoxel" title="Render 50 m rasterized voxel volume raycasting (for voxel Residual Error comparison)">Voxels</button>
+      <label class="vol3d-chk" id="lblP1Wire" title="Overlay analytical Pohanka triangle facet wireframe edges on 3D polyhedra"><input type="checkbox" id="chkP1Wire"> Facets</label>
+      <label class="vol3d-chk" id="lblP1Sections" title="Highlight Mod3D horizontal cross-section polygon rings on each polyhedron"><input type="checkbox" id="chkP1Sections" checked> Sections</label>
+    </div>
+    <div class="vol3d-group" id="p1StepsGroup" style="gap:4px;display:none;">
       <span style="font-weight:700;color:var(--accent);" title="Inspect how each compact t=0 seed grows or shrinks across steps t=1..T to fit the analytical Pohanka field">Amoeba Step:</span>
       <span id="p1StepBtns" style="display:inline-flex;align-items:center;gap:3px;flex-wrap:wrap;"></span>
       <button type="button" class="vol3d-btn" id="btnP1GrowPlay" title="Animate amoeba growing/shrinking from t=0 Seed to Final &amp; Polish">&#9654; Grow</button>
     </div>
-    <div id="p1BodyInfoPill" class="hover-pill" style="font-size:0.74rem;max-width:65%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Active analytical polyhedral bodies for the selected validation scene and amoeba step">Polyhedra: --</div>
+    <div id="p1BodyInfoPill" class="hover-pill" style="font-size:0.74rem;max-width:48%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Active analytical polyhedral bodies for the selected validation scene and amoeba step">Polyhedra: --</div>
   </div>
 """
     html = _replace_once(
@@ -286,6 +310,9 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
         "  function resolveVol3dEpoch(sliderEp, preferTarget = false) {",
         """  let p1ActiveStep = 'final';
   let p1GrowTimer = null;
+  let p1RenderStyle = 'mesh'; // 'mesh' | 'voxel'
+  let p1ShowWire = false;
+  let p1ShowSections = true;
 
   function resolveVol3dEpoch(sliderEp, preferTarget = false) {
     const baseEp = _resolveVol3dBaseEpoch(sliderEp, preferTarget);
@@ -306,6 +333,728 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
   function _resolveVol3dBaseEpoch(sliderEp, preferTarget = false) {""",
         "resolve_vol3d_step_hook",
     )
+
+    # 6b. Native WebGL2 3D Analytical Polyhedral Mesh + Terrain Relief Renderer
+    p1_webgl_mesh_js = """  function p1ParseRgb01(rgbStr) {
+    const m = /rgb\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)/.exec(rgbStr || '');
+    if (!m) return [0.7, 0.7, 0.75];
+    return [Number(m[1]) / 255.0, Number(m[2]) / 255.0, Number(m[3]) / 255.0];
+  }
+
+  function p1BodyColorRgb(rho, vmaxDisp) {
+    const s = (colormapMode === 'lithology') ? getLithologyColor(rho) : getCoolwarmColor(rho, Math.max(0.1, vmaxDisp || 1.0));
+    return p1ParseRgb01(s);
+  }
+
+  function p1CompileProg(gl, vsSrc, fsSrc) {
+    const comp = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        console.warn('p1 mesh shader error:', gl.getShaderInfoLog(sh));
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+    const vs = comp(gl.VERTEX_SHADER, vsSrc);
+    const fs = comp(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.warn('p1 mesh link error:', gl.getProgramInfoLog(prog));
+      gl.deleteProgram(prog);
+      return null;
+    }
+    return prog;
+  }
+
+  function initPolyMesh3D(r) {
+    if (r._p1Mesh) return r._p1Mesh;
+    const gl = r.gl;
+
+    const projHeader = `#version 300 es
+precision highp float;
+uniform vec3 uCamPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform float uTanHalfFov;
+uniform float uAspect;
+vec4 projWorld(vec3 p) {
+  vec3 d = p - uCamPos;
+  float cx = dot(d, uCamRight);
+  float cy = dot(d, uCamUp);
+  float cz = dot(d, uCamFwd);
+  float nearP = 0.05;
+  float farP = 20.0;
+  return vec4(
+    cx / (uAspect * uTanHalfFov),
+    cy / uTanHalfFov,
+    ((farP + nearP) * cz - 2.0 * farP * nearP) / (farP - nearP),
+    cz
+  );
+}`;
+
+    const solidVs = projHeader + `
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+out vec3 vPos;
+out vec3 vNorm;
+void main() {
+  vPos = aPos;
+  vNorm = aNorm;
+  gl_Position = projWorld(aPos);
+}`;
+    const solidFs = `#version 300 es
+precision highp float;
+uniform vec3 uCamPos;
+uniform vec4 uColor;
+uniform float uDark;
+in vec3 vPos;
+in vec3 vNorm;
+out vec4 fragColor;
+void main() {
+  vec3 V = normalize(uCamPos - vPos);
+  vec3 N = normalize(vNorm);
+  if (dot(N, V) < 0.0) N = -N;
+  vec3 L1 = normalize(vec3(0.55, -0.45, 0.72));
+  vec3 L2 = normalize(vec3(-0.62, 0.50, 0.35));
+  float diff1 = max(dot(N, L1), 0.0);
+  float diff2 = max(dot(N, L2), 0.0);
+  vec3 H1 = normalize(L1 + V);
+  float spec = pow(max(dot(N, H1), 0.0), 28.0) * 0.24;
+  float rim = pow(1.0 - max(dot(N, V), 0.0), 2.6) * 0.16;
+  float amb = mix(0.36, 0.30, uDark);
+  vec3 col = uColor.rgb * (amb + 0.56 * diff1 + 0.20 * diff2) + vec3(spec + rim * 0.65);
+  fragColor = vec4(clamp(col, 0.0, 1.0), uColor.a);
+}`;
+
+    const lineVs = projHeader + `
+layout(location=0) in vec3 aPos;
+void main() {
+  gl_Position = projWorld(aPos);
+}`;
+    const lineFs = `#version 300 es
+precision highp float;
+uniform vec4 uColor;
+out vec4 fragColor;
+void main() {
+  fragColor = uColor;
+}`;
+
+    const surfVs = projHeader + `
+layout(location=0) in vec2 aUv;
+uniform sampler2D uTerrain;
+out vec2 vUv;
+out vec3 vPos;
+void main() {
+  vUv = aUv;
+  float tz = texture(uTerrain, aUv).r;
+  vec3 p = vec3(aUv.x * 2.0 - 1.0, aUv.y * 2.0 - 1.0, 0.5 - tz);
+  vPos = p;
+  gl_Position = projWorld(p);
+}`;
+    const surfFs = `#version 300 es
+precision highp float;
+uniform sampler2D uTerrain;
+uniform sampler2D uField;
+uniform vec2 uTerrRange;
+uniform vec2 uTexelStep;
+uniform int uSurfaceMode;
+uniform vec3 uCamPos;
+in vec2 vUv;
+in vec3 vPos;
+out vec4 fragColor;
+
+vec3 topoColor(float elev) {
+  float t = clamp(elev, 0.0, 1.0);
+  vec3 c0 = vec3(0.22, 0.56, 0.31);
+  vec3 c1 = vec3(0.56, 0.74, 0.40);
+  vec3 c2 = vec3(0.87, 0.81, 0.53);
+  vec3 c3 = vec3(0.71, 0.47, 0.31);
+  vec3 c4 = vec3(0.60, 0.54, 0.50);
+  vec3 c5 = vec3(0.90, 0.89, 0.87);
+  if (t < 0.25) return mix(c0, c1, t / 0.25);
+  if (t < 0.50) return mix(c1, c2, (t - 0.25) / 0.25);
+  if (t < 0.74) return mix(c2, c3, (t - 0.50) / 0.24);
+  if (t < 0.90) return mix(c3, c4, (t - 0.74) / 0.16);
+  return mix(c4, c5, (t - 0.90) / 0.10);
+}
+
+vec3 bouguerMod3dColor(float tNorm) {
+  float t = clamp(tNorm, 0.0, 1.0) * 6.0;
+  vec3 p0 = vec3(0.0, 0.0, 153.0 / 255.0);
+  vec3 p1 = vec3(0.0, 204.0 / 255.0, 1.0);
+  vec3 p2 = vec3(0.0, 1.0, 0.0);
+  vec3 p3 = vec3(1.0, 1.0, 0.0);
+  vec3 p4 = vec3(1.0, 0.0, 0.0);
+  vec3 p5 = vec3(1.0, 0.0, 1.0);
+  vec3 p6 = vec3(1.0, 200.0 / 255.0, 1.0);
+  if (t < 1.0) return mix(p0, p1, t);
+  if (t < 2.0) return mix(p1, p2, t - 1.0);
+  if (t < 3.0) return mix(p2, p3, t - 2.0);
+  if (t < 4.0) return mix(p3, p4, t - 3.0);
+  if (t < 5.0) return mix(p4, p5, t - 4.0);
+  return mix(p5, p6, t - 5.0);
+}
+
+vec3 diffMod3dColor(float u) {
+  float c = clamp(u, -1.0, 1.0);
+  if (c < 0.0) return mix(vec3(1.0), vec3(0.0, 0.0, 160.0 / 255.0), -c);
+  return mix(vec3(1.0), vec3(160.0 / 255.0, 0.0, 0.0), c);
+}
+
+void main() {
+  float terrW = texture(uTerrain, vUv).r;
+  vec2 hs = uTexelStep * 1.5;
+  float tL = texture(uTerrain, clamp(vUv - vec2(hs.x, 0.0), 0.0, 1.0)).r;
+  float tR = texture(uTerrain, clamp(vUv + vec2(hs.x, 0.0), 0.0, 1.0)).r;
+  float tD = texture(uTerrain, clamp(vUv - vec2(0.0, hs.y), 0.0, 1.0)).r;
+  float tU = texture(uTerrain, clamp(vUv + vec2(0.0, hs.y), 0.0, 1.0)).r;
+  vec3 N = normalize(vec3((tR - tL) / (4.0 * hs.x), (tU - tD) / (4.0 * hs.y), 1.0));
+  vec3 V = normalize(uCamPos - vPos);
+  if (dot(N, V) < 0.0) N = -N;
+  float hill = 0.56 + 0.44 * max(dot(N, normalize(vec3(0.50, -0.40, 0.76))), 0.0);
+
+  vec3 baseCol;
+  float alpha;
+  if (uSurfaceMode == 1) {
+    float gNorm = texture(uField, vUv).r;
+    baseCol = bouguerMod3dColor(gNorm) * (0.74 + 0.26 * hill);
+    alpha = 0.50;
+  } else if (uSurfaceMode == 2) {
+    float gVal = texture(uField, vUv).r * 2.0 - 1.0;
+    baseCol = diffMod3dColor(gVal) * (0.76 + 0.24 * hill);
+    alpha = 0.50;
+  } else {
+    float span = max(0.008, uTerrRange.y - uTerrRange.x);
+    float elev = clamp((uTerrRange.y - terrW) / span, 0.0, 1.0);
+    baseCol = topoColor(elev) * hill;
+    alpha = 0.36;
+  }
+  fragColor = vec4(clamp(baseCol, 0.0, 1.0), alpha);
+}`;
+
+    const solidProg = p1CompileProg(gl, solidVs, solidFs);
+    const lineProg = p1CompileProg(gl, lineVs, lineFs);
+    const surfProg = p1CompileProg(gl, surfVs, surfFs);
+    if (!solidProg || !lineProg || !surfProg) return null;
+
+    const getCamLocs = (p) => ({
+      uCamPos: gl.getUniformLocation(p, 'uCamPos'),
+      uCamRight: gl.getUniformLocation(p, 'uCamRight'),
+      uCamUp: gl.getUniformLocation(p, 'uCamUp'),
+      uCamFwd: gl.getUniformLocation(p, 'uCamFwd'),
+      uTanHalfFov: gl.getUniformLocation(p, 'uTanHalfFov'),
+      uAspect: gl.getUniformLocation(p, 'uAspect'),
+    });
+
+    // Dynamic solid mesh VAO (interleaved pos3 + norm3)
+    const solidVao = gl.createVertexArray();
+    const solidVbo = gl.createBuffer();
+    gl.bindVertexArray(solidVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, solidVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+
+    // Dynamic line VAO (pos3)
+    const lineVao = gl.createVertexArray();
+    const lineVbo = gl.createBuffer();
+    gl.bindVertexArray(lineVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, lineVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+
+    // Static 64x64 UV grid for terrain relief / draped gravity field surface
+    const gN = 64;
+    const uvArr = new Float32Array(gN * gN * 2);
+    for (let iy = 0; iy < gN; ++iy) {
+      const v = iy / (gN - 1);
+      for (let ix = 0; ix < gN; ++ix) {
+        const u = ix / (gN - 1);
+        const o = (iy * gN + ix) * 2;
+        uvArr[o] = u;
+        uvArr[o + 1] = v;
+      }
+    }
+    const idxArr = new Uint16Array((gN - 1) * (gN - 1) * 6);
+    let ip = 0;
+    for (let iy = 0; iy < gN - 1; ++iy) {
+      for (let ix = 0; ix < gN - 1; ++ix) {
+        const a = iy * gN + ix;
+        const b = a + 1;
+        const c = a + gN;
+        const d = c + 1;
+        idxArr[ip++] = a; idxArr[ip++] = b; idxArr[ip++] = d;
+        idxArr[ip++] = a; idxArr[ip++] = d; idxArr[ip++] = c;
+      }
+    }
+    const surfVao = gl.createVertexArray();
+    const surfVbo = gl.createBuffer();
+    const surfIbo = gl.createBuffer();
+    gl.bindVertexArray(surfVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, surfVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, uvArr, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, surfIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxArr, gl.STATIC_DRAW);
+    gl.bindVertexArray(r.vao);
+
+    // Static bounding box 12 edges
+    const boxVerts = new Float32Array([
+      -1,-1,-0.5,  1,-1,-0.5,   1,-1,-0.5,  1, 1,-0.5,   1, 1,-0.5, -1, 1,-0.5,  -1, 1,-0.5, -1,-1,-0.5,
+      -1,-1, 0.5,  1,-1, 0.5,   1,-1, 0.5,  1, 1, 0.5,   1, 1, 0.5, -1, 1, 0.5,  -1, 1, 0.5, -1,-1, 0.5,
+      -1,-1,-0.5, -1,-1, 0.5,   1,-1,-0.5,  1,-1, 0.5,   1, 1,-0.5,  1, 1, 0.5,  -1, 1,-0.5, -1, 1, 0.5,
+    ]);
+
+    r._p1Mesh = {
+      solidProg, lineProg, surfProg,
+      solidLocs: Object.assign(getCamLocs(solidProg), {
+        uColor: gl.getUniformLocation(solidProg, 'uColor'),
+        uDark: gl.getUniformLocation(solidProg, 'uDark'),
+      }),
+      lineLocs: Object.assign(getCamLocs(lineProg), {
+        uColor: gl.getUniformLocation(lineProg, 'uColor'),
+      }),
+      surfLocs: Object.assign(getCamLocs(surfProg), {
+        uTerrain: gl.getUniformLocation(surfProg, 'uTerrain'),
+        uField: gl.getUniformLocation(surfProg, 'uField'),
+        uTerrRange: gl.getUniformLocation(surfProg, 'uTerrRange'),
+        uTexelStep: gl.getUniformLocation(surfProg, 'uTexelStep'),
+        uSurfaceMode: gl.getUniformLocation(surfProg, 'uSurfaceMode'),
+      }),
+      solidVao, solidVbo,
+      lineVao, lineVbo,
+      surfVao, surfVbo, surfIbo, surfCount: idxArr.length,
+      boxVerts,
+    };
+    return r._p1Mesh;
+  }
+
+  function p1BuildBodyGeom(vertsFlat, faces, nSlices, nAngles, domain) {
+    const Lx = (domain && domain[0]) || 3200.0;
+    const Ly = (domain && domain[1]) || 3200.0;
+    const Lz = (domain && domain[2]) || 1600.0;
+    const nV = Math.floor(vertsFlat.length / 3);
+    const wv = new Float32Array(nV * 3);
+    let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
+    let sx = 0, sy = 0, sz = 0;
+    for (let i = 0; i < nV; ++i) {
+      const wx = (vertsFlat[i * 3] / Lx) * 2.0 - 1.0;
+      const wy = (vertsFlat[i * 3 + 1] / Ly) * 2.0 - 1.0;
+      const wz = 0.5 - (vertsFlat[i * 3 + 2] / Lz);
+      wv[i * 3] = wx; wv[i * 3 + 1] = wy; wv[i * 3 + 2] = wz;
+      if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+      if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
+      if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+      sx += wx; sy += wy; sz += wz;
+    }
+    const nF = Math.floor(faces.length / 3);
+    const triBuf = new Float32Array(nF * 18); // 3 verts * (pos3 + norm3)
+    const wireBuf = new Float32Array(nF * 18); // 3 edges * 2 verts * pos3
+    let tp = 0, wp = 0;
+    for (let f = 0; f < nF; ++f) {
+      const i0 = faces[f * 3] * 3;
+      const i1 = faces[f * 3 + 1] * 3;
+      const i2 = faces[f * 3 + 2] * 3;
+      const x0 = wv[i0], y0 = wv[i0 + 1], z0 = wv[i0 + 2];
+      const x1 = wv[i1], y1 = wv[i1 + 1], z1 = wv[i1 + 2];
+      const x2 = wv[i2], y2 = wv[i2 + 1], z2 = wv[i2 + 2];
+      const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+      const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+      let nx = ay * bz - az * by;
+      let ny = az * bx - ax * bz;
+      let nz = ax * by - ay * bx;
+      const nl = Math.hypot(nx, ny, nz) || 1.0;
+      nx /= nl; ny /= nl; nz /= nl;
+      triBuf[tp++] = x0; triBuf[tp++] = y0; triBuf[tp++] = z0; triBuf[tp++] = nx; triBuf[tp++] = ny; triBuf[tp++] = nz;
+      triBuf[tp++] = x1; triBuf[tp++] = y1; triBuf[tp++] = z1; triBuf[tp++] = nx; triBuf[tp++] = ny; triBuf[tp++] = nz;
+      triBuf[tp++] = x2; triBuf[tp++] = y2; triBuf[tp++] = z2; triBuf[tp++] = nx; triBuf[tp++] = ny; triBuf[tp++] = nz;
+      wireBuf[wp++] = x0; wireBuf[wp++] = y0; wireBuf[wp++] = z0; wireBuf[wp++] = x1; wireBuf[wp++] = y1; wireBuf[wp++] = z1;
+      wireBuf[wp++] = x1; wireBuf[wp++] = y1; wireBuf[wp++] = z1; wireBuf[wp++] = x2; wireBuf[wp++] = y2; wireBuf[wp++] = z2;
+      wireBuf[wp++] = x2; wireBuf[wp++] = y2; wireBuf[wp++] = z2; wireBuf[wp++] = x0; wireBuf[wp++] = y0; wireBuf[wp++] = z0;
+    }
+
+    // Horizontal Mod3D cross-section rings + 4 vertical spine ribs for crisp cage readability
+    const sN = nSlices || 6;
+    const mN = nAngles || 12;
+    const ribStep = Math.max(1, Math.floor(mN / 4));
+    const nRibs = Math.ceil(mN / ribStep);
+    const ringSegs = sN * mN;
+    const ribSegs = (sN - 1) * nRibs;
+    const secBuf = new Float32Array((ringSegs + ribSegs) * 6);
+    let sp = 0;
+    for (let s = 0; s < sN; ++s) {
+      const base = s * mN;
+      for (let m = 0; m < mN; ++m) {
+        const a = (base + m) * 3;
+        const b = (base + ((m + 1) % mN)) * 3;
+        secBuf[sp++] = wv[a]; secBuf[sp++] = wv[a + 1]; secBuf[sp++] = wv[a + 2];
+        secBuf[sp++] = wv[b]; secBuf[sp++] = wv[b + 1]; secBuf[sp++] = wv[b + 2];
+      }
+    }
+    const ringOnlyVerts = ringSegs * 2;
+    for (let m = 0; m < mN; m += ribStep) {
+      for (let s = 0; s < sN - 1; ++s) {
+        const a = (s * mN + m) * 3;
+        const b = ((s + 1) * mN + m) * 3;
+        secBuf[sp++] = wv[a]; secBuf[sp++] = wv[a + 1]; secBuf[sp++] = wv[a + 2];
+        secBuf[sp++] = wv[b]; secBuf[sp++] = wv[b + 1]; secBuf[sp++] = wv[b + 2];
+      }
+    }
+    return {
+      triBuf, triVerts: nF * 3,
+      wireBuf, wireVerts: nF * 6,
+      secBuf, ringOnlyVerts, cageVerts: (ringSegs + ribSegs) * 2,
+      bbox: [minX, maxX, minY, maxY, minZ, maxZ],
+      center: [sx / Math.max(1, nV), sy / Math.max(1, nV), sz / Math.max(1, nV)],
+    };
+  }
+
+  function drawPolyhedral3D(targetCanvas, bodies, overlayCageBodies, terrData, nx, ny, nz, vmaxDisp, iySlice, showTriad, fieldSurf, sliceAxis) {
+    const r = initWebGL3D();
+    if (!r || r.unavailable) {
+      drawPlaceholder(targetCanvas, "WebGL2 unavailable in this browser");
+      return;
+    }
+    const pm = initPolyMesh3D(r);
+    if (!pm) {
+      drawPlaceholder(targetCanvas, "WebGL2 polyhedral shader unavailable");
+      return;
+    }
+    const gl = r.gl;
+    const w = targetCanvas.width, h = targetCanvas.height;
+    if (r.canvas.width !== w || r.canvas.height !== h) {
+      r.canvas.width = w;
+      r.canvas.height = h;
+    }
+
+    const vMeta = window.VOL3D_META || {};
+    const faces = vMeta.p1_faces || [];
+    const nSlices = vMeta.p1_n_slices || 6;
+    const nAngles = vMeta.p1_n_angles || 12;
+    const domain = vMeta.p1_domain || [3200.0, 3200.0, 1600.0];
+
+    const basis = getCamBasis();
+    const pal = getThemePalette();
+    const dark = isDarkTheme();
+    const bgRgb = parseHexRgb(pal.surfaceBg);
+    const boxRgb = dark ? [0.58, 0.64, 0.74] : [0.28, 0.34, 0.44];
+    const accRgb = parseHexRgb(pal.accent);
+    const tanHalfFov = Math.tan((36.0 * Math.PI / 180.0) * 0.5);
+    const aspect = w / Math.max(1, h);
+
+    const setCam = (L) => {
+      gl.uniform3fv(L.uCamPos, basis.camPos);
+      gl.uniform3fv(L.uCamRight, basis.camRight);
+      gl.uniform3fv(L.uCamUp, basis.camUp);
+      gl.uniform3fv(L.uCamFwd, basis.camFwd);
+      gl.uniform1f(L.uTanHalfFov, tanHalfFov);
+      gl.uniform1f(L.uAspect, aspect);
+    };
+    const drawLines = (arr, count, rgba) => {
+      gl.useProgram(pm.lineProg);
+      setCam(pm.lineLocs);
+      gl.uniform4f(pm.lineLocs.uColor, rgba[0], rgba[1], rgba[2], rgba[3]);
+      gl.bindVertexArray(pm.lineVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pm.lineVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.LINES, 0, count);
+    };
+
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(bgRgb[0], bgRgb[1], bgRgb[2], 1.0);
+    gl.clearDepth(1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    try {
+      // 1. Domain bounding box wireframe
+      drawLines(pm.boxVerts, 24, [boxRgb[0], boxRgb[1], boxRgb[2], dark ? 0.58 : 0.62]);
+
+      // 2. Optional active E-W / S-N profile slice frame
+      if (vol3dOpts.showSlice) {
+        const sAxis = (sliceAxis === 1 || sliceAxis === 'sn') ? 1 : 0;
+        const sN = Math.max(1, sAxis === 1 ? nx : ny);
+        const sCoord = (((iySlice || 0) + 0.5) / sN) * 2.0 - 1.0;
+        const sLines = sAxis === 1
+          ? new Float32Array([
+              sCoord,-1,-0.5, sCoord, 1,-0.5,  sCoord, 1,-0.5, sCoord, 1, 0.5,
+              sCoord, 1, 0.5, sCoord,-1, 0.5,  sCoord,-1, 0.5, sCoord,-1,-0.5,
+            ])
+          : new Float32Array([
+              -1,sCoord,-0.5,  1,sCoord,-0.5,   1,sCoord,-0.5,  1,sCoord, 0.5,
+               1,sCoord, 0.5, -1,sCoord, 0.5,  -1,sCoord, 0.5, -1,sCoord,-0.5,
+            ]);
+        drawLines(sLines, 16, [accRgb[0], accRgb[1], accRgb[2], 0.85]);
+      }
+
+      // 3. Build & sort analytical polyhedral bodies (inner/smaller first, enclosing outer shells translucent)
+      const items = [];
+      if (Array.isArray(bodies) && faces.length >= 3) {
+        for (let bi = 0; bi < bodies.length; ++bi) {
+          const b = bodies[bi];
+          if (!b || !Array.isArray(b.verts) || b.verts.length < 9) continue;
+          const geom = p1BuildBodyGeom(b.verts, faces, nSlices, nAngles, domain);
+          items.push({ b, geom, vol: Number(b.vol) || 1.0, enclosing: false });
+        }
+      }
+      items.sort((a, b) => a.vol - b.vol);
+      for (let i = 0; i < items.length; ++i) {
+        for (let j = i + 1; j < items.length; ++j) {
+          const bb = items[j].geom.bbox;
+          const c = items[i].geom.center;
+          if (c[0] >= bb[0] && c[0] <= bb[1] && c[1] >= bb[2] && c[1] <= bb[3] && c[2] >= bb[4] && c[2] <= bb[5]) {
+            items[j].enclosing = true;
+          }
+        }
+      }
+
+      const opSlider = Math.max(0.25, Math.min(3.0, Number(vol3dOpts.opacity) || 1.2));
+      const baseAlpha = overlayCageBodies
+        ? Math.min(0.80, 0.30 + 0.42 * opSlider)
+        : (opSlider >= 1.15 ? 0.96 : Math.max(0.32, 0.24 + 0.62 * opSlider));
+
+      // Draw opaque/inner bodies first (depth-write ON), then translucent/enclosing bodies (depth-write OFF)
+      const opaqueItems = [];
+      const transItems = [];
+      for (const it of items) {
+        const a = it.enclosing ? Math.min(baseAlpha, 0.38) : baseAlpha;
+        it.alpha = a;
+        if (a >= 0.92) opaqueItems.push(it);
+        else transItems.push(it);
+      }
+
+      const renderSolidPass = (list, writeDepth) => {
+        if (!list.length) return;
+        gl.depthMask(writeDepth);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.0, 1.0);
+        for (const it of list) {
+          const rgb = p1BodyColorRgb(it.b.rho, vmaxDisp);
+          gl.useProgram(pm.solidProg);
+          setCam(pm.solidLocs);
+          gl.uniform4f(pm.solidLocs.uColor, rgb[0], rgb[1], rgb[2], it.alpha);
+          gl.uniform1f(pm.solidLocs.uDark, dark ? 1.0 : 0.0);
+          gl.bindVertexArray(pm.solidVao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, pm.solidVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, it.geom.triBuf, gl.DYNAMIC_DRAW);
+          gl.drawArrays(gl.TRIANGLES, 0, it.geom.triVerts);
+
+          // Optional Pohanka triangle facet wireframe
+          if (p1ShowWire) {
+            const wCol = dark ? [0.92, 0.96, 1.0, 0.36] : [0.08, 0.12, 0.20, 0.32];
+            drawLines(it.geom.wireBuf, it.geom.wireVerts, wCol);
+          }
+          // Mod3D horizontal cross-section polygon rings
+          if (p1ShowSections) {
+            const sCol = dark
+              ? [Math.min(1.0, rgb[0] * 0.45 + 0.55), Math.min(1.0, rgb[1] * 0.45 + 0.55), Math.min(1.0, rgb[2] * 0.45 + 0.55), 0.72]
+              : [rgb[0] * 0.35, rgb[1] * 0.35, rgb[2] * 0.35, 0.68];
+            drawLines(it.geom.secBuf, it.geom.ringOnlyVerts, sCol);
+          }
+        }
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      };
+
+      renderSolidPass(opaqueItems, true);
+      renderSolidPass(transItems, false);
+
+      // 4. Optional Ground-Truth Wireframe Cage Overlay (for Panel 3 in Polyhedra mode)
+      if (Array.isArray(overlayCageBodies) && faces.length >= 3) {
+        gl.depthMask(false);
+        for (let bi = 0; bi < overlayCageBodies.length; ++bi) {
+          const gb = overlayCageBodies[bi];
+          if (!gb || !Array.isArray(gb.verts) || gb.verts.length < 9) continue;
+          const gGeom = p1BuildBodyGeom(gb.verts, faces, nSlices, nAngles, domain);
+          const cageCol = (gb.rho >= 0)
+            ? (dark ? [1.0, 0.84, 0.24, 0.95] : [0.85, 0.12, 0.46, 0.95])
+            : (dark ? [0.18, 0.95, 0.88, 0.95] : [0.0, 0.56, 0.62, 0.95]);
+          drawLines(gGeom.secBuf, gGeom.cageVerts, cageCol);
+        }
+      }
+
+      // 5. Smooth hardware-rasterized 3D terrain relief / draped Bouguer gravity surface
+      if (vol3dOpts.showTerrain && terrData) {
+        const fieldBytes = fieldSurf ? (fieldSurf.bytes || fieldSurf) : null;
+        const surfaceMode = fieldBytes ? ((fieldSurf && fieldSurf.mode) || 1) : 0;
+        const terrRange = terr3dRanges.get(terrData) || [0.0, 0.25];
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        bindPooledTex2D(r, r.terrTexPool, 24, gl.TEXTURE2, terrData, nx, ny, true);
+        bindPooledTex2D(r, r.fieldTexPool, 36, gl.TEXTURE3, fieldBytes, nx, ny, false);
+
+        gl.useProgram(pm.surfProg);
+        setCam(pm.surfLocs);
+        gl.uniform1i(pm.surfLocs.uTerrain, 2);
+        gl.uniform1i(pm.surfLocs.uField, 3);
+        gl.uniform2f(pm.surfLocs.uTerrRange, terrRange[0], terrRange[1]);
+        gl.uniform2f(pm.surfLocs.uTexelStep, 1.0 / nx, 1.0 / ny);
+        gl.uniform1i(pm.surfLocs.uSurfaceMode, surfaceMode);
+        gl.depthMask(false);
+        gl.bindVertexArray(pm.surfVao);
+        gl.drawElements(gl.TRIANGLES, pm.surfCount, gl.UNSIGNED_SHORT, 0);
+      }
+    } finally {
+      // Restore clean state for voxel raycaster drawVolume3D
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.depthMask(true);
+      gl.bindVertexArray(r.vao);
+    }
+
+    const ctx = targetCanvas.getContext('2d');
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(r.canvas, 0, 0, w, h);
+    if (showTriad) {
+      drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
+    }
+  }
+
+"""
+    html = _replace_once(
+        html,
+        "  function drawVolume3D(",
+        p1_webgl_mesh_js + "  function drawVolume3D(",
+        "inject_webgl_poly_mesh",
+    )
+
+    # 6c. Hook native Polyhedral 3D rendering into renderCurrentVoxelData & renderOverviewGrid
+    old_main_3d_js = """      if (tBytes) {
+        drawVolume3D(cvsTruth, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, sliceIdx3d, false, 112, true, truthSurf, sliceAxisInt);
+      } else {
+        drawPlaceholder(cvsTruth, "No 3D truth volume loaded (vol3d_meta.js)");
+      }
+
+      if (pBytes) {
+        const usePredDiff = (vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
+        const showDiffPanel = Boolean(chkShowDiff && chkShowDiff.checked && tBytes);
+        const diffRange = (usePredDiff || showDiffPanel)
+          ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${currentSampleIndex}`, pBytes, tBytes, vmaxP, vmaxT)
+          : null;
+        updateDiffVolBar(diffRange, showDiffPanel);
+        if (usePredDiff && diffRange) {
+          drawVolume3D(cvsPred, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, predSurf, sliceAxisInt);
+        } else {
+          drawVolume3D(cvsPred, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, sliceIdx3d, false, 112, true, predSurf, sliceAxisInt);
+        }
+        if (showDiffPanel && diffRange) {
+          drawVolume3D(cvsDiff, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, diffSurf, sliceAxisInt);
+        }
+      } else {"""
+    new_main_3d_js = """      const hasP1Mesh = Boolean(vMeta && Array.isArray(vMeta.p1_faces) && vMeta.p1_faces.length >= 3);
+      const gtMeshes = (vs && Array.isArray(vs.gt_meshes)) ? vs.gt_meshes : null;
+      const predMeshes = (ep3d && Array.isArray(ep3d.pred_meshes)) ? ep3d.pred_meshes[currentSampleIndex] : null;
+      const useMeshMode = (p1RenderStyle === 'mesh' && hasP1Mesh && Boolean(gtMeshes));
+      const p1TruthEl = document.getElementById('p1TruthTitle');
+      const p1DiffEl = document.getElementById('p1DiffTitle');
+      const p1DiffBadgeEl = document.getElementById('p1DiffBadge');
+      if (p1TruthEl) p1TruthEl.textContent = useMeshMode ? 'Ground Truth 3D Polyhedra' : 'Ground Truth Density Contrast';
+      if (p1DiffEl) p1DiffEl.innerHTML = useMeshMode ? '3D Geometry Overlay (Pred Solid + GT Cage)' : 'Inversion Residual Error (Predicted &minus; Ground Truth)';
+      if (p1DiffBadgeEl) p1DiffBadgeEl.innerHTML = useMeshMode ? 'Poly Overlay' : '&Delta;&rho; Error';
+
+      if (useMeshMode) {
+        drawPolyhedral3D(cvsTruth, gtMeshes, null, terrData, nx, ny, nz, vmaxT, sliceIdx3d, true, truthSurf, sliceAxisInt);
+      } else if (tBytes) {
+        drawVolume3D(cvsTruth, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, sliceIdx3d, false, 112, true, truthSurf, sliceAxisInt);
+      } else {
+        drawPlaceholder(cvsTruth, "No 3D truth volume loaded (vol3d_meta.js)");
+      }
+
+      if (pBytes || (useMeshMode && Array.isArray(predMeshes))) {
+        const usePredDiff = (!useMeshMode && vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
+        const showDiffPanel = Boolean(chkShowDiff && chkShowDiff.checked && (useMeshMode || tBytes));
+        const diffRange = (!useMeshMode && (usePredDiff || showDiffPanel) && pBytes && tBytes)
+          ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${currentSampleIndex}`, pBytes, tBytes, vmaxP, vmaxT)
+          : null;
+        updateDiffVolBar(diffRange, !useMeshMode && showDiffPanel);
+        if (useMeshMode && Array.isArray(predMeshes)) {
+          if (vol3dOpts.predVolMode === 'diff') {
+            drawPolyhedral3D(cvsPred, predMeshes, gtMeshes, terrData, nx, ny, nz, vmaxT, sliceIdx3d, true, predSurf, sliceAxisInt);
+          } else {
+            drawPolyhedral3D(cvsPred, predMeshes, null, terrData, nx, ny, nz, vmaxT, sliceIdx3d, true, predSurf, sliceAxisInt);
+          }
+          if (showDiffPanel) {
+            drawPolyhedral3D(cvsDiff, predMeshes, gtMeshes, terrData, nx, ny, nz, vmaxT, sliceIdx3d, true, diffSurf, sliceAxisInt);
+          }
+        } else if (usePredDiff && diffRange) {
+          drawVolume3D(cvsPred, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, predSurf, sliceAxisInt);
+          if (showDiffPanel) drawVolume3D(cvsDiff, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, diffSurf, sliceAxisInt);
+        } else {
+          drawVolume3D(cvsPred, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, sliceIdx3d, false, 112, true, predSurf, sliceAxisInt);
+          if (showDiffPanel && diffRange) drawVolume3D(cvsDiff, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, sliceIdx3d, 2, 112, true, diffSurf, sliceAxisInt);
+        }
+      } else {"""
+    html = _replace_once(html, old_main_3d_js, new_main_3d_js, "hook_main_3d_mesh")
+
+    old_grid_3d_js = """        if (cvsT) {
+          if (tBytes) drawVolume3D(cvsT, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, slIdx, false, stepsMini, false, truthSurf, axInt);
+          else drawPlaceholder(cvsT, "No 3D");
+        }
+        if (cvsP) {
+          if (pBytes) {
+            const usePredDiff = (vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
+            const diffRange = usePredDiff
+              ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${i}`, pBytes, tBytes, vmaxP, vmaxT)
+              : null;
+            if (i === currentSampleIndex) updateDiffVolBar(diffRange);
+            if (usePredDiff && diffRange) {
+              drawVolume3D(cvsP, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, slIdx, 2, stepsMini, false, predSurf, axInt);
+            } else {
+              drawVolume3D(cvsP, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, slIdx, false, stepsMini, false, predSurf, axInt);
+            }
+          } else {
+            if (i === currentSampleIndex) updateDiffVolBar(null);
+            drawPlaceholder(cvsP, "No 3D");
+          }
+        }"""
+    new_grid_3d_js = """        const hasP1MeshI = Boolean(vMeta && Array.isArray(vMeta.p1_faces) && vMeta.p1_faces.length >= 3);
+        const gtMeshesI = (vs && Array.isArray(vs.gt_meshes)) ? vs.gt_meshes : null;
+        const predMeshesI = (ep3d && Array.isArray(ep3d.pred_meshes)) ? ep3d.pred_meshes[i] : null;
+        const useMeshI = (p1RenderStyle === 'mesh' && hasP1MeshI && Boolean(gtMeshesI));
+        if (cvsT) {
+          if (useMeshI) drawPolyhedral3D(cvsT, gtMeshesI, null, terrData, nx, ny, nz, vmaxT, slIdx, false, truthSurf, axInt);
+          else if (tBytes) drawVolume3D(cvsT, tBytes, null, terrData, nx, ny, nz, vmaxT, vmaxT, vmaxT, slIdx, false, stepsMini, false, truthSurf, axInt);
+          else drawPlaceholder(cvsT, "No 3D");
+        }
+        if (cvsP) {
+          if (useMeshI && Array.isArray(predMeshesI)) {
+            if (i === currentSampleIndex) updateDiffVolBar(null);
+            const cageI = (vol3dOpts.predVolMode === 'diff') ? gtMeshesI : null;
+            drawPolyhedral3D(cvsP, predMeshesI, cageI, terrData, nx, ny, nz, vmaxT, slIdx, false, predSurf, axInt);
+          } else if (pBytes) {
+            const usePredDiff = (vol3dOpts.predVolMode === 'diff' && Boolean(tBytes));
+            const diffRange = usePredDiff
+              ? computeVolDiffRangeCached(`vdiff:${ep3dKey}:${i}`, pBytes, tBytes, vmaxP, vmaxT)
+              : null;
+            if (i === currentSampleIndex) updateDiffVolBar(diffRange);
+            if (usePredDiff && diffRange) {
+              drawVolume3D(cvsP, pBytes, tBytes, terrData, nx, ny, nz, vmaxP, vmaxT, diffRange.vmax, slIdx, 2, stepsMini, false, predSurf, axInt);
+            } else {
+              drawVolume3D(cvsP, pBytes, null, terrData, nx, ny, nz, vmaxP, vmaxP, vmaxT, slIdx, false, stepsMini, false, predSurf, axInt);
+            }
+          } else {
+            if (i === currentSampleIndex) updateDiffVolBar(null);
+            drawPlaceholder(cvsP, "No 3D");
+          }
+        }"""
+    html = _replace_once(html, old_grid_3d_js, new_grid_3d_js, "hook_grid_3d_mesh")
     html = _replace_once(
         html,
         """    if (hasPred) {
@@ -494,50 +1243,65 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
 
   function syncP1AmoebaToolbar() {
     const bar = document.getElementById('p1AmoebaBar');
+    const stepsGrp = document.getElementById('p1StepsGroup');
     const wrap = document.getElementById('p1StepBtns');
     const infoPill = document.getElementById('p1BodyInfoPill');
-    if (!bar || !wrap) return;
+    const btnMesh = document.getElementById('btnP1RenderMesh');
+    const btnVox = document.getElementById('btnP1RenderVoxel');
+    const lblWire = document.getElementById('lblP1Wire');
+    const lblSec = document.getElementById('lblP1Sections');
+    if (!bar) return;
+    const vMeta = window.VOL3D_META || {};
+    const hasMesh = Boolean(vMeta && Array.isArray(vMeta.p1_faces) && vMeta.p1_faces.length >= 3);
+    if (btnMesh) {
+      btnMesh.disabled = !hasMesh;
+      btnMesh.classList.toggle('active', p1RenderStyle === 'mesh' && hasMesh);
+    }
+    if (btnVox) btnVox.classList.toggle('active', p1RenderStyle === 'voxel' || !hasMesh);
+    if (lblWire) lblWire.style.display = (p1RenderStyle === 'mesh' && hasMesh) ? 'inline-flex' : 'none';
+    if (lblSec) lblSec.style.display = (p1RenderStyle === 'mesh' && hasMesh) ? 'inline-flex' : 'none';
+
     const rec = getP1CurrentBaseRec();
     const stepsObj = (rec && rec.p1_steps && typeof rec.p1_steps === 'object') ? rec.p1_steps : null;
-    if (!stepsObj) {
-      bar.style.display = 'none';
-      return;
-    }
-    bar.style.display = 'flex';
-    const sortStepKeys = (obj) => Object.keys(obj).filter(k => k !== 'polish').sort((a, b) => {
-      const na = parseInt(a.replace(/^t/, ''), 10);
-      const nb = parseInt(b.replace(/^t/, ''), 10);
-      if (!isNaN(na) && !isNaN(nb)) return na - nb;
-      return a.localeCompare(b);
-    });
-    const allKeys = sortStepKeys(stepsObj);
-    const hasPol = Object.prototype.hasOwnProperty.call(stepsObj, 'polish');
-    const btnSpecs = [];
-    for (const k of allKeys) {
-      btnSpecs.push({ key: k, label: k === 't0' ? 't=0 Seed' : k.replace(/^t/, 't=') });
-    }
-    btnSpecs.push({ key: 'final', label: 'Final' });
-    if (hasPol) btnSpecs.push({ key: 'polish', label: 'Polish' });
+    bar.style.display = (hasMesh || stepsObj) ? 'flex' : 'none';
+    if (stepsGrp) stepsGrp.style.display = stepsObj ? 'inline-flex' : 'none';
+    if (!wrap) return;
+    if (stepsObj) {
+      const sortStepKeys = (obj) => Object.keys(obj).filter(k => k !== 'polish').sort((a, b) => {
+        const na = parseInt(a.replace(/^t/, ''), 10);
+        const nb = parseInt(b.replace(/^t/, ''), 10);
+        if (!isNaN(na) && !isNaN(nb)) return na - nb;
+        return a.localeCompare(b);
+      });
+      const allKeys = sortStepKeys(stepsObj);
+      const hasPol = Object.prototype.hasOwnProperty.call(stepsObj, 'polish');
+      const btnSpecs = [];
+      for (const k of allKeys) {
+        btnSpecs.push({ key: k, label: k === 't0' ? 't=0 Seed' : k.replace(/^t/, 't=') });
+      }
+      btnSpecs.push({ key: 'final', label: 'Final' });
+      if (hasPol) btnSpecs.push({ key: 'polish', label: 'Polish' });
 
-    const sig = btnSpecs.map(b => b.key).join(',');
-    if (wrap.dataset.sig !== sig) {
-      wrap.dataset.sig = sig;
-      wrap.innerHTML = btnSpecs.map(b =>
-        `<button type="button" class="vol3d-btn" data-p1-step="${b.key}">${b.label}</button>`
-      ).join('');
-      wrap.querySelectorAll('[data-p1-step]').forEach(btn => {
-        btn.addEventListener('click', () => {
-          stopP1GrowAnim();
-          setP1AmoebaStep(btn.getAttribute('data-p1-step'));
+      const sig = btnSpecs.map(b => b.key).join(',');
+      if (wrap.dataset.sig !== sig) {
+        wrap.dataset.sig = sig;
+        wrap.innerHTML = btnSpecs.map(b =>
+          `<button type="button" class="vol3d-btn" data-p1-step="${b.key}">${b.label}</button>`
+        ).join('');
+        wrap.querySelectorAll('[data-p1-step]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            stopP1GrowAnim();
+            setP1AmoebaStep(btn.getAttribute('data-p1-step'));
+          });
         });
+      }
+      wrap.querySelectorAll('[data-p1-step]').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-p1-step') === p1ActiveStep);
       });
     }
-    wrap.querySelectorAll('[data-p1-step]').forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-p1-step') === p1ActiveStep);
-    });
 
     if (infoPill) {
-      const activeObj = (p1ActiveStep === 'final') ? rec : (stepsObj[p1ActiveStep] || rec);
+      const activeObj = (stepsObj && p1ActiveStep !== 'final') ? (stepsObj[p1ActiveStep] || rec) : rec;
       const bList = (activeObj && Array.isArray(activeObj.p1_bodies)) ? activeObj.p1_bodies[currentSampleIndex] : null;
       const misVal = (activeObj && Array.isArray(activeObj.p1_misfits)) ? activeObj.p1_misfits[currentSampleIndex] : null;
       const stepLbl = p1ActiveStep === 'final' ? 'Final' : (p1ActiveStep === 't0' ? 't=0 Seed' : p1ActiveStep);
@@ -552,6 +1316,37 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
         infoPill.textContent = `Step: ${stepLbl}`;
       }
     }
+  }
+
+  const btnP1RenderMesh = document.getElementById('btnP1RenderMesh');
+  const btnP1RenderVoxel = document.getElementById('btnP1RenderVoxel');
+  const chkP1Wire = document.getElementById('chkP1Wire');
+  const chkP1Sections = document.getElementById('chkP1Sections');
+  if (btnP1RenderMesh) {
+    btnP1RenderMesh.addEventListener('click', () => {
+      p1RenderStyle = 'mesh';
+      syncP1AmoebaToolbar();
+      if (currentIndex >= 0) renderCurrentVoxelData();
+    });
+  }
+  if (btnP1RenderVoxel) {
+    btnP1RenderVoxel.addEventListener('click', () => {
+      p1RenderStyle = 'voxel';
+      syncP1AmoebaToolbar();
+      if (currentIndex >= 0) renderCurrentVoxelData();
+    });
+  }
+  if (chkP1Wire) {
+    chkP1Wire.addEventListener('change', () => {
+      p1ShowWire = Boolean(chkP1Wire.checked);
+      if (currentIndex >= 0) renderCurrentVoxelData();
+    });
+  }
+  if (chkP1Sections) {
+    chkP1Sections.addEventListener('change', () => {
+      p1ShowSections = Boolean(chkP1Sections.checked);
+      if (currentIndex >= 0) renderCurrentVoxelData();
+    });
   }
 
   const btnP1GrowPlay = document.getElementById('btnP1GrowPlay');
@@ -607,7 +1402,12 @@ def _upsample_2d_to_64(arr_b1hw: torch.Tensor) -> np.ndarray:
     return arr_b1hw[:, 0].detach().cpu().numpy().astype(np.float32)
 
 
-def _describe_gt_scene(gt_dec: dict[str, torch.Tensor], gt_mask: torch.Tensor, bi: int) -> str:
+def _describe_gt_scene(
+    gt_dec: dict[str, torch.Tensor],
+    gt_mask: torch.Tensor,
+    bi: int,
+    scene_type_id: int | None = None,
+) -> str:
     """Short human-readable geological tag for a validation scene."""
     active = torch.nonzero(gt_mask[bi] > 0.5, as_tuple=False).flatten().tolist()
     if not active:
@@ -630,7 +1430,8 @@ def _describe_gt_scene(gt_dec: dict[str, torch.Tensor], gt_mask: torch.Tensor, b
         else:
             lbl = "Ore"
         parts.append(f"{lbl}({rho:+.1f})")
-    return f"{len(active)}b: " + " + ".join(parts)
+    prefix = f"{SCENE_TYPE_LABELS.get(int(scene_type_id), 'Scene')} · " if (scene_type_id is not None and int(scene_type_id) > 0) else ""
+    return f"{prefix}{len(active)}b: " + " + ".join(parts)
 
 
 def _sanitize_for_json(obj):
@@ -675,6 +1476,31 @@ def _extract_bodies_summary(decoded: dict[str, torch.Tensor], bi: int, exist_thr
     return out
 
 
+def _extract_meshes_for_sample(decoded: dict[str, torch.Tensor], bi: int, exist_thresh: float = 0.5) -> list[dict]:
+    """Extract exact analytical 3D polyhedral vertices, density, and volume for active bodies of sample ``bi``."""
+    probs = decoded["exist_prob"][bi].detach().cpu()
+    rhos = decoded["rho"][bi].detach().cpu()
+    verts = decoded["verts"][bi].detach().cpu()  # (K, V, 3)
+    vols = decoded["volume"][bi].detach().cpu() if "volume" in decoded else None
+    out = []
+    for k in range(probs.shape[0]):
+        pk = float(probs[k])
+        if not np.isfinite(pk) or pk < exist_thresh:
+            continue
+        rk = float(rhos[k])
+        vk = verts[k].numpy()
+        if not (np.isfinite(rk) and bool(np.isfinite(vk).all())):
+            continue
+        vol_k = float(vols[k]) if vols is not None and np.isfinite(float(vols[k])) else 1.0
+        out.append({
+            "p": round(pk, 3),
+            "rho": round(rk, 3),
+            "vol": int(round(max(1.0, vol_k))),
+            "verts": [round(float(x), 1) for x in vk.reshape(-1).tolist()],
+        })
+    return out
+
+
 def _encode_step_bundle(
     decoded: dict[str, torch.Tensor],
     gz_pred_flat: torch.Tensor,
@@ -685,20 +1511,21 @@ def _encode_step_bundle(
     sample_meta_list: list[dict],
     exist_thresh: float = 0.5,
 ) -> dict:
-    """Encode rasterized 3D volumes, 64x64 predicted gz maps, misfits, and body summaries for one step."""
+    """Encode rasterized 3D volumes, analytical 3D meshes, 64x64 predicted gz maps, misfits, and body summaries."""
     pred_b64_list = []
     vmax_pred_list = []
     pred_field_b64_list = []
     pred_field_vmax_list = []
     bodies_list = []
+    meshes_list = []
     misfits_list = []
 
     gz_2d = gz_pred_flat[:n_samples].reshape(n_samples, 1, grid_h, grid_w)
     pf_64 = _upsample_2d_to_64(gz_2d)
 
     clean_f = clean_gz_b1hw[:n_samples].reshape(n_samples, -1)
-    rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
-    mis_b = ((gz_pred_flat[:n_samples] - clean_f).pow(2).mean(dim=1).sqrt() / rms).detach().cpu().tolist()
+    rms = torch.sqrt(clean_f.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
+    mis_b = (torch.sqrt((gz_pred_flat[:n_samples] - clean_f).pow(2).mean(dim=1) + 1e-12) / rms).detach().cpu().tolist()
 
     for bi in range(n_samples):
         p_vol = rasterize_decoded_amoeba(decoded, batch_idx=bi, exist_thresh=exist_thresh, nx=NX, ny=NY, nz=NZ, cell=CELL_M).numpy()
@@ -712,6 +1539,7 @@ def _encode_step_bundle(
         pred_field_b64_list.append(pf_b64)
         pred_field_vmax_list.append(pf_vmax)
         bodies_list.append(_extract_bodies_summary(decoded, bi, exist_thresh=exist_thresh))
+        meshes_list.append(_extract_meshes_for_sample(decoded, bi, exist_thresh=exist_thresh))
         misfits_list.append(round(float(mis_b[bi]), 4))
 
     return {
@@ -720,6 +1548,7 @@ def _encode_step_bundle(
         "pred_field_b64": pred_field_b64_list,
         "pred_field_vmax": pred_field_vmax_list,
         "p1_bodies": bodies_list,
+        "pred_meshes": meshes_list,
         "p1_misfits": misfits_list,
     }
 
@@ -843,23 +1672,34 @@ class PolyhedralDashboardMonitor:
 
         cur_ep = int(rec.get("epoch", 1))
         existing_samples = (self.meta or {}).get("samples") or []
+        meta_json_path = os.path.join(self.save_dir, "vol3d_meta.json")
+        has_mesh_meta = False
+        if os.path.exists(meta_json_path):
+            try:
+                with open(meta_json_path, "r", encoding="utf-8") as f:
+                    has_mesh_meta = "p1_faces" in json.load(f)
+            except Exception:
+                has_mesh_meta = False
         needs_meta = (
             self.meta is None
             or len(existing_samples) != n_s
             or not os.path.exists(os.path.join(self.save_dir, "vol3d_meta.js"))
+            or not has_mesh_meta
         )
+        scene_type_ids = vis_syn.get("scene_type_id")
         if needs_meta:
             samples_meta = []
             for bi in range(n_s):
                 tv = vtrue_vols[bi]
                 _, _, iy_pk = np.unravel_index(np.argmax(np.abs(tv)), tv.shape)
                 vmax_s = round(max(0.1, float(np.abs(tv).max())), 3)
+                stid = int(scene_type_ids[bi].item()) if scene_type_ids is not None else None
                 samples_meta.append({
                     "id": bi,
                     "iy": int(iy_pk),
                     "y_km": round(float(y_km[iy_pk]), 2),
                     "vmax": vmax_s,
-                    "tag": _describe_gt_scene(vis_syn["gt_dec"], vis_syn["gt_mask"], bi),
+                    "tag": _describe_gt_scene(vis_syn["gt_dec"], vis_syn["gt_mask"], bi, scene_type_id=stid),
                     "truth_slice": np.round(tv[:, :, iy_pk], 3).tolist(),
                     "terrain": np.round(terr_64[bi, :, iy_pk], 1).tolist(),
                     "obs_profile": np.round(obs_64[bi, :, iy_pk], 3).tolist(),
@@ -933,6 +1773,24 @@ class PolyhedralDashboardMonitor:
             pred_fields=[final_gz_64[bi] for bi in range(n_s)],
         )
 
+        # Enrich vol3d_meta with exact analytical Pohanka topology & ground-truth 3D polyhedral meshes
+        if needs_meta and os.path.exists(meta_json_path):
+            with open(meta_json_path, "r", encoding="utf-8") as f:
+                meta_vol = json.load(f)
+            faces_flat = build_stacked_prism_faces(self.cfg.n_slices, self.cfg.n_angles).reshape(-1).tolist()
+            meta_vol["p1_faces"] = faces_flat
+            meta_vol["p1_n_slices"] = int(self.cfg.n_slices)
+            meta_vol["p1_n_angles"] = int(self.cfg.n_angles)
+            meta_vol["p1_domain"] = [float(self.cfg.domain_x_m), float(self.cfg.domain_y_m), float(self.cfg.z_floor_m)]
+            for bi in range(min(n_s, len(meta_vol.get("samples", [])))):
+                meta_vol["samples"][bi]["gt_meshes"] = _extract_meshes_for_sample(vis_syn["gt_dec"], bi, exist_thresh=0.5)
+            meta_vol_json = _safe_json_dumps(meta_vol)
+            _atomic_write(meta_json_path, meta_vol_json)
+            _atomic_write(
+                os.path.join(self.save_dir, "vol3d_meta.js"),
+                f"window.VOL3D_META = {meta_vol_json};\n",
+            )
+
         # Enrich latest & best payloads with full p1_steps (t=0..T-1 + polish) and body summaries;
         # keep historical stride keyframes compact (p1_bodies + p1_misfits only, ~180 KB instead of 2 MB).
         traj = vis_out["trajectory"]
@@ -964,6 +1822,7 @@ class PolyhedralDashboardMonitor:
                 )
 
         final_bodies = [_extract_bodies_summary(final_dec, bi, exist_thresh=0.5) for bi in range(n_s)]
+        final_meshes = [_extract_meshes_for_sample(final_dec, bi, exist_thresh=0.5) for bi in range(n_s)]
         clean_f = vis_syn["clean_gz"][:n_s].reshape(n_s, -1)
         rms = torch.sqrt(clean_f.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
         final_misfits = [
@@ -975,6 +1834,7 @@ class PolyhedralDashboardMonitor:
         with open(lat_json_path, "r", encoding="utf-8") as f:
             ep_payload_base = json.load(f)
         ep_payload_base["p1_bodies"] = final_bodies
+        ep_payload_base["pred_meshes"] = final_meshes
         ep_payload_base["p1_misfits"] = final_misfits
 
         # Compact payload for historical stride keyframes (vol3d_ep_XXXX)
@@ -1143,6 +2003,8 @@ def sync_checkpoint_dir(
     eff_grid_n = int(dk.get("grid_n", grid_n))
     eff_min_b = int(dk.get("min_bodies", 1))
     eff_max_b = int(dk.get("max_bodies", min(3, max_slots)))
+    eff_hard_prob = float(dk.get("hard_prob", 0.0))
+    eff_clutter_prob = float(dk.get("clutter_prob", 0.0))
     eff_pdrop = float(dk.get("prior_dropout", 0.35))
     eff_seed = int(dk.get("seed", seed))
     del last_ckpt
@@ -1155,6 +2017,8 @@ def sync_checkpoint_dir(
         min_bodies=eff_min_b,
         max_bodies=min(eff_max_b, max_slots),
         max_slots=max_slots,
+        hard_prob=eff_hard_prob,
+        clutter_prob=eff_clutter_prob,
         prior_dropout=eff_pdrop,
         seed=100000 + eff_seed,
     )
@@ -1169,15 +2033,23 @@ def sync_checkpoint_dir(
         refresh_sec=refresh_sec,
     )
 
-    # Check existing vol3d_index so we only evaluate best_p1.pt if not already synced at that epoch
+    # Check existing vol3d_index & vol3d_best so we re-eval best_p1.pt if epoch changed or pred_meshes missing
     existing_best_ep = None
+    best_has_meshes = False
     idx_path = os.path.join(save_dir, "vol3d_index.json")
+    best_json_path = os.path.join(save_dir, "vol3d_best.json")
     if os.path.exists(idx_path):
         try:
             with open(idx_path, "r", encoding="utf-8") as f:
                 existing_best_ep = json.load(f).get("best")
         except Exception:
             existing_best_ep = None
+    if os.path.exists(best_json_path):
+        try:
+            with open(best_json_path, "r", encoding="utf-8") as f:
+                best_has_meshes = "pred_meshes" in json.load(f)
+        except Exception:
+            best_has_meshes = False
 
     last_ep, last_out, last_pol = _eval_ckpt_for_dashboard(last_path, vis_syn, cfg, polish_steps=polish_steps)
     best_ep = last_ep
@@ -1185,7 +2057,7 @@ def sync_checkpoint_dir(
         best_meta = torch.load(best_path, map_location="cpu", weights_only=False)
         best_ep = int(best_meta.get("epoch", last_ep))
         del best_meta
-        if best_ep != last_ep and existing_best_ep != best_ep:
+        if best_ep != last_ep and (existing_best_ep != best_ep or not best_has_meshes):
             b_ep, b_out, b_pol = _eval_ckpt_for_dashboard(best_path, vis_syn, cfg, polish_steps=polish_steps)
             b_rec = next((r for r in hist_recs if int(r.get("epoch", -1)) == b_ep), hist_recs[-1])
             mon.update(b_rec, vis_syn, b_out, vis_polish=b_pol, is_best=True, full_history_records=hist_recs)
