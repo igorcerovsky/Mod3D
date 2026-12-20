@@ -420,6 +420,76 @@ class SeedInitHead(nn.Module):
         return state0, q
 
 
+class CrossBodySliceAttention(nn.Module):
+    """Cross-body slice-level self-attention with relative 3D geometric bias.
+
+    Lets every depth slice ``(b, k, s)`` attend directly to every other slice across
+    all ``K`` bodies (``L = K * S`` tokens), biased by their relative 3D geometry:
+    ``[dx/Lx, dy/Ly, dz/Lz, dist/Lx, log(r_i/r_j), (rho_i - rho_j)/rho_scale, same_body]``.
+    """
+
+    def __init__(self, d_model: int = 128, n_heads: int = 4):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        if self.head_dim * self.n_heads != self.d_model:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+
+        self.ln = nn.LayerNorm(self.d_model)
+        self.qkv = nn.Linear(self.d_model, 3 * self.d_model)
+        self.out_proj = nn.Linear(self.d_model, self.d_model)
+        # Small init so cross-body slice attention turns on smoothly from proven p1 behavior
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        nn.init.zeros_(self.out_proj.bias)
+
+        self.rel_bias_mlp = nn.Sequential(
+            nn.Linear(7, 32),
+            nn.SiLU(),
+            nn.Linear(32, self.n_heads),
+        )
+        nn.init.normal_(self.rel_bias_mlp[-1].weight, std=0.02)
+        nn.init.zeros_(self.rel_bias_mlp[-1].bias)
+
+    def forward(
+        self,
+        h_s: torch.Tensor,
+        xy_p: torch.Tensor,
+        z_p: torch.Tensor,
+        r_p: torch.Tensor,
+        rho_p: torch.Tensor,
+        cfg: AmoebaConfig,
+    ) -> torch.Tensor:
+        b, k, s_n, d = h_s.shape
+        l_tok = k * s_n
+        x = self.ln(h_s.reshape(b, l_tok, d))
+        qkv = self.qkv(x).view(b, l_tok, 3, self.n_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, kk, v = qkv[0], qkv[1], qkv[2]  # (B, H, L, hd)
+
+        # Build pairwise 3D relative geometry descriptors (B, L, L, 7)
+        xy_f = xy_p.reshape(b, l_tok, 2)
+        z_f = z_p.reshape(b, l_tok)
+        log_r = torch.log(r_p.mean(dim=-1).clamp_min(1.0)).reshape(b, l_tok)
+        rho_f = rho_p.unsqueeze(-1).expand(b, k, s_n).reshape(b, l_tok)
+
+        dx = (xy_f[:, :, 0:1] - xy_f[:, :, 0].unsqueeze(1)) / max(1.0, cfg.domain_x_m)
+        dy = (xy_f[:, :, 1:2] - xy_f[:, :, 1].unsqueeze(1)) / max(1.0, cfg.domain_y_m)
+        dz = (z_f.unsqueeze(2) - z_f.unsqueeze(1)) / max(1.0, cfg.z_floor_m)
+        dist = torch.sqrt(dx * dx + dy * dy + dz * dz + 1e-6)
+        d_logr = log_r.unsqueeze(2) - log_r.unsqueeze(1)
+        d_rho = (rho_f.unsqueeze(2) - rho_f.unsqueeze(1)) / PRIOR_RHO_SCALE
+
+        body_id = torch.arange(k, device=h_s.device).unsqueeze(1).expand(k, s_n).reshape(l_tok)
+        same_body = (body_id.unsqueeze(1) == body_id.unsqueeze(0)).to(h_s.dtype).unsqueeze(0).expand(b, -1, -1)
+
+        rel = torch.stack([dx, dy, dz, dist, d_logr, d_rho, same_body], dim=-1)  # (B, L, L, 7)
+        attn_bias = self.rel_bias_mlp(rel).permute(0, 3, 1, 2)  # (B, H, L, L)
+
+        attn_out = F.scaled_dot_product_attention(q, kk, v, attn_mask=attn_bias)  # (B, H, L, hd)
+        attn_out = attn_out.transpose(1, 2).reshape(b, l_tok, d)
+        return h_s + self.out_proj(attn_out).reshape(b, k, s_n, d)
+
+
 class AmoebaEvolutionBlock(nn.Module):
     """Shared closed-loop grow/shrink update block driven by the live analytical Pohanka residual."""
 
@@ -431,6 +501,7 @@ class AmoebaEvolutionBlock(nn.Module):
         res_ch: int = 48,
         n_heads: int = 4,
         max_steps: int = 12,
+        slice_cross_attn: bool = False,
     ):
         super().__init__()
         self.cfg = cfg
@@ -469,6 +540,10 @@ class AmoebaEvolutionBlock(nn.Module):
 
         self.slice_conv1 = _ResBlock1D(d_model)
         self.slice_conv2 = _ResBlock1D(d_model)
+        self.slice_cross_attn = (
+            CrossBodySliceAttention(d_model=d_model, n_heads=n_heads)
+            if slice_cross_attn else None
+        )
 
         # Global residual cross-attention + cross-body self-attention across K amoebas
         self.ln_rc_q = nn.LayerNorm(d_model)
@@ -632,6 +707,8 @@ class AmoebaEvolutionBlock(nn.Module):
         h_s_1d = h_s.reshape(b * k, s_n, self.d_model).transpose(1, 2)  # (B*K, D, S)
         h_s_1d = self.slice_conv2(self.slice_conv1(h_s_1d))
         h_s = h_s_1d.transpose(1, 2).reshape(b, k, s_n, self.d_model)
+        if self.slice_cross_attn is not None:
+            h_s = self.slice_cross_attn(h_s, xy_p, z_p, r_p, rho_p, cfg)
 
         h_body = h_s.mean(dim=2) + self.cond_proj(cond).unsqueeze(1)  # (B, K, D)
         rt_kv = self.ln_rc_kv(res_tokens)
@@ -698,6 +775,7 @@ class PolyhedralAmoebaNet(nn.Module):
         n_heads: int = 4,
         station_chunk: int = 192,
         detach_feedback: bool = True,
+        slice_cross_attn: bool = False,
     ):
         super().__init__()
         self.cfg = cfg if cfg is not None else AmoebaConfig()
@@ -706,6 +784,7 @@ class PolyhedralAmoebaNet(nn.Module):
         self.d_model = int(d_model)
         self.station_chunk = int(station_chunk)
         self.detach_feedback = bool(detach_feedback)
+        self.use_slice_cross_attn = bool(slice_cross_attn)
 
         # Register fixed mesh topology & Fourier basis buffers
         self.register_buffer("faces", build_stacked_prism_faces(self.cfg.n_slices, self.cfg.n_angles))
@@ -743,6 +822,7 @@ class PolyhedralAmoebaNet(nn.Module):
             enc_ch=fpn_ch,
             res_ch=res_ch,
             n_heads=n_heads,
+            slice_cross_attn=self.use_slice_cross_attn,
         )
 
     def _eval_step(

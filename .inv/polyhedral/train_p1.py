@@ -453,6 +453,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--max-slots", type=int, default=4)
     p.add_argument("--evo-steps", type=int, default=4)
     p.add_argument("--d-model", type=int, default=128)
+    p.add_argument("--slice-cross-attn", action="store_true",
+                   help="Enable cross-body slice-level attention with relative 3D geometric bias (+~66.7K params)")
     p.add_argument("--station-chunk", type=int, default=192)
     p.add_argument("--prior-dropout", type=float, default=0.35)
     p.add_argument("--hard-prob", type=float, default=0.55,
@@ -507,6 +509,9 @@ def main(argv: list[str] | None = None) -> None:
         if "n_evo_steps" in mk and not explicit_evo_steps and int(mk["n_evo_steps"]) != int(args.evo_steps):
             print(f"[resume] restoring --evo-steps {mk['n_evo_steps']} from checkpoint", flush=True)
             args.evo_steps = int(mk["n_evo_steps"])
+        if "slice_cross_attn" in mk and bool(mk["slice_cross_attn"]) != bool(args.slice_cross_attn):
+            print(f"[resume] restoring --slice-cross-attn={bool(mk['slice_cross_attn'])} from checkpoint", flush=True)
+            args.slice_cross_attn = bool(mk["slice_cross_attn"])
 
     model = PolyhedralAmoebaNet(
         cfg=cfg,
@@ -514,6 +519,7 @@ def main(argv: list[str] | None = None) -> None:
         n_evo_steps=args.evo_steps,
         d_model=args.d_model,
         station_chunk=args.station_chunk,
+        slice_cross_attn=args.slice_cross_attn,
     ).to(device)
     ema_model = deepcopy(model).to(device)
     ema_model.eval()
@@ -524,7 +530,7 @@ def main(argv: list[str] | None = None) -> None:
         f"p1 PolyhedralAmoebaNet | device={device} | params={n_params / 1e6:.2f}M | "
         f"grid={args.grid_n}x{args.grid_n} | slots={args.max_slots} | bodies={args.min_bodies}..{args.max_bodies} | "
         f"hard={args.hard_prob:.2f} clutter={args.clutter_prob:.2f} | "
-        f"evo_steps={args.evo_steps} | batch={args.batch_size}x{args.grad_accum}",
+        f"evo_steps={args.evo_steps} | slice_attn={int(args.slice_cross_attn)} | batch={args.batch_size}x{args.grad_accum}",
         flush=True,
     )
 
@@ -773,6 +779,7 @@ def main(argv: list[str] | None = None) -> None:
                 "n_evo_steps": args.evo_steps,
                 "d_model": args.d_model,
                 "station_chunk": args.station_chunk,
+                "slice_cross_attn": bool(args.slice_cross_attn),
             },
             "data_kwargs": {
                 "grid_n": args.grid_n,
