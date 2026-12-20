@@ -161,9 +161,8 @@ def pohanka_mesh_g(
     for i0 in range(0, n_obs, step):
         r_c = r_all[:, i0:i0 + step, :]
         f_sc = _pohanka_facet_scalar_chunk(r_c, p0, n, p_edge, mi, ni, d, eps=eps)  # (B, Nc, F)
-        # g = -G * rho * sum_f (n_f * f_facet) -> verify sign: positive mass below station gives gz > 0!
-        # In z-down coordinates, outward normal at top face points -z (n.z = -1) while f_facet < 0
-        # (since w < 0 for interior projection), so sum(n * f_facet) has z > 0 -> +G * rho * sum(n * f).
+        # g = -G * rho * sum_f (n_f * f_facet): for positive density below station (z-down),
+        # sum_f (n_f * f_facet) has negative z-component, so -G * rho * sum_f(...) yields gz > 0.
         g_c = torch.einsum("bnf,bfc->bnc", f_sc, n)
         out_chunks.append(g_c)
 

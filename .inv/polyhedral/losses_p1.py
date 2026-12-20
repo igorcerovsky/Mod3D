@@ -164,17 +164,18 @@ class PolyhedralAmoebaLoss(nn.Module):
         gt_dec: dict[str, torch.Tensor],
         matches: list[tuple[list[int], list[int]]],
         prior_vec: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        is_final_step: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         cfg = self.cfg
         dev = gz_pred.device
         dt = gz_pred.dtype
         b, k_pred = pred_dec["rho"].shape
 
-        # 1. Analytical Pohanka gravity data misfit (relative L2 + L1)
+        # 1. Analytical Pohanka gravity data misfit (smooth sqrt(x + eps) relative L2 + L1)
         clean_flat = clean_gz.reshape(b, -1)
-        rms = clean_flat.pow(2).mean(dim=1).sqrt().clamp_min(0.05)  # (B,)
+        rms = torch.sqrt(clean_flat.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)  # (B,)
         diff_g = gz_pred - clean_flat
-        rel_l2 = diff_g.pow(2).mean(dim=1).sqrt() / rms
+        rel_l2 = torch.sqrt(diff_g.pow(2).mean(dim=1) + 1e-12) / rms
         rel_l1 = diff_g.abs().mean(dim=1) / rms
         l_data = (rel_l2 + 0.35 * rel_l1).mean()
 
@@ -230,11 +231,15 @@ class PolyhedralAmoebaLoss(nn.Module):
         l_rho = l_rho_sum / denom_m
         l_geom = l_geom_sum / denom_m
 
-        l_smooth = amoeba_batch_smoothness(state, cfg, weights_bk=matched_mask.clamp_min(0.15))
+        # Gentle restoring gradient when terrain_shift > 0 so z_top_raw never freezes against relief
+        t_shift = pred_dec.get("terrain_shift")
+        l_tshift = (t_shift * matched_mask.clamp_min(0.15)).mean() * 0.025 if t_shift is not None else gz_pred.new_zeros(())
+        l_smooth = amoeba_batch_smoothness(state, cfg, weights_bk=matched_mask.clamp_min(0.15)) + l_tshift
         l_rep = _pairwise_repulsion_loss(pred_dec)
         l_prior = _prior_bounds_loss(pred_dec, prior_vec)
         p_ex = pred_dec["exist_prob"]
-        l_bin = (p_ex * (1.0 - p_ex)).mean()
+        # Apply p(1-p) binarization only at the final exported step T (not uncertain t=0 seeds)
+        l_bin = (p_ex * (1.0 - p_ex)).mean() if is_final_step else gz_pred.new_zeros(())
 
         w_data = self.lambda_data * l_data
         w_geom = self.lambda_geom * l_geom
@@ -296,6 +301,7 @@ class PolyhedralAmoebaLoss(nn.Module):
             lt, st, rel_t = self._step_loss(
                 rec["state"], rec["decoded"], rec["gz_pred"],
                 clean_gz, gt_dec, matches, prior_vec,
+                is_final_step=(t == n_steps - 1),
             )
             total_loss = total_loss + wt * lt
             step_misfits.append(st["data"])

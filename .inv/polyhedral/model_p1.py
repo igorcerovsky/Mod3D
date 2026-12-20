@@ -311,10 +311,12 @@ class SeedInitHead(nn.Module):
         salience_tok: torch.Tensor,
         tok_coords_01: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select ``K`` well-separated peak token indices per scene via greedy spatial NMS."""
+        """Select ``K`` well-separated peak token indices per scene via greedy spatial NMS in metres."""
         b, _ = salience_tok.shape
         k = self.max_slots
-        supp_r2 = (self.nms_radius_m / max(1.0, self.cfg.domain_x_m)) ** 2
+        supp_r2_m = self.nms_radius_m * self.nms_radius_m
+        lx = float(self.cfg.domain_x_m)
+        ly = float(self.cfg.domain_y_m)
 
         work = salience_tok.detach().clone()
         # Slightly down-weight extreme border cells so anchors stay well inside domain
@@ -329,8 +331,10 @@ class SeedInitHead(nn.Module):
             idx = work.argmax(dim=-1)  # (B,)
             sel_idx_list.append(idx)
             chosen_xy = tok_coords_01.gather(1, idx.view(b, 1, 1).expand(b, 1, 2))  # (B, 1, 2)
-            d2 = (tok_coords_01 - chosen_xy).pow(2).sum(dim=-1)  # (B, N_tok)
-            work = work.masked_fill(d2 < supp_r2, -1e4)
+            dx_m = (tok_coords_01[..., 0] - chosen_xy[..., 0]) * lx
+            dy_m = (tok_coords_01[..., 1] - chosen_xy[..., 1]) * ly
+            d2_m = dx_m * dx_m + dy_m * dy_m  # (B, N_tok)
+            work = work.masked_fill(d2_m < supp_r2_m, -1e4)
 
         sel_idx = torch.stack(sel_idx_list, dim=1)  # (B, K)
         # Gather differentiable salience & coordinates at chosen anchors
@@ -478,6 +482,9 @@ class AmoebaEvolutionBlock(nn.Module):
             nn.SiLU(),
             nn.Linear(2 * d_model, d_model),
         )
+        self.cond_proj = nn.Linear(d_model, d_model)
+        nn.init.normal_(self.cond_proj.weight, std=0.02)
+        nn.init.zeros_(self.cond_proj.bias)
         self.q_gate = nn.Linear(2 * d_model, d_model)
 
         # Bounded residual update heads
@@ -514,6 +521,7 @@ class AmoebaEvolutionBlock(nn.Module):
         tn: torch.Tensor,
         scale_s: torch.Tensor,
         enc_map: torch.Tensor,
+        cond: torch.Tensor,
         cos_a: torch.Tensor,
         sin_a: torch.Tensor,
         fourier_pinv: torch.Tensor,
@@ -625,7 +633,7 @@ class AmoebaEvolutionBlock(nn.Module):
         h_s_1d = self.slice_conv2(self.slice_conv1(h_s_1d))
         h_s = h_s_1d.transpose(1, 2).reshape(b, k, s_n, self.d_model)
 
-        h_body = h_s.mean(dim=2)  # (B, K, D)
+        h_body = h_s.mean(dim=2) + self.cond_proj(cond).unsqueeze(1)  # (B, K, D)
         rt_kv = self.ln_rc_kv(res_tokens)
         h_body = h_body + self.res_cross_attn(self.ln_rc_q(h_body), rt_kv, rt_kv, need_weights=False)[0]
         hb_ln = self.ln_body(h_body)
@@ -656,9 +664,13 @@ class AmoebaEvolutionBlock(nn.Module):
         phys_rad = torch.einsum("bkscq,q->bksc", f_fourier, self.force_rad_gain)
         d_rad = (1.20 * step_scale) * torch.tanh(self.head_rad(h_s_out) + phys_rad)
 
+        # Keep slice_drift_xy zero-meaned across S before clamping so common-mode shift cannot saturate
+        next_drift = state.slice_drift_xy + d_drift
+        next_drift = (next_drift - next_drift.mean(dim=2, keepdim=True)).clamp(-5.0, 5.0)
+
         next_state = AmoebaState(
             center_xy_raw=(state.center_xy_raw + d_cxy).clamp(-5.5, 5.5),
-            slice_drift_xy=(state.slice_drift_xy + d_drift).clamp(-5.0, 5.0),
+            slice_drift_xy=next_drift,
             z_top_raw=(state.z_top_raw + d_ztop).clamp(-5.5, 5.5),
             dz_raw=(state.dz_raw + d_dz).clamp(-5.5, 5.5),
             radial_coeffs=(state.radial_coeffs + d_rad).clamp(-5.5, 5.5),
@@ -713,14 +725,15 @@ class PolyhedralAmoebaNet(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model, d_model),
         )
-        # Zero-init geological prior projection (exact blind parity when prior_vec == 0)
+        # Bias-free geological prior projection: guarantees exact 0.00e+00 blind parity
+        # for prior_vec == 0 across ALL training epochs (not only at initialization),
+        # while giving immediate non-zero gradient flow into prior conditioning from step 1.
         self.prior_mlp = nn.Sequential(
-            nn.Linear(PRIOR_DIM, d_model),
+            nn.Linear(PRIOR_DIM, d_model, bias=False),
             nn.SiLU(),
-            nn.Linear(d_model, d_model),
+            nn.Linear(d_model, d_model, bias=False),
         )
-        nn.init.zeros_(self.prior_mlp[-1].weight)
-        nn.init.zeros_(self.prior_mlp[-1].bias)
+        nn.init.normal_(self.prior_mlp[-1].weight, std=0.02)
 
         # Step 0 compact seed dropper + shared closed-loop evolver
         self.seed_head = SeedInitHead(self.cfg, max_slots=max_slots, d_model=d_model, n_heads=n_heads)
@@ -758,7 +771,7 @@ class PolyhedralAmoebaNet(nn.Module):
             station_chunk=station_chunk,
             use_exist_gate=True,
         )
-        res_rel = ((gz_total - obs_flat).pow(2).mean(dim=1).sqrt() / obs_rms).detach()
+        res_rel = (torch.sqrt((gz_total - obs_flat).pow(2).mean(dim=1) + 1e-12) / obs_rms).detach()
         return {
             "step": step_idx,
             "state": state,
@@ -827,6 +840,7 @@ class PolyhedralAmoebaNet(nn.Module):
                 tn=tn,
                 scale_s=scale_s,
                 enc_map=enc_map,
+                cond=cond,
                 cos_a=self.cos_a,
                 sin_a=self.sin_a,
                 fourier_pinv=self.fourier_pinv,
@@ -851,9 +865,9 @@ def polish_amoeba_state(
     stations: torch.Tensor,
     cfg: AmoebaConfig,
     prior_vec: torch.Tensor | None = None,
-    steps: int = 25,
-    lr: float = 0.045,
-    lambda_smooth: float = 0.05,
+    steps: int = 20,
+    lr: float = 0.012,
+    lambda_smooth: float = 0.08,
     lambda_prior: float = 0.50,
     station_chunk: int = 192,
     hard_gate: bool = True,
@@ -886,13 +900,17 @@ def polish_amoeba_state(
 
     params = [p_cxy, p_drift, p_ztop, p_dz, p_rad, p_rho]
     opt = torch.optim.Adam(params, lr=lr)
+    n_steps = max(1, int(steps))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps, eta_min=lr * 0.15)
 
     obs_flat = obs_gz.reshape(b, -1).detach()
-    rms = obs_flat.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
+    rms = torch.sqrt(obs_flat.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
     active_w = torch.sigmoid(fixed_exist).clamp_min(0.1)
 
+    best_loss = float("inf")
+    best_snapshot = [p.detach().clone() for p in params]
     history: list[float] = []
-    for _ in range(int(steps)):
+    for _ in range(n_steps):
         opt.zero_grad()
         st = AmoebaState(
             center_xy_raw=p_cxy,
@@ -906,12 +924,13 @@ def polish_amoeba_state(
         dec = decode_amoeba_batch(st, cfg, basis, cos_a, sin_a, faces, terrain_depth_b1hw=terrain)
         gz_pred, _ = amoeba_batch_forward_gz(dec, faces, stations, station_chunk=station_chunk, use_exist_gate=True)
         diff = gz_pred - obs_flat
-        rel_l2 = diff.pow(2).mean(dim=1).sqrt() / rms
+        rel_l2 = torch.sqrt(diff.pow(2).mean(dim=1) + 1e-12) / rms
         rel_l1 = diff.abs().mean(dim=1) / rms
         l_data = (rel_l2 + 0.25 * rel_l1).mean()
         l_sm = amoeba_batch_smoothness(st, cfg, weights_bk=active_w)
+        l_tshift = (dec["terrain_shift"] * active_w).mean() * 0.002
 
-        loss = l_data + lambda_smooth * l_sm
+        loss = l_data + lambda_smooth * l_sm + l_tshift
         if prior_vec is not None:
             has_b = (prior_vec[:, 0] > 0.5).to(dt)
             if float(has_b.sum().item()) > 0.0:
@@ -921,26 +940,55 @@ def polish_amoeba_state(
                 l_pr = ((viol.sum(dim=1) / dec["exist_prob"].sum(dim=1).clamp_min(0.5)) * has_b).sum() / has_b.sum().clamp_min(1.0)
                 loss = loss + lambda_prior * l_pr
 
+        loss_val = float(loss.detach().item())
+        if math.isfinite(loss_val) and loss_val < best_loss:
+            best_loss = loss_val
+            best_snapshot = [p.detach().clone() for p in params]
+        history.append(float(rel_l2.mean().detach().item()))
+
+        if not torch.isfinite(loss):
+            break
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 5.0)
+        g_norm = torch.nn.utils.clip_grad_norm_(params, 3.0)
+        if not torch.isfinite(g_norm):
+            break
         opt.step()
+        sched.step()
         with torch.no_grad():
             p_cxy.clamp_(-5.5, 5.5)
-            p_drift.clamp_(-5.0, 5.0)
+            p_drift.sub_(p_drift.mean(dim=2, keepdim=True)).clamp_(-5.0, 5.0)
             p_ztop.clamp_(-5.5, 5.5)
             p_dz.clamp_(-5.5, 5.5)
             p_rad.clamp_(-5.5, 5.5)
             p_rho.clamp_(-4.5, 4.5)
-        history.append(float(rel_l2.mean().detach().item()))
 
     with torch.no_grad():
+        # Evaluate final post-step iterate as well so we never return worse than step 0 or final
+        st_end = AmoebaState(
+            center_xy_raw=p_cxy, slice_drift_xy=p_drift, z_top_raw=p_ztop,
+            dz_raw=p_dz, radial_coeffs=p_rad, rho_raw=p_rho, exist_logit=fixed_exist,
+        )
+        dec_end = decode_amoeba_batch(st_end, cfg, basis, cos_a, sin_a, faces, terrain_depth_b1hw=terrain)
+        gz_end, _ = amoeba_batch_forward_gz(dec_end, faces, stations, station_chunk=station_chunk, use_exist_gate=True)
+        diff_end = gz_end - obs_flat
+        loss_end = float(
+            (
+                (torch.sqrt(diff_end.pow(2).mean(dim=1) + 1e-12) / rms + 0.25 * diff_end.abs().mean(dim=1) / rms).mean()
+                + lambda_smooth * amoeba_batch_smoothness(st_end, cfg, weights_bk=active_w)
+                + (dec_end["terrain_shift"] * active_w).mean() * 0.002
+            ).item()
+        )
+        if math.isfinite(loss_end) and loss_end < best_loss:
+            best_snapshot = [p.detach().clone() for p in params]
+
+        b_cxy, b_drift, b_ztop, b_dz, b_rad, b_rho = best_snapshot
         final_state = AmoebaState(
-            center_xy_raw=p_cxy.detach().clone(),
-            slice_drift_xy=p_drift.detach().clone(),
-            z_top_raw=p_ztop.detach().clone(),
-            dz_raw=p_dz.detach().clone(),
-            radial_coeffs=p_rad.detach().clone(),
-            rho_raw=p_rho.detach().clone(),
+            center_xy_raw=b_cxy,
+            slice_drift_xy=b_drift,
+            z_top_raw=b_ztop,
+            dz_raw=b_dz,
+            radial_coeffs=b_rad,
+            rho_raw=b_rho,
             exist_logit=fixed_exist,
         )
         final_dec = decode_amoeba_batch(final_state, cfg, basis, cos_a, sin_a, faces, terrain_depth_b1hw=terrain)

@@ -55,6 +55,19 @@ def _update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float
             b_ema.copy_(b)
 
 
+def _atomic_torch_save(payload: dict, path: str) -> None:
+    tmp_path = path + ".tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _atomic_json_save(obj, path: str) -> None:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp_path, path)
+
+
 def _compute_voxel_iou(pred_vol: torch.Tensor, gt_vol: torch.Tensor, thresh: float = 0.05) -> float:
     """Sign-aware 3D volumetric IoU on Mod3D's (32, 64, 64) voxel grid."""
     p_pos = pred_vol > thresh
@@ -293,7 +306,7 @@ def evaluate_p1(
     n_scenes = 0
     n_matched_total = 0
     n_iou_done = 0
-    n_pol_batches = 0
+    n_pol_scenes = 0
     first_out = None
     vis_syns: list[dict[str, torch.Tensor]] = []
     vis_outs: list[dict] = []
@@ -301,6 +314,7 @@ def evaluate_p1(
     vis_collected = 0
 
     for bi_idx, syn in enumerate(val_batches):
+        b_sz = int(syn["obs_gz"].shape[0])
         out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
         if first_out is None:
             first_out = out
@@ -309,19 +323,18 @@ def evaluate_p1(
             salience_tok=out.get("salience_tok"), tok_coords_01=out.get("tok_coords_01"),
         )
 
-        accum["loss"] += float(loss.item())
-        accum["geom"] += stats["geom"]
-        accum["rho_loss"] += stats["rho"]
-        accum["exist"] += stats["exist"]
-        accum["misfit_drop"] += stats["misfit_drop"]
+        accum["loss"] += float(loss.item()) * b_sz
+        accum["geom"] += stats["geom"] * b_sz
+        accum["rho_loss"] += stats["rho"] * b_sz
+        accum["exist"] += stats["exist"] * b_sz
+        accum["misfit_drop"] += stats["misfit_drop"] * b_sz
         for wn in _WLOSS_NAMES:
-            accum[f"wloss_{wn}"] += stats.get(f"w_{wn}", 0.0)
+            accum[f"wloss_{wn}"] += stats.get(f"w_{wn}", 0.0) * b_sz
         for t in range(n_evo + 1):
-            accum[f"misfit_t{t}"] += stats[f"misfit_t{t}"]
+            accum[f"misfit_t{t}"] += stats[f"misfit_t{t}"] * b_sz
 
         final_dec = out["final"]["decoded"]
         matches = hungarian_match_amoebas(final_dec, syn["gt_dec"], syn["gt_mask"], cfg)
-        b_sz = syn["obs_gz"].shape[0]
         n_scenes += b_sz
         need_vis = vis_max_samples > 0 and vis_collected < vis_max_samples
         if need_vis:
@@ -336,8 +349,8 @@ def evaluate_p1(
             hard_dec, model.faces, syn["stations"], station_chunk=model.station_chunk, use_exist_gate=True,
         )
         clean_hf = syn["clean_gz"].reshape(b_sz, -1)
-        rms_h = clean_hf.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
-        accum["misfit_hard"] += float(((gz_hard - clean_hf).pow(2).mean(dim=1).sqrt() / rms_h).mean().item())
+        rms_h = torch.sqrt(clean_hf.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
+        accum["misfit_hard"] += float((torch.sqrt((gz_hard - clean_hf).pow(2).mean(dim=1) + 1e-12) / rms_h).sum().item())
 
         for bi in range(b_sz):
             n_gt = int((syn["gt_mask"][bi] > 0.5).sum().item())
@@ -365,12 +378,13 @@ def evaluate_p1(
                 pol = polish_amoeba_state(
                     out["final"]["state"], syn["obs_gz"], syn["terrain"], syn["stations"],
                     cfg, prior_vec=syn["prior_vec"], steps=polish_steps,
+                    station_chunk=model.station_chunk,
                 )
             if need_vis:
                 vis_pols.append(pol)
             clean_f = syn["clean_gz"].reshape(b_sz, -1)
-            rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
-            p_mis = ((pol["gz_pred"] - clean_f).pow(2).mean(dim=1).sqrt() / rms).mean().item()
+            rms = torch.sqrt(clean_f.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
+            p_mis = (torch.sqrt((pol["gz_pred"] - clean_f).pow(2).mean(dim=1) + 1e-12) / rms).sum().item()
             accum["polish_misfit"] += float(p_mis)
             pol_ious = [
                 _compute_voxel_iou(
@@ -379,29 +393,30 @@ def evaluate_p1(
                 )
                 for bi in range(b_sz)
             ]
-            accum["polish_iou"] += float(sum(pol_ious) / max(1, len(pol_ious)))
-            n_pol_batches += 1
+            accum["polish_iou"] += float(sum(pol_ious))
+            n_pol_scenes += b_sz
 
+    denom_s = max(1, n_scenes)
     res = {
-        "loss": accum["loss"] / max(1, n_batches),
-        "geom": accum["geom"] / max(1, n_batches),
-        "rho_loss": accum["rho_loss"] / max(1, n_batches),
-        "exist": accum["exist"] / max(1, n_batches),
-        "misfit_drop": accum["misfit_drop"] / max(1, n_batches),
-        "cnt_acc": accum["cnt_acc"] / max(1, n_scenes),
+        "loss": accum["loss"] / denom_s,
+        "geom": accum["geom"] / denom_s,
+        "rho_loss": accum["rho_loss"] / denom_s,
+        "exist": accum["exist"] / denom_s,
+        "misfit_drop": accum["misfit_drop"] / denom_s,
+        "cnt_acc": accum["cnt_acc"] / denom_s,
         "rho_mae": accum["rho_mae"] / max(1, n_matched_total),
         "ctr_xy": accum["ctr_xy"] / max(1, n_matched_total),
         "ctr_dz": accum["ctr_dz"] / max(1, n_matched_total),
         "iou_3d": accum["iou_3d"] / max(1, n_iou_done),
-        "misfit_hard": accum["misfit_hard"] / max(1, n_batches),
+        "misfit_hard": accum["misfit_hard"] / denom_s,
     }
     for wn in _WLOSS_NAMES:
-        res[f"wloss_{wn}"] = accum[f"wloss_{wn}"] / max(1, n_batches)
+        res[f"wloss_{wn}"] = accum[f"wloss_{wn}"] / denom_s
     for t in range(n_evo + 1):
-        res[f"misfit_t{t}"] = accum[f"misfit_t{t}"] / max(1, n_batches)
-    if polish_steps > 0 and n_pol_batches > 0:
-        res["polish_misfit"] = accum["polish_misfit"] / n_pol_batches
-        res["polish_iou"] = accum["polish_iou"] / n_pol_batches
+        res[f"misfit_t{t}"] = accum[f"misfit_t{t}"] / denom_s
+    if polish_steps > 0 and n_pol_scenes > 0:
+        res["polish_misfit"] = accum["polish_misfit"] / n_pol_scenes
+        res["polish_iou"] = accum["polish_iou"] / n_pol_scenes
 
     # Selection uses the hard-gated misfit (what the exported model actually produces)
     final_mis = res["misfit_hard"]
@@ -428,7 +443,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--warmup-epochs", type=int, default=3)
     p.add_argument("--weight-decay", type=float, default=1.0e-4)
     p.add_argument("--grad-clip", type=float, default=2.0)
-    p.add_argument("--ema-decay", type=float, default=0.992)
+    p.add_argument("--ema-decay", type=float, default=0.995)
 
     p.add_argument("--grid-n", type=int, default=24)
     p.add_argument("--min-bodies", type=int, default=1)
@@ -441,7 +456,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=2)
 
     p.add_argument("--val-samples", type=int, default=32)
-    p.add_argument("--val-iou-samples", type=int, default=16)
+    p.add_argument("--val-iou-samples", type=int, default=32)
     p.add_argument("--polish-eval-steps", type=int, default=0, help="If >0, run test-time Pohanka polish on val batch 0")
     p.add_argument("--lambda-binary", type=float, default=0.5,
                    help="Final weight of the p(1-p) existence-binarization penalty (ramped in, see --binary-ramp)")
@@ -449,7 +464,7 @@ def build_argparser() -> argparse.ArgumentParser:
                    help="Schedule fractions where the binarization penalty ramps 0 -> --lambda-binary")
 
     p.add_argument("--save-dir", type=str, default="./checkpoints_p1")
-    p.add_argument("--vol3d-stride", type=int, default=5, help="Epoch stride for saving 3D dashboard keyframe snapshots")
+    p.add_argument("--vol3d-stride", type=int, default=10, help="Epoch stride for saving 3D dashboard keyframe snapshots")
     p.add_argument("--dashboard-samples", type=int, default=12, help="Number of validation scenes tracked in interactive dashboard")
     p.add_argument("--refresh-sec", type=int, default=30, help="Default dashboard live auto-refresh interval [s]")
     p.add_argument("--no-dashboard", action="store_true", help="Disable interactive HTML5/WebGL2 dashboard sidecar output")
@@ -516,6 +531,8 @@ def main(argv: list[str] | None = None) -> None:
     sched_lr = float(args.lr)
     sched_min_lr = float(args.min_lr)
     sched_warmup = int(args.warmup_epochs)
+    sched_lambda_bin = float(args.lambda_binary)
+    sched_bin_ramp = (float(args.binary_ramp[0]), float(args.binary_ramp[1]))
 
     if ckpt is not None:
         model.load_state_dict(ckpt["model_state"])
@@ -535,6 +552,10 @@ def main(argv: list[str] | None = None) -> None:
             sched_lr = float(ckpt.get("sched_lr", args.lr))
             sched_min_lr = float(ckpt.get("sched_min_lr", args.min_lr))
             sched_warmup = int(ckpt.get("sched_warmup_epochs", args.warmup_epochs))
+            sched_lambda_bin = float(ckpt.get("sched_lambda_binary", args.lambda_binary))
+            saved_ramp = ckpt.get("sched_binary_ramp")
+            if isinstance(saved_ramp, (list, tuple)) and len(saved_ramp) == 2:
+                sched_bin_ramp = (float(saved_ramp[0]), float(saved_ramp[1]))
         hist_path = os.path.join(args.save_dir, "history_p1.json")
         if os.path.exists(hist_path):
             try:
@@ -569,12 +590,12 @@ def main(argv: list[str] | None = None) -> None:
 
     def _binary_weight(epoch: int) -> float:
         frac = float(epoch - sched_start) / float(max(1, sched_total - 1))
-        r0, r1 = float(args.binary_ramp[0]), float(args.binary_ramp[1])
+        r0, r1 = sched_bin_ramp
         if frac <= r0:
             return 0.0
         if frac >= r1 or r1 <= r0:
-            return float(args.lambda_binary)
-        return float(args.lambda_binary) * (frac - r0) / (r1 - r0)
+            return sched_lambda_bin
+        return sched_lambda_bin * (frac - r0) / (r1 - r0)
 
     # Pre-synthesize deterministic validation bank once
     val_ds = PolyhedralSceneDataset(
@@ -634,6 +655,9 @@ def main(argv: list[str] | None = None) -> None:
         for wn in _WLOSS_NAMES:
             tr_accum[f"wloss_{wn}"] = 0.0
         n_tr = 0
+        n_skipped = 0
+        accum_in_group = 0
+        n_total_batches = len(train_loader)
 
         for step_idx, raw_batch in enumerate(train_loader, start=1):
             syn = synthesize_p1_batch(raw_batch, cfg, device, station_chunk=args.station_chunk)
@@ -642,13 +666,28 @@ def main(argv: list[str] | None = None) -> None:
                 out["trajectory"], syn["clean_gz"], syn["gt_dec"], syn["gt_mask"], syn["prior_vec"],
                 salience_tok=out.get("salience_tok"), tok_coords_01=out.get("tok_coords_01"),
             )
-            (loss / float(args.grad_accum)).backward()
+            if not torch.isfinite(loss):
+                n_skipped += 1
+                if step_idx % args.grad_accum == 0 or step_idx == n_total_batches:
+                    optimizer.zero_grad(set_to_none=True)
+                    accum_in_group = 0
+                continue
 
-            if step_idx % args.grad_accum == 0 or step_idx == len(train_loader):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                optimizer.step()
+            # Divide by actual group size (handles trailing partial group if steps % grad_accum != 0)
+            rem_in_epoch = n_total_batches - (step_idx - 1 - accum_in_group)
+            group_denom = float(min(args.grad_accum, max(1, rem_in_epoch)))
+            (loss / group_denom).backward()
+            accum_in_group += 1
+
+            if step_idx % args.grad_accum == 0 or step_idx == n_total_batches:
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if torch.isfinite(grad_norm):
+                    optimizer.step()
+                    _update_ema(ema_model, model, args.ema_decay)
+                else:
+                    n_skipped += 1
                 optimizer.zero_grad(set_to_none=True)
-                _update_ema(ema_model, model, args.ema_decay)
+                accum_in_group = 0
 
             tr_accum["loss"] += float(loss.detach().item())
             tr_accum["misfit_t0"] += stats["misfit_t0"]
@@ -687,7 +726,8 @@ def main(argv: list[str] | None = None) -> None:
             f"IoU {val_res['iou_3d']:.3f} cnt {val_res['cnt_acc']:.2f} "
             f"rhoMAE {val_res['rho_mae']:.3f} xy {val_res['ctr_xy']:.0f}m |dz| {val_res['ctr_dz']:.0f}m | "
             f"mis [{step_str}] hard {val_res['misfit_hard']:.3f}{pol_str}"
-            f"{f' | bin {criterion.lambda_binary:.2f}' if criterion.lambda_binary > 0 else ''}",
+            f"{f' | bin {criterion.lambda_binary:.2f}' if criterion.lambda_binary > 0 else ''}"
+            f"{f' | skip {n_skipped}' if n_skipped > 0 else ''}",
             flush=True,
         )
 
@@ -696,6 +736,7 @@ def main(argv: list[str] | None = None) -> None:
             "lr": lr_now,
             "lambda_binary": criterion.lambda_binary,
             "elapsed_s": round(dt_s, 2),
+            "skipped_batches": n_skipped,
             "train_loss": tr_loss,
             "train_misfit_t0": tr_m0,
             "train_misfit_tT": tr_mT,
@@ -703,8 +744,7 @@ def main(argv: list[str] | None = None) -> None:
             **{f"val_{k}": v for k, v in val_res.items()},
         }
         history.append(rec)
-        with open(os.path.join(args.save_dir, "history_p1.json"), "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=2)
+        _atomic_json_save(history, os.path.join(args.save_dir, "history_p1.json"))
 
         ckpt_payload = {
             "epoch": epoch,
@@ -714,6 +754,8 @@ def main(argv: list[str] | None = None) -> None:
             "sched_lr": sched_lr,
             "sched_min_lr": sched_min_lr,
             "sched_warmup_epochs": sched_warmup,
+            "sched_lambda_binary": sched_lambda_bin,
+            "sched_binary_ramp": list(sched_bin_ramp),
             "cfg": asdict(cfg),
             "model_kwargs": {
                 "max_slots": args.max_slots,
@@ -721,22 +763,36 @@ def main(argv: list[str] | None = None) -> None:
                 "d_model": args.d_model,
                 "station_chunk": args.station_chunk,
             },
+            "data_kwargs": {
+                "grid_n": args.grid_n,
+                "min_bodies": args.min_bodies,
+                "max_bodies": args.max_bodies,
+                "prior_dropout": args.prior_dropout,
+                "seed": args.seed,
+            },
             "model_state": model.state_dict(),
             "ema_state": ema_model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
             "val_metrics": val_res,
         }
-        torch.save(ckpt_payload, os.path.join(args.save_dir, "last_p1.pt"))
+        _atomic_torch_save(ckpt_payload, os.path.join(args.save_dir, "last_p1.pt"))
 
         is_best = val_res["sel"] > best_sel
         if is_best:
             best_sel = val_res["sel"]
             ckpt_payload["best_sel"] = best_sel
-            torch.save(ckpt_payload, os.path.join(args.save_dir, "best_p1.pt"))
+            _atomic_torch_save(ckpt_payload, os.path.join(args.save_dir, "best_p1.pt"))
 
         if dash_mon is not None and vis_bundle is not None:
             vis_syn, vis_out, vis_pol = vis_bundle
-            dash_mon.update(rec, vis_syn, vis_out, vis_polish=vis_pol, is_best=is_best)
+            dash_mon.update(
+                rec,
+                vis_syn,
+                vis_out,
+                vis_polish=vis_pol,
+                is_best=is_best,
+                full_history_records=(history if (ep_i == 0 and bool(args.resume)) else None),
+            )
 
         if is_best or ep_i == 0 or epoch == end_epoch:
             _save_evolution_preview(

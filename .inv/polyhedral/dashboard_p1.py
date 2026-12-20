@@ -391,7 +391,7 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
         { key: 'val_misfit_t1', color: '#f59e0b', label: 't=1', dash: true },
         { key: 'val_misfit_t2', color: '#38bdf8', label: 't=2', dash: true },
         { key: 'val_misfit_t3', color: '#818cf8', label: 't=3', dash: true },
-        { key: 'val_misfit_t4', color: pal.misfitColor, label: 't=4 Final' },
+        { key: 'val_misfit_t4', color: pal.misfitColor, label: 't=4' },
         { key: 'val_misfit_t5', color: '#a855f7', label: 't=5' },
         { key: 'val_misfit_t6', color: '#ec4899', label: 't=6' },
         { key: 'val_misfit_hard', color: pal.valColor, label: 'Hard-Gated' },
@@ -504,9 +504,14 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
       return;
     }
     bar.style.display = 'flex';
-    const order = Object.keys(stepsObj);
-    const allKeys = order.filter(k => k !== 'polish');
-    const hasPol = order.includes('polish');
+    const sortStepKeys = (obj) => Object.keys(obj).filter(k => k !== 'polish').sort((a, b) => {
+      const na = parseInt(a.replace(/^t/, ''), 10);
+      const nb = parseInt(b.replace(/^t/, ''), 10);
+      if (!isNaN(na) && !isNaN(nb)) return na - nb;
+      return a.localeCompare(b);
+    });
+    const allKeys = sortStepKeys(stepsObj);
+    const hasPol = Object.prototype.hasOwnProperty.call(stepsObj, 'polish');
     const btnSpecs = [];
     for (const k of allKeys) {
       btnSpecs.push({ key: k, label: k === 't0' ? 't=0 Seed' : k.replace(/^t/, 't=') });
@@ -556,7 +561,11 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
       const rec = getP1CurrentBaseRec();
       const stepsObj = (rec && rec.p1_steps) ? rec.p1_steps : null;
       if (!stepsObj) return;
-      const seq = Object.keys(stepsObj).filter(k => k !== 'polish');
+      const seq = Object.keys(stepsObj).filter(k => k !== 'polish').sort((a, b) => {
+        const na = parseInt(a.replace(/^t/, ''), 10);
+        const nb = parseInt(b.replace(/^t/, ''), 10);
+        return (!isNaN(na) && !isNaN(nb)) ? (na - nb) : a.localeCompare(b);
+      });
       seq.push('final');
       if (stepsObj.polish) seq.push('polish');
       let pos = seq.indexOf(p1ActiveStep);
@@ -624,6 +633,22 @@ def _describe_gt_scene(gt_dec: dict[str, torch.Tensor], gt_mask: torch.Tensor, b
     return f"{len(active)}b: " + " + ".join(parts)
 
 
+def _sanitize_for_json(obj):
+    if isinstance(obj, float) or isinstance(obj, np.floating):
+        return float(obj) if bool(np.isfinite(obj)) else None
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
+def _safe_json_dumps(obj) -> str:
+    return json.dumps(_sanitize_for_json(obj), separators=(",", ":"), allow_nan=False)
+
+
 def _extract_bodies_summary(decoded: dict[str, torch.Tensor], bi: int, exist_thresh: float = 0.5) -> list[dict]:
     """Compact analytical metadata for active predicted polyhedra of sample ``bi``."""
     probs = decoded["exist_prob"][bi].detach().cpu()
@@ -633,15 +658,19 @@ def _extract_bodies_summary(decoded: dict[str, torch.Tensor], bi: int, exist_thr
     ctr = decoded["centroid"][bi].detach().cpu()
     out = []
     for k in range(probs.shape[0]):
-        if float(probs[k]) < exist_thresh:
+        pk = float(probs[k])
+        if not np.isfinite(pk) or pk < exist_thresh:
+            continue
+        vals = [float(rhos[k]), float(z_all[k, 0]), float(z_all[k, -1]), float(radii[k].mean())] + [float(ctr[k, j]) for j in range(3)]
+        if not all(np.isfinite(v) for v in vals):
             continue
         out.append({
-            "p": round(float(probs[k]), 3),
-            "rho": round(float(rhos[k]), 2),
-            "z0": int(round(float(z_all[k, 0]))),
-            "z1": int(round(float(z_all[k, -1]))),
-            "r": int(round(float(radii[k].mean()))),
-            "ctr": [int(round(float(ctr[k, j]))) for j in range(3)],
+            "p": round(pk, 3),
+            "rho": round(vals[0], 2),
+            "z0": int(round(vals[1])),
+            "z1": int(round(vals[2])),
+            "r": int(round(vals[3])),
+            "ctr": [int(round(vals[4 + j])) for j in range(3)],
         })
     return out
 
@@ -768,7 +797,7 @@ class PolyhedralDashboardMonitor:
         _atomic_write(html_path, build_p1_dashboard_html(refresh_sec=self.refresh_sec))
         return html_path
 
-    def _compact_history_slices(self) -> None:
+    def _compact_history_slices(self, max_slice_keyframes: int = 16) -> None:
         n_h = len(self.hist)
         if n_h == 0:
             return
@@ -776,13 +805,15 @@ class PolyhedralDashboardMonitor:
             range(n_h),
             key=lambda i: float(self.hist[i].get("selection_score") or -1.0),
         )
+        # Bound total stored 2D pred_slices keyframes so training_history.js stays <600 KB over 300+ epochs
+        dyn_stride = max(self.vol3d_stride, int(np.ceil(n_h / max(1, max_slice_keyframes))))
         for i, r in enumerate(self.hist):
             ep_num = r.get("epoch", i + 1)
             keep = (
                 i == 0
                 or i == n_h - 1
                 or i == best_idx
-                or (isinstance(ep_num, int) and (ep_num == 1 or ep_num % self.vol3d_stride == 0))
+                or (isinstance(ep_num, int) and (ep_num == 1 or ep_num % dyn_stride == 0))
             )
             if not keep:
                 r.pop("pred_slices", None)
@@ -879,7 +910,7 @@ class PolyhedralDashboardMonitor:
 
         self._compact_history_slices()
         payload = {"meta": self.meta, "epochs": self.hist}
-        json_str = json.dumps(payload, separators=(",", ":"))
+        json_str = _safe_json_dumps(payload)
         _atomic_write(os.path.join(self.save_dir, "training_history.json"), json_str)
         _atomic_write(os.path.join(self.save_dir, "training_history.js"), "window.TRAINING_DATA=" + json_str + ";\n")
 
@@ -902,12 +933,12 @@ class PolyhedralDashboardMonitor:
             pred_fields=[final_gz_64[bi] for bi in range(n_s)],
         )
 
-        # Enrich the written epoch payload with p1_steps (t=0..T-1 + polish) and analytical body metadata
+        # Enrich latest & best payloads with full p1_steps (t=0..T-1 + polish) and body summaries;
+        # keep historical stride keyframes compact (p1_bodies + p1_misfits only, ~180 KB instead of 2 MB).
         traj = vis_out["trajectory"]
         p1_steps = {}
         for t_idx in range(len(traj) - 1):
             step_rec = traj[t_idx]
-            # Early seed t=0 may have p slightly below 0.5 on weak bodies; show active final slots too
             p1_steps[f"t{t_idx}"] = _encode_step_bundle(
                 step_rec["decoded"],
                 step_rec["gz_pred"],
@@ -916,47 +947,59 @@ class PolyhedralDashboardMonitor:
                 grid_w,
                 n_s,
                 self.meta["samples"],
-                exist_thresh=0.35 if t_idx == 0 else 0.5,
-            )
-        if vis_polish is not None:
-            p1_steps["polish"] = _encode_step_bundle(
-                vis_polish["decoded"],
-                vis_polish["gz_pred"],
-                vis_syn["clean_gz"],
-                grid_h,
-                grid_w,
-                n_s,
-                self.meta["samples"],
                 exist_thresh=0.5,
             )
+        if vis_polish is not None:
+            n_pol_s = int(vis_polish["gz_pred"].shape[0])
+            if n_pol_s >= n_s:
+                p1_steps["polish"] = _encode_step_bundle(
+                    vis_polish["decoded"],
+                    vis_polish["gz_pred"],
+                    vis_syn["clean_gz"],
+                    grid_h,
+                    grid_w,
+                    n_s,
+                    self.meta["samples"],
+                    exist_thresh=0.5,
+                )
 
         final_bodies = [_extract_bodies_summary(final_dec, bi, exist_thresh=0.5) for bi in range(n_s)]
         clean_f = vis_syn["clean_gz"][:n_s].reshape(n_s, -1)
-        rms = clean_f.pow(2).mean(dim=1).sqrt().clamp_min(0.05)
+        rms = torch.sqrt(clean_f.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
         final_misfits = [
             round(float(v), 4)
-            for v in ((vis_out["final"]["gz_pred"][:n_s] - clean_f).pow(2).mean(dim=1).sqrt() / rms).detach().cpu().tolist()
+            for v in (torch.sqrt((vis_out["final"]["gz_pred"][:n_s] - clean_f).pow(2).mean(dim=1) + 1e-12) / rms).detach().cpu().tolist()
         ]
-
-        # Patch the freshly written latest / best / keyframe JSON+JS files atomically
-        targets = [("vol3d_latest", f"window.VOL3D_LATEST_EPOCH = {cur_ep};\n")]
-        if is_best:
-            targets.append(("vol3d_best", f"window.VOL3D_BEST_EPOCH = {cur_ep};\n"))
-        if self.vol3d_stride > 0 and (cur_ep == 1 or cur_ep % self.vol3d_stride == 0):
-            targets.append((f"vol3d_ep_{cur_ep:04d}", ""))
 
         lat_json_path = os.path.join(self.save_dir, "vol3d_latest.json")
         with open(lat_json_path, "r", encoding="utf-8") as f:
-            ep_payload = json.load(f)
-        ep_payload["p1_steps"] = p1_steps
-        ep_payload["p1_bodies"] = final_bodies
-        ep_payload["p1_misfits"] = final_misfits
-        ep_json = json.dumps(ep_payload, separators=(",", ":"))
+            ep_payload_base = json.load(f)
+        ep_payload_base["p1_bodies"] = final_bodies
+        ep_payload_base["p1_misfits"] = final_misfits
+
+        # Compact payload for historical stride keyframes (vol3d_ep_XXXX)
+        if self.vol3d_stride > 0 and (cur_ep == 1 or cur_ep % self.vol3d_stride == 0):
+            ep_kf_json = _safe_json_dumps(ep_payload_base)
+            ep_kf_js = (
+                f"window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {{}};\n"
+                f"window.VOL3D_EPOCHS[{cur_ep}] = {ep_kf_json};\n"
+            )
+            kf_base = f"vol3d_ep_{cur_ep:04d}"
+            _atomic_write(os.path.join(self.save_dir, f"{kf_base}.json"), ep_kf_json)
+            _atomic_write(os.path.join(self.save_dir, f"{kf_base}.js"), ep_kf_js)
+
+        # Rich payload with p1_steps for Latest & Best (powers interactive Amoeba Step / Play Grow)
+        ep_payload_rich = dict(ep_payload_base)
+        ep_payload_rich["p1_steps"] = p1_steps
+        ep_json = _safe_json_dumps(ep_payload_rich)
         ep_js_head = (
             f"window.VOL3D_EPOCHS = window.VOL3D_EPOCHS || {{}};\n"
             f"window.VOL3D_EPOCHS[{cur_ep}] = {ep_json};\n"
         )
-        for base_name, extra_js in targets:
+        rich_targets = [("vol3d_latest", f"window.VOL3D_LATEST_EPOCH = {cur_ep};\n")]
+        if is_best:
+            rich_targets.append(("vol3d_best", f"window.VOL3D_BEST_EPOCH = {cur_ep};\n"))
+        for base_name, extra_js in rich_targets:
             _atomic_write(os.path.join(self.save_dir, f"{base_name}.json"), ep_json)
             _atomic_write(os.path.join(self.save_dir, f"{base_name}.js"), ep_js_head + extra_js)
 
@@ -1096,18 +1139,24 @@ def sync_checkpoint_dir(
     last_ckpt = torch.load(last_path, map_location="cpu", weights_only=False)
     cfg = AmoebaConfig(**last_ckpt["cfg"]) if isinstance(last_ckpt.get("cfg"), dict) else AmoebaConfig()
     max_slots = int(last_ckpt.get("model_kwargs", {}).get("max_slots", 4))
+    dk = last_ckpt.get("data_kwargs", {}) if isinstance(last_ckpt.get("data_kwargs"), dict) else {}
+    eff_grid_n = int(dk.get("grid_n", grid_n))
+    eff_min_b = int(dk.get("min_bodies", 1))
+    eff_max_b = int(dk.get("max_bodies", min(3, max_slots)))
+    eff_pdrop = float(dk.get("prior_dropout", 0.35))
+    eff_seed = int(dk.get("seed", seed))
     del last_ckpt
 
     # Reconstruct the exact deterministic validation scenes (matching train_p1.py seed=100000+seed)
     val_ds = PolyhedralSceneDataset(
         n_samples=n_vis_samples,
         cfg=cfg,
-        grid_n=grid_n,
-        min_bodies=1,
-        max_bodies=min(3, max_slots),
+        grid_n=eff_grid_n,
+        min_bodies=eff_min_b,
+        max_bodies=min(eff_max_b, max_slots),
         max_slots=max_slots,
-        prior_dropout=0.35,
-        seed=100000 + seed,
+        prior_dropout=eff_pdrop,
+        seed=100000 + eff_seed,
     )
     raw = next(iter(DataLoader(val_ds, batch_size=n_vis_samples, shuffle=False, num_workers=0)))
     vis_syn = synthesize_p1_batch(raw, cfg, torch.device("cpu"), station_chunk=576)

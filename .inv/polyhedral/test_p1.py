@@ -122,9 +122,12 @@ def test_dataset_and_blind_parity(device: torch.device) -> dict[str, torch.Tenso
     assert float(adv_ring[..., 2].max().item()) <= cfg.z_floor_m + 1e-2
     assert float((adv_dec["z_all"][:, :, 1:] - adv_dec["z_all"][:, :, :-1]).min().item()) > 0.0
 
-    # Exact blind zero-prior parity
+    # Exact blind zero-prior parity (both at init AND after a parameter update!)
     torch.manual_seed(7)
     model = PolyhedralAmoebaNet(cfg=cfg, max_slots=4, n_evo_steps=4, d_model=128).to(device)
+    with torch.no_grad():
+        for p in model.prior_mlp.parameters():
+            p.add_(torch.randn_like(p) * 0.1)
     model.eval()
     with torch.no_grad():
         out_none = model(syn["obs_gz"][:2], syn["terrain"][:2], syn["stations"][:2], prior_vec=None)
