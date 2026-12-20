@@ -335,14 +335,24 @@ def export_demo_models(
         f"window.DEMO_MODELS = {json.dumps(manifest, indent=2)};\n",
     )
 
-    index_path = os.path.join(out_dir, "index.html")
+    split_demo = os.path.exists(os.path.join(out_dir, "polyhedral.html"))
+    voxel_nav_html = (
+        '<nav class="theme-switch" aria-label="Inversion paradigm">'
+        '<a class="theme-opt" href="index.html" style="text-decoration:none;">Overview</a>'
+        '<a class="theme-opt active" href="voxel.html" style="text-decoration:none;">v-tier Voxel</a>'
+        '<a class="theme-opt" href="polyhedral.html" style="text-decoration:none;">p-tier Polyhedral</a>'
+        '</nav>'
+        if split_demo else ""
+    )
+    target_html_name = "voxel.html" if split_demo else "index.html"
+    index_path = os.path.join(out_dir, target_html_name)
     _atomic_write(
         index_path,
-        build_dashboard_html(demo_mode=True, demo_models=manifest),
+        build_dashboard_html(demo_mode=True, demo_models=manifest, demo_nav_html=voxel_nav_html),
     )
 
     # Clean up legacy single-model sidecar files that are no longer needed
-    keep_set = {"index.html", "demo_models.js"} | {m["file"] for m in manifest}
+    keep_set = {target_html_name, "index.html", "voxel.html", "polyhedral.html", "demo_models.js", "demo_p_models.js"} | {m["file"] for m in manifest}
     for pattern in ("preview_2d.js", "vol3d_*.js", "vol3d_*.json"):
         for path in glob.glob(os.path.join(out_dir, pattern)):
             if os.path.basename(path) not in keep_set:
@@ -354,7 +364,7 @@ def export_demo_models(
     return {
         "out_dir": out_dir,
         "models": manifest,
-        "files": ["index.html", "demo_models.js"] + written_files,
+        "files": [target_html_name, "demo_models.js"] + written_files,
     }
 
 

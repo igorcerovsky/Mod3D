@@ -16,17 +16,18 @@ from dataset import CELL, NX, NY, NZ, align_pred_field_to_obs_detrend
 from vol3d_io import write_vol3d_sidecars
 
 
-def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", demo_models=None):
+def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", demo_models=None, demo_nav_html=""):
     default_refresh = max(0, int(refresh_sec))
     page_title = (
         "Mod3D .inv \u2014 Swin-3D Virtual Inversion Preview"
         if demo_mode else
         "Mod3D .inv \u2014 Interactive Voxel Training Monitor"
     )
+    nav_block = f"\n    {demo_nav_html}" if (demo_mode and demo_nav_html) else ""
     header_html = (
-        """<header>
-  <h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">Best Model &bull; 3D &amp; 2D Results</span></h1>
-  <div class="header-actions">
+        f"""<header>
+  <h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">v-tier Voxel &bull; 3D &amp; 2D Results</span></h1>
+  <div class="header-actions">{nav_block}
     <div class="theme-switch" role="group" aria-label="Color theme">
       <button id="btnThemeLight" type="button" class="theme-opt active" data-theme-val="light" aria-pressed="true" title="Light theme">&#9728; Light</button>
       <button id="btnThemeDark" type="button" class="theme-opt" data-theme-val="dark" aria-pressed="false" title="Dark theme">&#9790; Dark</button>
@@ -1729,8 +1730,10 @@ __DATA_SCRIPTS_HTML__
     }
     let initialId = models[0].id;
     try {
+      const urlModel = new URLSearchParams(window.location.search).get('model');
       const saved = localStorage.getItem('mod3d_demo_model_id');
-      if (saved && models.some(m => m.id === saved)) initialId = saved;
+      if (urlModel && models.some(m => m.id === urlModel)) initialId = urlModel;
+      else if (saved && models.some(m => m.id === saved)) initialId = saved;
     } catch (_) {}
     loadAndSelectDemoModel(initialId);
   }

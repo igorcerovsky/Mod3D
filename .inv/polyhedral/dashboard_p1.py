@@ -72,23 +72,60 @@ def _replace_block(src: str, start_marker: str, end_marker: str, replacement: st
     return src[:i0] + replacement + src[i1:]
 
 
-def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
-    """Build the standalone interactive ``p1`` Polyhedral Neural Amoeba training dashboard HTML."""
-    html = _voxel_dashboard.build_dashboard_html(demo_mode=False, refresh_sec=refresh_sec)
+def build_p1_dashboard_html(
+    refresh_sec: int = 30,
+    demo_mode: bool = False,
+    demo_models: list[dict] | None = None,
+    demo_nav_html: str = "",
+) -> str:
+    """Build the interactive ``p1`` Polyhedral Neural Amoeba HTML (training monitor or static demo)."""
+    html = _voxel_dashboard.build_dashboard_html(
+        demo_mode=demo_mode,
+        refresh_sec=(0 if demo_mode else refresh_sec),
+        demo_models=(demo_models if demo_mode else None),
+        demo_nav_html=(demo_nav_html if demo_mode else ""),
+    )
 
     # 1. Title & Header branding
-    html = _replace_once(
-        html,
-        "<title>Mod3D .inv \u2014 Interactive Voxel Training Monitor</title>",
-        "<title>Mod3D .inv \u2014 p1 Polyhedral Neural Amoeba Monitor</title>",
-        "page_title",
-    )
-    html = _replace_once(
-        html,
-        '<h1>Mod3D .inv &mdash; Swin 3D Voxel Inversion Monitor <span class="tag">Direct Numerical Voxel Rendering</span></h1>',
-        '<h1>Mod3D .inv &mdash; p1 Polyhedral Neural Amoeba Monitor <span class="tag">Analytical Pohanka Facets &bull; Grow/Shrink Amoeba</span></h1>',
-        "header_h1",
-    )
+    if demo_mode:
+        html = _replace_once(
+            html,
+            "<title>Mod3D .inv \u2014 Swin-3D Virtual Inversion Preview</title>",
+            "<title>Mod3D .inv \u2014 p-tier Polyhedral Neural Amoeba Preview</title>",
+            "page_title_demo",
+        )
+        html = _replace_once(
+            html,
+            '<h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">v-tier Voxel &bull; 3D &amp; 2D Results</span></h1>',
+            '<h1>Mod3D .inv &mdash; p-tier Polyhedral Neural Amoeba <span class="tag">Analytical Pohanka Facets &bull; Grow/Shrink Amoeba</span></h1>',
+            "header_h1_demo",
+        )
+        # Isolate p-tier demo manifest & bundle namespace from v-tier voxel demo
+        html = html.replace("demo_models.js", "demo_p_models.js")
+        html = html.replace("window.DEMO_MODELS", "window.DEMO_P_MODELS")
+        html = html.replace("window.DEMO_BUNDLES", "window.DEMO_P_BUNDLES")
+        html = html.replace("mod3d_demo_model_id", "mod3d_demo_p_model_id")
+        html = html.replace("mod3d_demo_render_mode", "mod3d_demo_p_render_mode")
+        # Default p-tier demo to full 1x1 3D Polyhedra view at scene #0 so visitors immediately see the amoeba & Grow bar
+        html = _replace_once(
+            html,
+            "  let currentSampleIndex = IS_DEMO_MODE ? 5 : 0;\n  let gridStartIndex = IS_DEMO_MODE ? 5 : 0;\n  let layoutRows = IS_DEMO_MODE ? 2 : 1;\n  let layoutCols = IS_DEMO_MODE ? 2 : 1;",
+            "  let currentSampleIndex = 0;\n  let gridStartIndex = 0;\n  let layoutRows = 1;\n  let layoutCols = 1;",
+            "demo_p_defaults",
+        )
+    else:
+        html = _replace_once(
+            html,
+            "<title>Mod3D .inv \u2014 Interactive Voxel Training Monitor</title>",
+            "<title>Mod3D .inv \u2014 p1 Polyhedral Neural Amoeba Monitor</title>",
+            "page_title",
+        )
+        html = _replace_once(
+            html,
+            '<h1>Mod3D .inv &mdash; Swin 3D Voxel Inversion Monitor <span class="tag">Direct Numerical Voxel Rendering</span></h1>',
+            '<h1>Mod3D .inv &mdash; p1 Polyhedral Neural Amoeba Monitor <span class="tag">Analytical Pohanka Facets &bull; Grow/Shrink Amoeba</span></h1>',
+            "header_h1",
+        )
     html = _replace_once(
         html,
         '<h3>Ground Truth Density Contrast <span class="badge">&plusmn;True</span></h3>',
@@ -108,8 +145,9 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
         "diff_title",
     )
 
-    # 2. p1-native KPI cards (with direction arrows and hover tooltips)
-    p1_metrics_html = """<div class="metrics-grid">
+    # 2. p1-native KPI cards (training monitor only)
+    if not demo_mode:
+        p1_metrics_html = """<div class="metrics-grid">
   <div class="metric-card" title="Total deep-supervised training objective across amoeba steps t=0..T (lower is better)."><div class="metric-name">Train Loss <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mTrainLoss">--</div></div>
   <div class="metric-card" title="Total deep-supervised validation objective across fixed polyhedral scenes (lower is better)."><div class="metric-name">Val Loss <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mValLoss">--</div></div>
   <div class="metric-card" title="Composite checkpoint selection score: 0.50*IoU + 0.30*(1 - hardMisfit) + 0.20*(1 - rhoMAE) (higher is better)."><div class="metric-name">Selection Score <span class="metric-dir">&uarr;</span></div><div class="metric-value" id="mSelScore" style="color:var(--green);">--</div></div>
@@ -119,13 +157,13 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
   <div class="metric-card" title="Hungarian-matched 3D centroid horizontal (xy) and vertical depth (|dz|) error in meters (lower is better)."><div class="metric-name">Centroid xy / |dz| <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mCentroidDz" style="color:var(--red);">--</div></div>
   <div class="metric-card" title="Mean absolute error of constant per-body density contrast |rho_pred - rho_true| in g/cm^3 (lower is better)."><div class="metric-name">Density MAE <span class="metric-dir">&darr;</span></div><div class="metric-value" id="mHaloOpp" style="color:var(--amber);">--</div></div>
 </div>"""
-    html = _replace_block(
-        html,
-        '<div class="metrics-grid">',
-        '\n\n<div class="canvas-container" id="canvasContainer">',
-        p1_metrics_html,
-        "metrics_grid",
-    )
+        html = _replace_block(
+            html,
+            '<div class="metrics-grid">',
+            '\n\n<div class="canvas-container" id="canvasContainer">',
+            p1_metrics_html,
+            "metrics_grid",
+        )
 
     # 3. Interactive Amoeba Step toolbar + Native 3D Polyhedral Mesh toggle + Body Info bar
     amoeba_bar_html = """  <div class="vol3d-toolbar" id="p1AmoebaBar" style="margin-top:6px;justify-content:space-between;display:flex;flex-wrap:wrap;gap:6px;">
@@ -151,8 +189,9 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
         "amoeba_bar",
     )
 
-    # 4. p1-native Charts Grid (6 focused cards + wide weighted loss components card)
-    p1_charts_html = """<div class="charts-grid">
+    # 4. p1-native Charts Grid (training monitor only)
+    if not demo_mode:
+        p1_charts_html = """<div class="charts-grid">
   <div id="cardLoss" class="chart-card" data-chart-id="Loss">
     <h4>
       <span class="chart-title-dbl" data-expand-chart="Loss" title="Double-click to toggle full-size view">Train &amp; Validation Loss</span>
@@ -264,15 +303,15 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
     <svg id="svgLossComp" class="chart-svg chart-svg-tall"></svg>
   </div>
 </div>"""
-    html = _replace_block(
-        html,
-        '<div class="charts-grid">',
-        '\n\n<div class="shortcut-footer">',
-        p1_charts_html,
-        "charts_grid",
-    )
+        html = _replace_block(
+            html,
+            '<div class="charts-grid">',
+            '\n\n<div class="shortcut-footer">',
+            p1_charts_html,
+            "charts_grid",
+        )
 
-    # 5. Update KPI card population inside showEpoch(idx)
+    # 5. Update KPI card population inside showEpoch(idx) (works in both training & demo mode)
     old_kpi_js = """      if (mDataMisfit) mDataMisfit.textContent = entry.data_rel_misfit != null ? (entry.data_rel_misfit * 100).toFixed(1) + '%' : '--';
       if (mIoU) mIoU.textContent = entry.iou != null ? (entry.iou * 100).toFixed(1) + '%' : '--';
       if (mCentroidDz) mCentroidDz.textContent = entry.centroid_dz != null ? Math.round(entry.centroid_dz) + ' m' : '--';
@@ -297,6 +336,14 @@ def build_p1_dashboard_html(refresh_sec: int = 30) -> str:
       if (mHaloOpp) mHaloOpp.textContent = (entry.val_rho_mae != null && isFinite(entry.val_rho_mae)) ? entry.val_rho_mae.toFixed(3) : '--';
       if (typeof syncP1AmoebaToolbar === 'function') syncP1AmoebaToolbar();"""
     html = _replace_once(html, old_kpi_js, new_kpi_js, "kpi_update_js")
+
+    if demo_mode:
+        html = _replace_once(
+            html,
+            "    currentIndex = -1;\n    syncData(window.PREVIEW_2D);\n  }",
+            "    if (typeof stopP1GrowAnim === 'function') stopP1GrowAnim();\n    p1ActiveStep = 'final';\n    currentIndex = -1;\n    syncData(window.PREVIEW_2D);\n    if (typeof syncP1AmoebaToolbar === 'function') syncP1AmoebaToolbar();\n  }",
+            "demo_activate_hook",
+        )
 
     # 6. Protect p1 step cache entries inside pruneVol3dEpochsStore + hook resolveVol3dEpoch & updateVol3dStatusPill
     html = _replace_once(
