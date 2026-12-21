@@ -822,6 +822,210 @@
     font-size: 0.65rem;
     font-family: inherit;
   }
+
+  /* Left Tabbed Settings Sidebar Layout */
+  .app-shell {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    width: 100%;
+    min-width: 0;
+  }
+  .settings-sidebar {
+    flex: 0 0 288px;
+    width: 288px;
+    position: sticky;
+    top: 10px;
+    max-height: calc(100vh - 20px);
+    overflow-y: auto;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-sm, 0 1px 4px rgba(0, 0, 0, 0.06));
+    display: flex;
+    flex-direction: column;
+    transition: width 0.16s ease, flex-basis 0.16s ease;
+  }
+  .app-shell.sidebar-collapsed .settings-sidebar {
+    flex: 0 0 38px;
+    width: 38px;
+    overflow: hidden;
+  }
+  .settings-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-inset);
+    border-radius: 10px 10px 0 0;
+    gap: 6px;
+  }
+  .settings-title {
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .app-shell.sidebar-collapsed .settings-title,
+  .app-shell.sidebar-collapsed .settings-tabs,
+  .app-shell.sidebar-collapsed .settings-body {
+    display: none;
+  }
+  .settings-collapse-btn {
+    background: var(--control-bg);
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 2px 6px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    cursor: pointer;
+    line-height: 1.3;
+  }
+  .settings-collapse-btn:hover { color: var(--text-primary); border-color: var(--accent); }
+  .settings-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 2px;
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-inset);
+  }
+  .settings-tab {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 4px;
+    font-size: 0.72rem;
+    font-weight: 650;
+    cursor: pointer;
+    text-align: center;
+    transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .settings-tab:hover { color: var(--text-primary); background: var(--card-bg); }
+  .settings-tab.active {
+    background: var(--btn-active-bg);
+    color: var(--btn-active-fg);
+    border-color: var(--btn-active-bg);
+  }
+  .settings-body {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .settings-pane {
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .settings-pane.active { display: flex; }
+  .dashboard-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Restyle existing toolbars cleanly inside the vertical left settings pane */
+  .settings-pane .controls-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+  }
+  .settings-pane .btn-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .settings-pane .btn-group .playback-btn { flex: 1 1 auto; text-align: center; }
+  .settings-pane .slider-group {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+    flex: none !important;
+  }
+  .settings-pane .slider-group input[type="range"] { width: 100%; }
+  .settings-pane .slider-group select { width: 100%; max-width: none !important; }
+  .settings-pane .toggle-group {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    margin-left: 0;
+    border-top: 1px solid var(--border);
+    padding-top: 9px;
+  }
+  .settings-pane .layout-picker {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .settings-pane .vol3d-toolbar {
+    display: flex !important;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+  }
+  .settings-pane .vol3d-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 6px;
+    width: 100%;
+  }
+  .settings-pane .vol3d-group > span[style*="width:1px"] {
+    width: 100% !important;
+    height: 1px !important;
+    margin: 4px 0 2px !important;
+  }
+  .settings-pane .vol3d-slider {
+    flex: 1 1 120px;
+    width: auto !important;
+    min-width: 100px;
+  }
+  .settings-pane .vol3d-val { min-width: 42px; text-align: right; }
+  .settings-pane #slice2dCoordVal { flex: 1 1 100%; min-width: 0 !important; text-align: left; }
+  .settings-pane #vol3dFieldScale { flex: 1 1 100%; text-align: left; }
+  .settings-pane select#speedSelect,
+  .settings-pane select#refreshIntervalSelect { width: 100%; }
+  .settings-pane #lblDiffToggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    font-weight: 600;
+  }
+  @media (max-width: 960px) {
+    .app-shell { flex-direction: column; }
+    .settings-sidebar, .app-shell.sidebar-collapsed .settings-sidebar {
+      flex: none;
+      width: 100%;
+      position: static;
+      max-height: none;
+    }
+  }
 </style>
 </head>
 <body>
@@ -838,7 +1042,20 @@
   </div>
 </header>
 
-<div class="controls-panel">
+<div class="app-shell" id="appShell">
+  <aside class="settings-sidebar" id="settingsSidebar" aria-label="Dashboard settings">
+    <div class="settings-head">
+      <span class="settings-title">&#9881; Settings</span>
+      <button type="button" class="settings-collapse-btn" id="btnToggleSettings" title="Collapse or expand settings pane">&laquo;</button>
+    </div>
+    <div class="settings-tabs" role="tablist" aria-label="Settings groups">
+      <button type="button" class="settings-tab active" role="tab" aria-selected="true" data-settings-tab="scene" title="Model, epoch/scene playback, mode, palette, layout">Scene</button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="profile" title="Interactive E-W / S-N 2D cross-section profile controls">Profile</button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="view3d" title="3D camera presets, threshold, opacity, terrain, relief &amp; diff options">3D View</button>
+    </div>
+    <div class="settings-body">
+      <section class="settings-pane active" id="paneScene" data-settings-pane="scene" role="tabpanel">
+        <div class="controls-panel">
   <div class="slider-group" id="demoModelGroup" style="display:none;flex:0 0 auto;min-width:0;">
     <label for="demoModelSelect" style="font-size:0.85rem;color:var(--text-secondary);font-weight:600;">Model</label>
     <select id="demoModelSelect" title="Select inversion model dataset" style="max-width:250px;"></select>
@@ -856,41 +1073,112 @@
     <span class="epoch-label" id="sampleDisplay" style="color:var(--accent);display:none;">Sample #0</span>
   </div>
 
-  <div class="toggle-group">
-    <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Cross-section 2D X-Z, synchronized 3D WebGL2 volume raycasting, or linked 2D+3D interactive profile view">
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender2D" title="2D vertical density cross-section">
-        <input type="radio" name="renderMode" value="2d" id="radRender2D" checked style="cursor:pointer;"> 2D
-      </label>
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender3D" title="Interactive 3D volume raycasting with live moving profile plane (synchronized equal transform for Truth &amp; Predicted)">
-        <input type="radio" name="renderMode" value="3d" id="radRender3D" style="cursor:pointer;"> 3D
-      </label>
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblRender2D3D" title="Linked interactive 3D volume + live 2D cross-section profile sliced along the active E-W / S-N plane">
-        <input type="radio" name="renderMode" value="2d3d" id="radRender2D3D" style="cursor:pointer;"> 2D+3D
-      </label>
-    </div>
-    <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Palette mode for 2D cross-sections and 3D volumes">
-      <button type="button" class="layout-btn active" id="btnTopColormapPhysics" title="Continuous coolwarm relative density contrast (&plusmn;&Delta;&rho;)">Physics</button>
-      <button type="button" class="layout-btn" id="btnTopColormapLitho" title="Discrete geological rock &amp; cavity classes">Lithology</button>
-    </div>
-    <div class="layout-picker" id="layoutPicker" title="Configurable grid layout (Rows &times; Columns) &mdash; presets or custom dimensions">
-      <button type="button" class="layout-btn active" data-layout-preset="1x1" title="Single 1&times;1 view (Truth, Prediction, and optional Difference)">1</button>
-      <button type="button" class="layout-btn" data-layout-preset="2x2" title="2 rows &times; 2 columns (4 scenes)">2&times;2</button>
-      <button type="button" class="layout-btn" data-layout-preset="3x3" title="3 rows &times; 3 columns (9 scenes)">3&times;3</button>
-      <button type="button" class="layout-btn" data-layout-preset="4x4" title="4 rows &times; 4 columns (16 scenes)">4&times;4</button>
-      <button type="button" class="layout-btn" data-layout-preset="2x3" title="2 rows &times; 3 columns (6 scenes)">2&times;3</button>
-      <button type="button" class="layout-btn" data-layout-preset="3x2" title="3 rows &times; 2 columns (6 scenes)">3&times;2</button>
-      <span class="layout-sep" aria-hidden="true"></span>
-      <input type="number" id="inpLayoutRows" class="layout-dim-inp" min="1" max="8" value="1" aria-label="Grid rows" title="Grid rows (1-8)">
-      <span class="layout-x">&times;</span>
-      <input type="number" id="inpLayoutCols" class="layout-dim-inp" min="1" max="8" value="1" aria-label="Grid columns" title="Grid columns (1-8)">
-    </div>
+          <div class="toggle-group">
+            <div style="display:flex;align-items:center;justify-content:space-between;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Cross-section 2D X-Z, synchronized 3D WebGL2 volume raycasting, or linked 2D+3D interactive profile view">
+              <label style="cursor:pointer;padding:2px 7px;border-radius:4px;flex:1;text-align:center;" id="lblRender2D" title="2D vertical density cross-section">
+                <input type="radio" name="renderMode" value="2d" id="radRender2D" checked style="cursor:pointer;"> 2D
+              </label>
+              <label style="cursor:pointer;padding:2px 7px;border-radius:4px;flex:1;text-align:center;" id="lblRender3D" title="Interactive 3D volume raycasting with live moving profile plane (synchronized equal transform for Truth &amp; Predicted)">
+                <input type="radio" name="renderMode" value="3d" id="radRender3D" style="cursor:pointer;"> 3D
+              </label>
+              <label style="cursor:pointer;padding:2px 7px;border-radius:4px;flex:1;text-align:center;" id="lblRender2D3D" title="Linked interactive 3D volume + live 2D cross-section profile sliced along the active E-W / S-N plane">
+                <input type="radio" name="renderMode" value="2d3d" id="radRender2D3D" style="cursor:pointer;"> 2D+3D
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Palette mode for 2D cross-sections and 3D volumes">
+              <button type="button" class="layout-btn active" style="flex:1;" id="btnTopColormapPhysics" title="Continuous coolwarm relative density contrast (&plusmn;&Delta;&rho;)">Physics</button>
+              <button type="button" class="layout-btn" style="flex:1;" id="btnTopColormapLitho" title="Discrete geological rock &amp; cavity classes">Lithology</button>
+            </div>
+            <div class="layout-picker" id="layoutPicker" title="Configurable grid layout (Rows &times; Columns) &mdash; presets or custom dimensions">
+              <button type="button" class="layout-btn active" data-layout-preset="1x1" title="Single 1&times;1 view (Truth, Prediction, and optional Difference)">1</button>
+              <button type="button" class="layout-btn" data-layout-preset="2x2" title="2 rows &times; 2 columns (4 scenes)">2&times;2</button>
+              <button type="button" class="layout-btn" data-layout-preset="3x3" title="3 rows &times; 3 columns (9 scenes)">3&times;3</button>
+              <button type="button" class="layout-btn" data-layout-preset="4x4" title="4 rows &times; 4 columns (16 scenes)">4&times;4</button>
+              <button type="button" class="layout-btn" data-layout-preset="2x3" title="2 rows &times; 3 columns (6 scenes)">2&times;3</button>
+              <button type="button" class="layout-btn" data-layout-preset="3x2" title="3 rows &times; 2 columns (6 scenes)">3&times;2</button>
+              <span class="layout-sep" aria-hidden="true"></span>
+              <input type="number" id="inpLayoutRows" class="layout-dim-inp" min="1" max="8" value="1" aria-label="Grid rows" title="Grid rows (1-8)">
+              <span class="layout-x">&times;</span>
+              <input type="number" id="inpLayoutCols" class="layout-dim-inp" min="1" max="8" value="1" aria-label="Grid columns" title="Grid columns (1-8)">
+            </div>
 
-    <label title="Toggle residual difference map (Predicted - Ground Truth)" id="lblDiffToggle">
-      <input type="checkbox" id="chkShowDiff"> Difference Map
-    </label>
-  </div>
-</div>
+            <label title="Toggle residual difference map (Predicted - Ground Truth)" id="lblDiffToggle">
+              <input type="checkbox" id="chkShowDiff"> Difference Map
+            </label>
+          </div>
+        </div>
+      </section>
 
+      <section class="settings-pane" id="paneProfile" data-settings-pane="profile" role="tabpanel">
+        <div class="vol3d-toolbar" id="slice2dToolbar">
+          <div class="vol3d-group">
+            <span style="font-weight:600;" title="2D cross-section orientation for the active sample">Profile:</span>
+            <button type="button" class="vol3d-btn active" id="btnSliceEW" title="East-West cross-section (X-Z at fixed Y)">E&ndash;W (X-Z)</button>
+            <button type="button" class="vol3d-btn" id="btnSliceSN" title="South-North cross-section (Y-Z at fixed X)">S&ndash;N (Y-Z)</button>
+            <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+            <button type="button" class="vol3d-btn" id="btnSlicePrev" title="Previous profile (&minus;1 cell)">&lsaquo;</button>
+            <input type="range" id="slice2dSlider" class="vol3d-slider" min="0" max="63" value="32" aria-label="2D cross-section profile index" style="width:160px;" title="Scroll across all profiles for this sample">
+            <button type="button" class="vol3d-btn" id="btnSliceNext" title="Next profile (+1 cell)">&rsaquo;</button>
+            <span class="vol3d-val" id="slice2dCoordVal" style="min-width:118px;text-align:left;">Y = -- km</span>
+            <button type="button" class="vol3d-btn" id="btnSliceReset" title="Reset this sample's profile to peak anomaly">Peak</button>
+          </div>
+          <div class="vol3d-group">
+            <span id="slice2dHint" style="font-size:0.68rem;color:var(--text-secondary);">Synced 2D&ndash;3D profile &bull; Drag slider or scroll over 2D section to sweep</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-pane" id="paneView3d" data-settings-pane="view3d" role="tabpanel">
+        <div class="vol3d-toolbar" id="vol3dToolbar">
+          <div class="vol3d-group">
+            <span style="font-weight:600;">View:</span>
+            <button type="button" class="vol3d-btn active" data-cam-preset="iso" title="Isometric 3D view">Iso</button>
+            <button type="button" class="vol3d-btn" data-cam-preset="front" title="Front X-Z view (aligned with 2D section)">Front X-Z</button>
+            <button type="button" class="vol3d-btn" data-cam-preset="top" title="Top-down X-Y view">Top X-Y</button>
+            <button type="button" class="vol3d-btn" data-cam-preset="side" title="Side Y-Z view">Side Y-Z</button>
+            <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+            <button type="button" class="vol3d-btn active" id="btnRayComposite" title="Shaded 3D density compositing">Volume</button>
+            <button type="button" class="vol3d-btn" id="btnRayMip" title="Maximum |density| intensity projection (reveals weak halos)">MIP</button>
+            <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+            <span style="font-weight:600;" title="Color palette for 2D cross-sections and 3D volumes">Color:</span>
+            <button type="button" class="vol3d-btn active" id="btnColormapCoolwarm" title="Continuous coolwarm relative density contrast (&plusmn;&Delta;&rho;)">Physics</button>
+            <button type="button" class="vol3d-btn" id="btnColormapLitho" title="Discrete geological rock &amp; cavity classes">Lithology</button>
+
+          </div>
+          <div class="vol3d-group">
+            <label for="vol3dThreshSlider" style="font-weight:600;" title="Hide weak voxels below this fraction of vmax (50% matches IoU)">|&rho;| Thresh</label>
+            <input type="range" id="vol3dThreshSlider" class="vol3d-slider" min="0" max="65" value="14">
+            <span class="vol3d-val" id="vol3dThreshVal">14%</span>
+            <label for="vol3dOpacitySlider" style="font-weight:600;" title="Ray opacity density gain">Opacity</label>
+            <input type="range" id="vol3dOpacitySlider" class="vol3d-slider" min="2" max="30" value="12">
+            <span class="vol3d-val" id="vol3dOpacityVal">1.2x</span>
+            <label title="Clip air voxels above ground surface and draw terrain contour cap" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
+              <input type="checkbox" id="chkVol3dTerrain" checked> Terrain
+            </label>
+            <label title="Show active interactive 2D profile plane inside 3D volume (E-W or S-N)" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
+              <input type="checkbox" id="chkVol3dSlice" checked> Profile Plane
+            </label>
+            <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+            <span style="font-weight:600;" title="Ground Truth relief surface: show topography elevation or draped observed gravity field">Truth Relief:</span>
+            <button type="button" class="vol3d-btn active" data-truth-relief-mode="topo" title="Show hypsometric topography elevation on Truth relief">Topography</button>
+            <button type="button" class="vol3d-btn" data-truth-relief-mode="field" title="Drape observed Bouguer gravity anomaly gz on Truth relief">Field</button>
+            <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+            <span style="font-weight:600;" title="Predicted relief surface: show predicted forward gravity field or difference (residual error)">Pred Relief:</span>
+            <button type="button" class="vol3d-btn active" data-pred-relief-mode="inv" data-field-mode="inv" title="Drape Forward Inversion Bouguer anomaly on Predicted relief">Predicted</button>
+            <button type="button" class="vol3d-btn" data-pred-relief-mode="diff" data-field-mode="diff" title="Drape Gravity Residual (Inversion minus Truth) on Predicted relief">Difference</button>
+            <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
+            <span style="font-weight:600;" title="Predicted 3D volume: show predicted density contrast or signed difference voxels (Pred minus Truth)">Pred Vol:</span>
+            <button type="button" class="vol3d-btn active" data-pred-vol-mode="pred" title="Render Predicted 3D density contrast volume">Predicted</button>
+            <button type="button" class="vol3d-btn" data-pred-vol-mode="diff" title="Render 3D Difference voxels (Pred minus Truth) in a distinct Teal/Cyan to Amber/Magenta min-to-max scale">Difference</button>
+            <span class="vol3d-val" id="vol3dFieldScale" style="min-width:68px;" title="Active surface relief color scale"></span>
+            <span id="vol3dStatusPill" class="hover-pill" style="display:none;cursor:pointer;" title="Click to jump to nearest available 3D snapshot"></span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <main class="dashboard-main">
 
 
 <div class="canvas-container" id="canvasContainer">
@@ -905,69 +1193,6 @@
   <div class="section-header">
     <div class="section-title"><span id="sectionMainTitle">Subsurface Density Contrast Cross-Sections</span> <span class="val" id="gridDimVal">64 &times; 32 Voxels</span></div>
     <div id="voxelHoverPill" class="hover-pill">Hover over any voxel cell to inspect numerical values</div>
-  </div>
-
-  <div class="vol3d-toolbar" id="slice2dToolbar">
-    <div class="vol3d-group">
-      <span style="font-weight:600;" title="2D cross-section orientation for the active sample">Profile:</span>
-      <button type="button" class="vol3d-btn active" id="btnSliceEW" title="East-West cross-section (X-Z at fixed Y)">E&ndash;W (X-Z)</button>
-      <button type="button" class="vol3d-btn" id="btnSliceSN" title="South-North cross-section (Y-Z at fixed X)">S&ndash;N (Y-Z)</button>
-      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
-      <button type="button" class="vol3d-btn" id="btnSlicePrev" title="Previous profile (&minus;1 cell)">&lsaquo;</button>
-      <input type="range" id="slice2dSlider" class="vol3d-slider" min="0" max="63" value="32" aria-label="2D cross-section profile index" style="width:160px;" title="Scroll across all profiles for this sample">
-      <button type="button" class="vol3d-btn" id="btnSliceNext" title="Next profile (+1 cell)">&rsaquo;</button>
-      <span class="vol3d-val" id="slice2dCoordVal" style="min-width:118px;text-align:left;">Y = -- km</span>
-      <button type="button" class="vol3d-btn" id="btnSliceReset" title="Reset this sample's profile to peak anomaly">Peak</button>
-    </div>
-    <div class="vol3d-group">
-      <span id="slice2dHint" style="font-size:0.68rem;color:var(--text-secondary);">Synced 2D&ndash;3D profile &bull; Drag slider or scroll over 2D section to sweep</span>
-    </div>
-  </div>
-
-  <div class="vol3d-toolbar" id="vol3dToolbar">
-    <div class="vol3d-group">
-      <span style="font-weight:600;">View:</span>
-      <button type="button" class="vol3d-btn active" data-cam-preset="iso" title="Isometric 3D view">Iso</button>
-      <button type="button" class="vol3d-btn" data-cam-preset="front" title="Front X-Z view (aligned with 2D section)">Front X-Z</button>
-      <button type="button" class="vol3d-btn" data-cam-preset="top" title="Top-down X-Y view">Top X-Y</button>
-      <button type="button" class="vol3d-btn" data-cam-preset="side" title="Side Y-Z view">Side Y-Z</button>
-      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
-      <button type="button" class="vol3d-btn active" id="btnRayComposite" title="Shaded 3D density compositing">Volume</button>
-      <button type="button" class="vol3d-btn" id="btnRayMip" title="Maximum |density| intensity projection (reveals weak halos)">MIP</button>
-      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
-      <span style="font-weight:600;" title="Color palette for 2D cross-sections and 3D volumes">Color:</span>
-      <button type="button" class="vol3d-btn active" id="btnColormapCoolwarm" title="Continuous coolwarm relative density contrast (&plusmn;&Delta;&rho;)">Physics</button>
-      <button type="button" class="vol3d-btn" id="btnColormapLitho" title="Discrete geological rock &amp; cavity classes">Lithology</button>
-
-    </div>
-    <div class="vol3d-group">
-      <label for="vol3dThreshSlider" style="font-weight:600;" title="Hide weak voxels below this fraction of vmax (50% matches IoU)">|&rho;| Thresh</label>
-      <input type="range" id="vol3dThreshSlider" class="vol3d-slider" min="0" max="65" value="14">
-      <span class="vol3d-val" id="vol3dThreshVal">14%</span>
-      <label for="vol3dOpacitySlider" style="font-weight:600;" title="Ray opacity density gain">Opacity</label>
-      <input type="range" id="vol3dOpacitySlider" class="vol3d-slider" min="2" max="30" value="12">
-      <span class="vol3d-val" id="vol3dOpacityVal">1.2x</span>
-      <label title="Clip air voxels above ground surface and draw terrain contour cap" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
-        <input type="checkbox" id="chkVol3dTerrain" checked> Terrain
-      </label>
-      <label title="Show active interactive 2D profile plane inside 3D volume (E-W or S-N)" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
-        <input type="checkbox" id="chkVol3dSlice" checked> Profile Plane
-      </label>
-      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
-      <span style="font-weight:600;" title="Ground Truth relief surface: show topography elevation or draped observed gravity field">Truth Relief:</span>
-      <button type="button" class="vol3d-btn active" data-truth-relief-mode="topo" title="Show hypsometric topography elevation on Truth relief">Topography</button>
-      <button type="button" class="vol3d-btn" data-truth-relief-mode="field" title="Drape observed Bouguer gravity anomaly gz on Truth relief">Field</button>
-      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
-      <span style="font-weight:600;" title="Predicted relief surface: show predicted forward gravity field or difference (residual error)">Pred Relief:</span>
-      <button type="button" class="vol3d-btn active" data-pred-relief-mode="inv" data-field-mode="inv" title="Drape Forward Inversion Bouguer anomaly on Predicted relief">Predicted</button>
-      <button type="button" class="vol3d-btn" data-pred-relief-mode="diff" data-field-mode="diff" title="Drape Gravity Residual (Inversion minus Truth) on Predicted relief">Difference</button>
-      <span style="width:1px;height:14px;background:var(--border);margin:0 2px;"></span>
-      <span style="font-weight:600;" title="Predicted 3D volume: show predicted density contrast or signed difference voxels (Pred minus Truth)">Pred Vol:</span>
-      <button type="button" class="vol3d-btn active" data-pred-vol-mode="pred" title="Render Predicted 3D density contrast volume">Predicted</button>
-      <button type="button" class="vol3d-btn" data-pred-vol-mode="diff" title="Render 3D Difference voxels (Pred minus Truth) in a distinct Teal/Cyan to Amber/Magenta min-to-max scale">Difference</button>
-      <span class="vol3d-val" id="vol3dFieldScale" style="min-width:68px;" title="Active surface relief color scale"></span>
-      <span id="vol3dStatusPill" class="hover-pill" style="display:none;cursor:pointer;" title="Click to jump to nearest available 3D snapshot"></span>
-    </div>
   </div>
 
   <div class="voxel-grid-card" id="voxelCardGrid">
@@ -1043,6 +1268,8 @@
 
 <div class="shortcut-footer">
   Keyboard shortcuts: <kbd>&larr;</kbd> / <kbd>&rarr;</kbd> switch scenes &bull; <kbd>Home</kbd> / <kbd>End</kbd> first/last scene &bull; 2D: hover voxels &bull; 3D: drag to orbit, scroll to zoom, double-click to reset
+</div>
+  </main>
 </div>
 
 <script src="demo_models.js"></script>
@@ -1471,7 +1698,55 @@
     loadAndSelectDemoModel(initialId);
   }
 
+  function initSettingsSidebar() {
+    const shell = document.getElementById('appShell');
+    const btnToggle = document.getElementById('btnToggleSettings');
+    const tabs = Array.from(document.querySelectorAll('[data-settings-tab]'));
+    const panes = Array.from(document.querySelectorAll('[data-settings-pane]'));
+    if (!shell || !tabs.length) return;
+
+    const activateTab = (key, persist) => {
+      const target = tabs.some(t => t.dataset.settingsTab === key) ? key : 'scene';
+      tabs.forEach(t => {
+        const on = t.dataset.settingsTab === target;
+        t.classList.toggle('active', on);
+        t.setAttribute('aria-selected', String(on));
+      });
+      panes.forEach(p => {
+        p.classList.toggle('active', p.dataset.settingsPane === target);
+      });
+      if (persist) {
+        try { localStorage.setItem('mod3d_settings_tab', target); } catch (_) {}
+      }
+    };
+
+    tabs.forEach(t => {
+      t.addEventListener('click', () => activateTab(t.dataset.settingsTab, true));
+    });
+    let savedTab = 'scene';
+    try { savedTab = localStorage.getItem('mod3d_settings_tab') || 'scene'; } catch (_) {}
+    activateTab(savedTab, false);
+
+    const setCollapsed = (col, persist) => {
+      shell.classList.toggle('sidebar-collapsed', col);
+      if (btnToggle) {
+        btnToggle.innerHTML = col ? '&raquo;' : '&laquo;';
+        btnToggle.title = col ? 'Expand settings pane' : 'Collapse settings pane';
+      }
+      if (persist) {
+        try { localStorage.setItem('mod3d_settings_collapsed', col ? '1' : '0'); } catch (_) {}
+      }
+    };
+    let savedCol = false;
+    try { savedCol = localStorage.getItem('mod3d_settings_collapsed') === '1'; } catch (_) {}
+    setCollapsed(savedCol, false);
+    if (btnToggle) {
+      btnToggle.addEventListener('click', () => setCollapsed(!shell.classList.contains('sidebar-collapsed'), true));
+    }
+  }
+
   function init() {
+    initSettingsSidebar();
     setupControls();
     drawColorbar();
     if (IS_DEMO_MODE && Array.isArray(window.DEMO_MODELS) && window.DEMO_MODELS.length) {
