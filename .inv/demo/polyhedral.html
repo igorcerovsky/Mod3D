@@ -868,14 +868,6 @@
         <input type="radio" name="renderMode" value="2d3d" id="radRender2D3D" style="cursor:pointer;"> 2D+3D
       </label>
     </div>
-    <div id="slice2dSourceGroup" style="display:none;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="2D image source: per-epoch fixed 2D cross-section vs arbitrary profile sliced from 3D checkpoint">
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblSlice2dFixed" title="Per-epoch fixed 2D X-Z cross-section (saved for every epoch)">
-        <input type="radio" name="slice2dSource" value="fixed" id="radSlice2dFixed" checked style="cursor:pointer;"> Fixed 2D
-      </label>
-      <label style="cursor:pointer;padding:2px 7px;border-radius:4px;" id="lblSlice2d3D" title="Arbitrary E-W / S-N profile sliced from the latest 3D checkpoint at or before the selected epoch">
-        <input type="radio" name="slice2dSource" value="3d" id="radSlice2d3D" style="cursor:pointer;"> 3D Profile
-      </label>
-    </div>
     <div style="display:flex;align-items:center;background:var(--surface-inset);border:1px solid var(--border);border-radius:6px;padding:2px 4px;gap:2px;" title="Palette mode for 2D cross-sections and 3D volumes">
       <button type="button" class="layout-btn active" id="btnTopColormapPhysics" title="Continuous coolwarm relative density contrast (&plusmn;&Delta;&rho;)">Physics</button>
       <button type="button" class="layout-btn" id="btnTopColormapLitho" title="Discrete geological rock &amp; cavity classes">Lithology</button>
@@ -1145,7 +1137,7 @@
   const cam3d = { yaw: -0.62, pitch: -0.22, dist: 4.0 };
   const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', predVolMode: 'pred', fieldMode: 'inv', epMode: IS_DEMO_MODE ? 'best' : 'match' };
   const vol3dDiffRangeCache = new Map();
-  let slice2dSource = IS_DEMO_MODE ? '3d' : 'fixed';
+  let slice2dSource = '3d';
   const vol3dCache = new Map();
   const terr3dCache = new Map();
   const terrDepthCache = new Map();
@@ -1632,19 +1624,12 @@
     }
     applyRenderModeFn = setRenderMode;
 
-    function setSlice2dSource(src) {
-      slice2dSource = IS_DEMO_MODE ? '3d' : (src === '3d' ? '3d' : 'fixed');
-      if (!IS_DEMO_MODE) {
-        try { localStorage.setItem('mod3d_dashboard_2d_source', slice2dSource); } catch (_) {}
-      }
-      for (const [m, rad, lbl] of [['fixed', radSlice2dFixed, lblSlice2dFixed], ['3d', radSlice2d3D, lblSlice2d3D]]) {
-        const active = slice2dSource === m;
-        if (rad) rad.checked = active;
-        if (lbl) lbl.classList.toggle('seg-active', active);
-      }
+    function setSlice2dSource(_src) {
+      // Fixed 2D toggle removed: always use arbitrary 3D profile slicing (falls back automatically if no 3D sidecars exist)
+      slice2dSource = '3d';
       syncSlice2dToolbar();
       if (overviewGrid && overviewGrid.dataset) overviewGrid.dataset.rangeKey = '';
-      if (slice2dSource === '3d' && !IS_DEMO_MODE) ensureVol3dForCurrentEpoch();
+      if (!IS_DEMO_MODE) ensureVol3dForCurrentEpoch();
       if (renderMode === '2d') {
         updateMetaDisplay();
         renderCurrentVoxelData();
@@ -1655,15 +1640,6 @@
     if (radRender2D) radRender2D.addEventListener('change', () => setRenderMode('2d'));
     if (radRender3D) radRender3D.addEventListener('change', () => setRenderMode('3d'));
     if (radRender2D3D) radRender2D3D.addEventListener('change', () => setRenderMode('2d3d'));
-    if (radSlice2dFixed) radSlice2dFixed.addEventListener('change', () => setSlice2dSource('fixed'));
-    if (radSlice2d3D) radSlice2d3D.addEventListener('change', () => setSlice2dSource('3d'));
-
-    if (!IS_DEMO_MODE) {
-      try {
-        const saved2dSrc = localStorage.getItem('mod3d_dashboard_2d_source');
-        if (saved2dSrc === 'fixed' || saved2dSrc === '3d') slice2dSource = saved2dSrc;
-      } catch (_) {}
-    }
 
     try {
       const rKey = IS_DEMO_MODE ? 'mod3d_demo_p_render_mode' : 'mod3d_dashboard_render_mode';
@@ -2138,7 +2114,12 @@
             : 'Hover over any voxel cell to inspect numerical values');
         profileHoverVal.textContent = "Move mouse over cross-section to inspect coordinates";
         if (renderMode === '2d') renderCurrentVoxelData();
-        else if (renderMode === '2d3d') renderLinked2dProfileCanvases();
+        else if (renderMode === '2d3d') {
+          renderLinked2dProfileCanvases();
+          scheduleVol3dRender();
+        } else if (renderMode === '3d') {
+          scheduleVol3dRender();
+        }
         renderProfileCanvas();
       });
     });
@@ -4047,6 +4028,82 @@ void main() {
     return gl3d;
   }
 
+  function projectWorldToCanvas2D(p, basis, w, h) {
+    const dx = p[0] - basis.camPos[0];
+    const dy = p[1] - basis.camPos[1];
+    const dz = p[2] - basis.camPos[2];
+    const cx = dx * basis.camRight[0] + dy * basis.camRight[1] + dz * basis.camRight[2];
+    const cy = dx * basis.camUp[0] + dy * basis.camUp[1] + dz * basis.camUp[2];
+    const cz = dx * basis.camFwd[0] + dy * basis.camFwd[1] + dz * basis.camFwd[2];
+    if (cz <= 0.05) return null;
+    const tanHalfFov = Math.tan((36.0 * Math.PI / 180.0) * 0.5);
+    const aspect = w / Math.max(1, h);
+    const ndcX = cx / (cz * tanHalfFov * aspect);
+    const ndcY = cy / (cz * tanHalfFov);
+    return [(ndcX * 0.5 + 0.5) * w, (0.5 - ndcY * 0.5) * h];
+  }
+
+  function draw3dCrosshairOverlay(ctx, w, h, basis, nx, ny, nz, iySlice, sliceAxis, pal) {
+    if (!hoverCell || isDragging3d) return;
+    const sAxis = (sliceAxis === 1 || sliceAxis === 'sn') ? 1 : 0;
+    const nHoriz = Math.max(1, sAxis === 1 ? ny : nx);
+    const nSlice = Math.max(1, sAxis === 1 ? nx : ny);
+    const nZ = Math.max(1, nz || 32);
+    const hx = Math.max(0, Math.min(nHoriz - 1, hoverCell.ix || 0));
+    const hs = Math.max(0, Math.min(nSlice - 1, iySlice || 0));
+    const hz = Math.max(0, Math.min(nZ - 1, hoverCell.iz || 0));
+
+    const uHoriz = ((hx + 0.5) / nHoriz) * 2.0 - 1.0;
+    const uSlice = ((hs + 0.5) / nSlice) * 2.0 - 1.0;
+    const xw = sAxis === 1 ? uSlice : uHoriz;
+    const yw = sAxis === 1 ? uHoriz : uSlice;
+    const zw = 0.5 - ((hz + 0.5) / nZ);
+
+    const pt = projectWorldToCanvas2D([xw, yw, zw], basis, w, h);
+    if (!pt) return;
+
+    const segs = [
+      { a: [-1.0, yw, zw], b: [1.0, yw, zw] },
+      { a: [xw, -1.0, zw], b: [xw, 1.0, zw] },
+      { a: [xw, yw, 0.5], b: [xw, yw, -0.5] },
+    ];
+    const strokeMain = isDarkTheme() ? 'rgba(255, 232, 102, 0.92)' : 'rgba(220, 38, 38, 0.88)';
+    const strokeHalo = isDarkTheme() ? 'rgba(15, 23, 42, 0.72)' : 'rgba(255, 255, 255, 0.85)';
+
+    ctx.save();
+    // Subtle dark/light halo behind dashed crosshair so it reads cleanly over any body or field color
+    ctx.setLineDash([4, 3]);
+    ctx.lineCap = 'round';
+    for (const s of segs) {
+      const pa = projectWorldToCanvas2D(s.a, basis, w, h);
+      const pb = projectWorldToCanvas2D(s.b, basis, w, h);
+      if (!pa || !pb) continue;
+      ctx.strokeStyle = strokeHalo;
+      ctx.lineWidth = 3.0;
+      ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
+      ctx.strokeStyle = strokeMain;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    // Surface footprint tick mark
+    const pTop = projectWorldToCanvas2D([xw, yw, 0.5], basis, w, h);
+    if (pTop) {
+      ctx.fillStyle = strokeMain;
+      ctx.strokeStyle = strokeHalo;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(pTop[0], pTop[1], 3.0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    // 3D target intersection ring
+    ctx.strokeStyle = strokeHalo;
+    ctx.lineWidth = 3.2;
+    ctx.beginPath(); ctx.arc(pt[0], pt[1], 5.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = strokeMain;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.arc(pt[0], pt[1], 5.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+  }
+
   function drawAxisTriadOverlay(ctx, w, h, camRight, camUp, pal) {
     const cx = 28, cy = h - 24, len = 15;
     const axes = [
@@ -4724,6 +4781,9 @@ void main() {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(r.canvas, 0, 0, w, h);
     if (showTriad) {
+      if (typeof draw3dCrosshairOverlay === 'function') {
+        draw3dCrosshairOverlay(ctx, w, h, basis, nx, ny, nz, iySlice, sliceAxis, pal);
+      }
       drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
     }
   }
@@ -4800,6 +4860,7 @@ void main() {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(r.canvas, 0, 0, w, h);
     if (showTriad) {
+      draw3dCrosshairOverlay(ctx, w, h, basis, nx, ny, nz, iySlice, sAxis, pal);
       drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
     }
   }
@@ -6050,7 +6111,12 @@ void main() {
     }
 
     if (renderMode === '2d') renderCurrentVoxelData();
-    else if (renderMode === '2d3d') renderLinked2dProfileCanvases(entry);
+    else if (renderMode === '2d3d') {
+      renderLinked2dProfileCanvases(entry);
+      scheduleVol3dRender();
+    } else if (renderMode === '3d') {
+      scheduleVol3dRender();
+    }
     renderProfileCanvas();
   }
 
@@ -6072,6 +6138,10 @@ void main() {
     val_misfit_t4: { dir: '↓', tip: 'Step t=4 final neural amoeba Pohanka gravity misfit (lower is better).' },
     val_misfit_t5: { dir: '↓', tip: 'Step t=5 neural amoeba Pohanka gravity misfit (lower is better).' },
     val_misfit_t6: { dir: '↓', tip: 'Step t=6 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t7: { dir: '↓', tip: 'Step t=7 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t8: { dir: '↓', tip: 'Step t=8 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t9: { dir: '↓', tip: 'Step t=9 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t10: { dir: '↓', tip: 'Step t=10 neural amoeba Pohanka gravity misfit (lower is better).' },
     val_misfit_hard: { dir: '↓', tip: 'Hard-gated export Pohanka misfit (active bodies with p >= 0.5 at full constant density, lower is better).' },
     val_polish_misfit: { dir: '↓', tip: 'Pohanka gravity misfit after optional post-inference analytical Adam polish (lower is better).' },
     data_rel_misfit: { dir: '↓', tip: 'Final step Pohanka surface gravity misfit ||Pred gz - Clean gz|| / ||Clean gz|| (lower is better).' },
@@ -6140,6 +6210,9 @@ void main() {
         { key: 'val_misfit_t4', color: pal.misfitColor, label: 't=4' },
         { key: 'val_misfit_t5', color: '#a855f7', label: 't=5' },
         { key: 'val_misfit_t6', color: '#ec4899', label: 't=6' },
+        { key: 'val_misfit_t8', color: '#f97316', label: 't=8', dash: true },
+        { key: 'val_misfit_t9', color: '#06b6d4', label: 't=9' },
+        { key: 'val_misfit_t10', color: '#22c55e', label: 't=10' },
         { key: 'val_misfit_hard', color: pal.valColor, label: 'Hard-Gated' },
         { key: 'val_polish_misfit', color: '#14b8a6', label: 'Polished', dash: true }
       ]

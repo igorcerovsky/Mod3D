@@ -971,6 +971,9 @@ void main() {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(r.canvas, 0, 0, w, h);
     if (showTriad) {
+      if (typeof draw3dCrosshairOverlay === 'function') {
+        draw3dCrosshairOverlay(ctx, w, h, basis, nx, ny, nz, iySlice, sliceAxis, pal);
+      }
       drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
     }
   }
