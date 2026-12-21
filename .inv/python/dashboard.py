@@ -2615,6 +2615,12 @@ __DATA_SCRIPTS_HTML__
         const hit = hitTestField2d(e);
         if (!hit) return;
         const st = getSampleSlice2dState(currentSampleIndex);
+        // Align both the profile slice index AND the locked crosshair horizontal coordinate to the clicked (X, Y)
+        const alignedHoriz = (st.axis === 'sn') ? hit.iy : hit.ix;
+        const keepIz = hoverCell ? hoverCell.iz : 0;
+        hoverCell = { ix: alignedHoriz, iz: keepIz };
+        crosshairLocked = true;
+        field2dLastRenderKey = '';
         setSampleSlice2dIndex(currentSampleIndex, st.axis === 'sn' ? hit.ix : hit.iy);
       });
     }
