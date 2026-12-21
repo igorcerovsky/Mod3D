@@ -3678,6 +3678,30 @@ uniform int uShowSlice;
 uniform int uSurfaceMode;
 uniform int uColormapMode;
 uniform int uSteps;
+uniform int uHasCross;
+uniform vec3 uCrossPos;
+uniform vec3 uCrossColor;
+
+// Exact ray-to-segment distance for depth-tested 3D crosshair axes inside the volume raymarcher.
+// Returns (tHit, lineAlpha); tHit < 0 if miss.
+vec2 intersectCrossAxis(vec3 ro, vec3 rd, vec3 cPos, vec3 axisDir, float halfMin, float halfMax, float tStart, float tEnd) {
+  vec3 w0 = ro - cPos;
+  float b = dot(rd, axisDir);
+  float denom = 1.0 - b * b;
+  if (denom < 1e-5) return vec2(-1.0, 0.0);
+  float d = dot(rd, w0);
+  float e = dot(axisDir, w0);
+  float t = (b * e - d) / denom;
+  float s = (e - b * d) / denom;
+  if (t < tStart || t > tEnd || s < halfMin || s > halfMax) return vec2(-1.0, 0.0);
+  vec3 pRay = ro + rd * t;
+  vec3 pAx = cPos + axisDir * s;
+  float dist = length(pRay - pAx);
+  float halfW = max(0.0055, 0.0038 * t);
+  if (dist > halfW) return vec2(-1.0, 0.0);
+  float aa = 1.0 - smoothstep(halfW * 0.35, halfW, dist);
+  return vec2(t, aa * 0.92);
+}
 
 vec3 worldToTex(vec3 p) {
   return vec3(p.x * 0.5 + 0.5, p.y * 0.5 + 0.5, 0.5 - p.z);
@@ -3958,9 +3982,41 @@ void main() {
   float mipPhys = 0.0;
   float tMip = -1.0;
 
+  float tCross = -1.0;
+  float crossAlpha = 0.0;
+  if (uHasCross == 1) {
+    // 1. Central 3D intersection marker sphere at uCrossPos
+    vec3 oc = uCrossPos - ro;
+    float tc = dot(oc, rd);
+    if (tc > tStart && tc < tEnd) {
+      float d2 = max(0.0, dot(oc, oc) - tc * tc);
+      float rDot = max(0.018, 0.0095 * tc);
+      if (d2 < rDot * rDot) {
+        tCross = tc;
+        crossAlpha = (1.0 - smoothstep(rDot * 0.45, rDot, sqrt(d2))) * 0.98;
+      }
+    }
+    // 2. Three orthogonal 3D crosshair rays spanning the domain box through uCrossPos
+    vec2 hx = intersectCrossAxis(ro, rd, uCrossPos, vec3(1.0, 0.0, 0.0), -1.0 - uCrossPos.x, 1.0 - uCrossPos.x, tStart, tEnd);
+    vec2 hy = intersectCrossAxis(ro, rd, uCrossPos, vec3(0.0, 1.0, 0.0), -1.0 - uCrossPos.y, 1.0 - uCrossPos.y, tStart, tEnd);
+    vec2 hz = intersectCrossAxis(ro, rd, uCrossPos, vec3(0.0, 0.0, 1.0), -0.5 - uCrossPos.z, 0.5 - uCrossPos.z, tStart, tEnd);
+    if (hx.x >= 0.0 && (tCross < 0.0 || hx.x < tCross)) { tCross = hx.x; crossAlpha = max(crossAlpha, hx.y); }
+    if (hy.x >= 0.0 && (tCross < 0.0 || hy.x < tCross)) { tCross = hy.x; crossAlpha = max(crossAlpha, hy.y); }
+    if (hz.x >= 0.0 && (tCross < 0.0 || hz.x < tCross)) { tCross = hz.x; crossAlpha = max(crossAlpha, hz.y); }
+  }
+  bool crossDrawn = false;
+
   for (int i = 0; i < 160; ++i) {
     if (i >= nSteps) break;
     float t = tStart + (float(i) + jitter) * dt;
+
+    if (uIsMip == 0 && !crossDrawn && tCross >= 0.0 && t >= tCross) {
+      // Exact volumetric depth occlusion: attenuated naturally by voxels IN FRONT of tCross!
+      float aC = crossAlpha * (1.0 - accumAlpha);
+      accumCol += uCrossColor * aC;
+      accumAlpha += aC;
+      crossDrawn = true;
+    }
 
     if (uIsMip == 0 && !sliceDrawn && tSlice >= 0.0 && t >= tSlice) {
       float aS = sliceEdgeAlpha * (1.0 - accumAlpha);
@@ -4121,10 +4177,28 @@ void main() {
     if (lay0.a > 0.0) { float w0 = lay0.a * (1.0 - accumAlpha); accumCol += lay0.rgb * w0; accumAlpha += w0; }
     if (lay1.a > 0.0) { float w1 = lay1.a * (1.0 - accumAlpha); accumCol += lay1.rgb * w1; accumAlpha += w1; }
     if (lay2.a > 0.0) { float w2 = lay2.a * (1.0 - accumAlpha); accumCol += lay2.rgb * w2; accumAlpha += w2; }
-  } else if (!sliceDrawn && tSlice >= 0.0) {
-    float aS = sliceEdgeAlpha * (1.0 - accumAlpha);
-    accumCol += uAccentColor * aS;
-    accumAlpha += aS;
+    // Subtle x-ray hint if crosshair is behind MIP peak, crisp if in front
+    if (tCross >= 0.0 && crossAlpha > 0.0) {
+      float mipFront = (t0 < tCross && lay0.a > 0.0) ? lay0.a : 0.0;
+      float wC = crossAlpha * mix(0.95, 0.24, mipFront) * (1.0 - accumAlpha * 0.5);
+      accumCol = mix(accumCol, uCrossColor, clamp(wC, 0.0, 0.95));
+      accumAlpha = max(accumAlpha, wC);
+    }
+  } else {
+    if (!sliceDrawn && tSlice >= 0.0) {
+      float aS = sliceEdgeAlpha * (1.0 - accumAlpha);
+      accumCol += uAccentColor * aS;
+      accumAlpha += aS;
+    }
+    if (!crossDrawn && tCross >= 0.0) {
+      float aC = crossAlpha * (1.0 - accumAlpha);
+      accumCol += uCrossColor * aC;
+      accumAlpha += aC;
+    }
+  }
+  // Very faint x-ray cue only when crosshair is occluded inside dense voxels (never pops on top!)
+  if (uIsMip == 0 && tCross >= 0.0 && crossAlpha > 0.0 && accumAlpha > 0.72) {
+    accumCol = mix(accumCol, uCrossColor, crossAlpha * 0.16);
   }
 
   vec3 finalRgb = accumCol + bgBase * max(0.0, 1.0 - accumAlpha);
@@ -4208,7 +4282,8 @@ void main() {
       'uVol', 'uVolRef', 'uTerrain', 'uField', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
       'uTanHalfFov', 'uAspect', 'uBgColor', 'uBoxColor', 'uAccentColor', 'uTerrRange',
       'uTexelStep', 'uVmaxA', 'uVmaxB', 'uVmaxDisplay', 'uThresh', 'uOpacity',
-      'uSliceY', 'uSliceAxis', 'uIsDiff', 'uIsMip', 'uShowTerrain', 'uShowSlice', 'uSurfaceMode', 'uColormapMode', 'uSteps'
+      'uSliceY', 'uSliceAxis', 'uIsDiff', 'uIsMip', 'uShowTerrain', 'uShowSlice', 'uSurfaceMode', 'uColormapMode', 'uSteps',
+      'uHasCross', 'uCrossPos', 'uCrossColor'
     ].forEach(name => { locs[name] = gl.getUniformLocation(prog, name); });
 
     gl3d = {
@@ -4460,6 +4535,24 @@ void main() {
     gl.uniform1i(L.uSurfaceMode, surfaceMode);
     gl.uniform1i(L.uColormapMode, colormapMode === 'lithology' ? 1 : 0);
     gl.uniform1i(L.uSteps, steps || 112);
+    const hasCross = Boolean(showTriad && hoverCell && !isDragging3d);
+    gl.uniform1i(L.uHasCross, hasCross ? 1 : 0);
+    if (hasCross) {
+      const nH = Math.max(1, sAxis === 1 ? ny : nx);
+      const nS = Math.max(1, sAxis === 1 ? nx : ny);
+      const nZ = Math.max(1, nz || 32);
+      const uH = ((Math.max(0, Math.min(nH - 1, hoverCell.ix || 0)) + 0.5) / nH) * 2.0 - 1.0;
+      const uS = ((Math.max(0, Math.min(nS - 1, iySlice || 0)) + 0.5) / nS) * 2.0 - 1.0;
+      const xW = sAxis === 1 ? uS : uH;
+      const yW = sAxis === 1 ? uH : uS;
+      const zW = 0.5 - ((Math.max(0, Math.min(nZ - 1, hoverCell.iz || 0)) + 0.5) / nZ);
+      gl.uniform3f(L.uCrossPos, xW, yW, zW);
+      if (isDarkTheme()) gl.uniform3f(L.uCrossColor, 1.0, 0.91, 0.40);
+      else gl.uniform3f(L.uCrossColor, 0.86, 0.15, 0.15);
+    } else {
+      gl.uniform3f(L.uCrossPos, 0.0, 0.0, 0.0);
+      gl.uniform3f(L.uCrossColor, 1.0, 0.91, 0.40);
+    }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -4467,7 +4560,6 @@ void main() {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(r.canvas, 0, 0, w, h);
     if (showTriad) {
-      draw3dCrosshairOverlay(ctx, w, h, basis, nx, ny, nz, iySlice, sAxis, pal);
       drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
     }
   }

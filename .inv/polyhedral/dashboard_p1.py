@@ -937,6 +937,39 @@ void main() {
         }
       }
 
+      // 4b. Hardware depth-tested 3D Crosshair (true per-pixel occlusion inside/behind solid polyhedra!)
+      if (showTriad && hoverCell && !isDragging3d) {
+        const sAxisC = (sliceAxis === 1 || sliceAxis === 'sn') ? 1 : 0;
+        const nHC = Math.max(1, sAxisC === 1 ? ny : nx);
+        const nSC = Math.max(1, sAxisC === 1 ? nx : ny);
+        const nZC = Math.max(1, nz || 32);
+        const uHC = ((Math.max(0, Math.min(nHC - 1, hoverCell.ix || 0)) + 0.5) / nHC) * 2.0 - 1.0;
+        const uSC = ((Math.max(0, Math.min(nSC - 1, iySlice || 0)) + 0.5) / nSC) * 2.0 - 1.0;
+        const xW = sAxisC === 1 ? uSC : uHC;
+        const yW = sAxisC === 1 ? uHC : uSC;
+        const zW = 0.5 - ((Math.max(0, Math.min(nZC - 1, hoverCell.iz || 0)) + 0.5) / nZC);
+        const tick = 0.045;
+        const crossLines = new Float32Array([
+          // Full domain orthogonal axes through (xW, yW, zW)
+          -1.0, yW, zW,  1.0, yW, zW,
+          xW, -1.0, zW,  xW,  1.0, zW,
+          xW, yW,  0.5,  xW, yW, -0.5,
+          // Small 3D diamond jack at the exact intersection point
+          xW - tick, yW, zW,  xW, yW + tick, zW,   xW, yW + tick, zW,  xW + tick, yW, zW,
+          xW + tick, yW, zW,  xW, yW - tick, zW,   xW, yW - tick, zW,  xW - tick, yW, zW,
+          xW - tick, yW, zW,  xW, yW, zW + tick,   xW, yW, zW + tick,  xW + tick, yW, zW,
+          xW + tick, yW, zW,  xW, yW, zW - tick,   xW, yW, zW - tick,  xW - tick, yW, zW,
+        ]);
+        const cRgb = dark ? [1.0, 0.91, 0.40] : [0.86, 0.15, 0.15];
+        gl.depthMask(false);
+        // Pass 1: portion OCCLUDED inside/behind solid bodies (softly dimmed x-ray hint)
+        gl.depthFunc(gl.GREATER);
+        drawLines(crossLines, 22, [cRgb[0], cRgb[1], cRgb[2], 0.22]);
+        // Pass 2: portion IN FRONT of solid bodies (crisp full brightness)
+        gl.depthFunc(gl.LEQUAL);
+        drawLines(crossLines, 22, [cRgb[0], cRgb[1], cRgb[2], 0.95]);
+      }
+
       // 5. Smooth hardware-rasterized 3D terrain relief / draped Bouguer gravity surface
       if (vol3dOpts.showTerrain && terrData) {
         const fieldBytes = fieldSurf ? (fieldSurf.bytes || fieldSurf) : null;
@@ -971,9 +1004,6 @@ void main() {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(r.canvas, 0, 0, w, h);
     if (showTriad) {
-      if (typeof draw3dCrosshairOverlay === 'function') {
-        draw3dCrosshairOverlay(ctx, w, h, basis, nx, ny, nz, iySlice, sliceAxis, pal);
-      }
       drawAxisTriadOverlay(ctx, w, h, basis.camRight, basis.camUp, pal);
     }
   }
