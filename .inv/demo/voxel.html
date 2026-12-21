@@ -4601,7 +4601,7 @@ void main() {
     gl.uniform1i(L.uSurfaceMode, surfaceMode);
     gl.uniform1i(L.uColormapMode, colormapMode === 'lithology' ? 1 : 0);
     gl.uniform1i(L.uSteps, steps || 112);
-    const hasCross = Boolean(showTriad && hoverCell && !isDragging3d);
+    const hasCross = Boolean(showTriad && hoverCell);
     gl.uniform1i(L.uHasCross, hasCross ? 1 : 0);
     if (hasCross) {
       const nH = Math.max(1, sAxis === 1 ? ny : nx);

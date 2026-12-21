@@ -958,7 +958,7 @@ void main() {
       }
 
       // 4b. Hardware depth-tested 3D Crosshair (true per-pixel occlusion inside/behind solid polyhedra!)
-      if (showTriad && hoverCell && !isDragging3d) {
+      if (showTriad && hoverCell) {
         const sAxisC = (sliceAxis === 1 || sliceAxis === 'sn') ? 1 : 0;
         const nHC = Math.max(1, sAxisC === 1 ? ny : nx);
         const nSC = Math.max(1, sAxisC === 1 ? nx : ny);
