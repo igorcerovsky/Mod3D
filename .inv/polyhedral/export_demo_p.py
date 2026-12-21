@@ -66,6 +66,7 @@ from polyhedral.dashboard_p1 import (
 from polyhedral.dataset_p1 import PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.losses_p1 import hungarian_match_amoebas
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
+from polyhedral.model_p2 import PolyhedralAmoebaNetV2
 from polyhedral.train_p1 import _compute_voxel_iou
 
 
@@ -667,7 +668,10 @@ def evaluate_p1_checkpoint_to_bundle(
     clutter_prob = float(dk.get("clutter_prob", 0.0))
     prior_dropout = float(dk.get("prior_dropout", 0.35))
 
-    model = PolyhedralAmoebaNet(cfg=cfg, **mk).to(dev).eval()
+    if ckpt.get("arch") == "p2":
+        model = PolyhedralAmoebaNetV2(cfg=cfg, **mk).to(dev).eval()
+    else:
+        model = PolyhedralAmoebaNet(cfg=cfg, **mk).to(dev).eval()
     model.load_state_dict(ckpt.get("ema_state", ckpt["model_state"]))
     del ckpt
 

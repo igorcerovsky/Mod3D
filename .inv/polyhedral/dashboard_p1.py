@@ -50,6 +50,7 @@ from polyhedral.amoeba import (
 )
 from polyhedral.dataset_p1 import SCENE_TYPE_LABELS, PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
+from polyhedral.model_p2 import PolyhedralAmoebaNetV2
 
 NX, NY, NZ = 64, 64, 32
 CELL_M = 50.0
@@ -2004,7 +2005,10 @@ def _eval_ckpt_for_dashboard(
     """Load a checkpoint on CPU and run forward + optional polish on ``vis_syn``."""
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     mk = dict(ckpt.get("model_kwargs", {}))
-    model = PolyhedralAmoebaNet(cfg=cfg, **mk).eval()
+    if ckpt.get("arch") == "p2":
+        model = PolyhedralAmoebaNetV2(cfg=cfg, **mk).eval()
+    else:
+        model = PolyhedralAmoebaNet(cfg=cfg, **mk).eval()
     model.load_state_dict(ckpt.get("ema_state", ckpt["model_state"]))
     with torch.no_grad():
         out = model(vis_syn["obs_gz"], vis_syn["terrain"], vis_syn["stations"], prior_vec=vis_syn["prior_vec"])

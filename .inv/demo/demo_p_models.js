@@ -1,17 +1,17 @@
 window.DEMO_P_MODELS = [
   {
     "id": "p1_hard",
-    "label": "p1 Hard (7 Structural Regimes + Clutter)",
+    "label": "p1 Hard + SliceAttn (7 Structural Regimes + Clutter)",
     "file": "demo_p1_hard.js",
-    "best_epoch": 47,
+    "best_epoch": 269,
     "n_samples": 32,
     "metrics": {
-      "iou_3d": 0.5714,
-      "cnt_acc": 0.7188,
-      "misfit_hard": 0.1354,
-      "rho_mae": 0.248,
-      "polish_iou": 0.5895,
-      "polish_misfit": 0.0406
+      "iou_3d": 0.6528,
+      "cnt_acc": 0.9375,
+      "misfit_hard": 0.064,
+      "rho_mae": 0.1911,
+      "polish_iou": 0.6687,
+      "polish_misfit": 0.0265
     }
   },
   {
