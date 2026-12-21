@@ -668,7 +668,9 @@ def evaluate_p1_checkpoint_to_bundle(
     clutter_prob = float(dk.get("clutter_prob", 0.0))
     prior_dropout = float(dk.get("prior_dropout", 0.35))
 
-    if ckpt.get("arch") == "p2":
+    is_p2 = ckpt.get("arch") == "p2"
+    p2_eval_steps = int(ckpt.get("eval_max_steps", mk.get("n_evo_steps", 9)))
+    if is_p2:
         model = PolyhedralAmoebaNetV2(cfg=cfg, **mk).to(dev).eval()
     else:
         model = PolyhedralAmoebaNet(cfg=cfg, **mk).to(dev).eval()
@@ -694,7 +696,13 @@ def evaluate_p1_checkpoint_to_bundle(
     pol_list = []
     for raw in loader:
         syn = synthesize_p1_batch(raw, cfg, dev, station_chunk=576)
-        out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
+        if is_p2:
+            out = model(
+                syn["obs_gz"], syn["terrain"], syn["stations"],
+                prior_vec=syn["prior_vec"], n_evo_steps=p2_eval_steps, adaptive_stop=True,
+            )
+        else:
+            out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
         syn_list.append(syn)
         out_list.append(out)
         if polish_steps > 0:

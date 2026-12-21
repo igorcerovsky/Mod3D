@@ -1,21 +1,24 @@
-"""Phase-2 (`p2`) Residual-Driven Spawning Polyhedral Neural Amoeba Network.
+"""Phase-2 (`p2`) Long-Wavelength Equilibrium & Residual-Spawning Polyhedral Neural Amoeba.
 
-Upgrades ``p1`` with three targeted physical improvements while keeping the exact same
-25-body-eval Pohanka compute budget per scene:
-
+Combines four geophysical innovations at minimal compute overhead:
   1. **Full-Resolution 24x24 Salience Map** (133 m spacing, ``nms_radius_m = 280 m``) so
-     closely spaced ``TightCluster`` and ``FaultSplit`` lobes separate cleanly at ``t = 0``.
+     closely spaced ``TightCluster`` and ``FaultSplit`` anomalies separate at ``t = 0``.
   2. **Staged Residual-Driven Spawning (``ResidualSpawnHead``)**: starts with ``k_init = 3``
-     primary seeds at ``t = 0``, evolves them at ``t = 1``, then spawns new slots from the
-     **live analytical Pohanka residual** ``r^(t) = obs_gz - gz_pred^(t)`` before ``t = 2``
-     (``3 -> 4``) and ``t = 3`` (``4 -> 5``), with **no XY exclusion against active bodies**.
-     Once a host/dominant body is subtracted, ``NestedHalo`` cores, ``VertStack`` layers,
-     ``SaltComplex`` caprocks, and masked ``Contact``/``FaultSplit`` blocks appear as crisp
-     residual peaks with exact density polarity.
-  3. **Per-Slot Age Trust-Region + Cross-Body Slice-Level Attention**: newly spawned slots
-     use their own age ``t - t_born`` for bold initial growth while mature bodies make fine
-     damped refinements, and ``CrossBodySliceAttention`` is enabled by default across all
-     active ``k_alive * S`` depth slices.
+     primary seeds at ``t = 0``, evolves them at ``t = 1``, and spawns additional slots from
+     the **long-wavelength analytical Pohanka residual** before ``t = 2`` (``3 -> 4``) and
+     ``t = 3`` (``4 -> 5``) with **no XY exclusion against active bodies** (enabling
+     concentric ``NestedHalo`` cores, ``VertStack`` layers, and ``SaltComplex`` caprocks).
+  3. **Long-Wavelength / Short-Wavelength Residual Split & Morozov Equilibrium Gate**:
+     decomposes the live residual via a separable Gaussian low-pass filter into smooth
+     geological signal residual ``res_lw`` and high-frequency station noise ``sigma_noise``.
+     Perimeter grow/shrink forces probe ``res_lw`` (immune to station noise jitter), and
+     update step sizes are gated by how far ``rms(res_lw)`` sits above ``sigma_noise`` so
+     amoebas naturally lock into a fixed-point equilibrium once long-wavelength error
+     reaches the noise floor.
+  4. **Continuous Step-Invariant Age Conditioning + Adaptive Stopping**: replaces discrete
+     step embeddings with a smooth bounded ``age_mlp`` valid for arbitrary rollout horizons
+     ``t = 1..20+``, supporting variable-depth equilibrium training (``T in [5..9]``) and
+     per-scene Morozov discrepancy stopping at inference (``max_evo_steps = 10..16``).
 """
 
 from __future__ import annotations
@@ -48,8 +51,52 @@ from .model_p1 import (
 )
 
 
+def _gaussian_1d_weights(sigma: float, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, int]:
+    radius = max(1, int(math.ceil(2.5 * float(sigma))))
+    xs = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
+    w = torch.exp(-0.5 * (xs / max(1e-4, float(sigma))) ** 2)
+    w = w / w.sum()
+    return w, radius
+
+
+def gaussian_blur_2d(x_bchw: torch.Tensor, sigma: float = 1.35) -> torch.Tensor:
+    """Boundary-safe separable 2D Gaussian low-pass filter extracting long-wavelength field signal."""
+    b, c, h, w = x_bchw.shape
+    w1d, rad = _gaussian_1d_weights(sigma, x_bchw.device, x_bchw.dtype)
+    kh = w1d.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    kw = w1d.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+    xh = F.conv2d(F.pad(x_bchw, (0, 0, rad, rad), mode="replicate"), kh, groups=c)
+    xw = F.conv2d(F.pad(xh, (rad, rad, 0, 0), mode="replicate"), kw, groups=c)
+    return xw
+
+
+def estimate_noise_floor_norm(gn_b1hw: torch.Tensor, obs_rms_over_scale: torch.Tensor) -> torch.Tensor:
+    """Estimate per-scene short-wavelength station noise floor (in ``scale_s``-normalized units).
+
+    Uses an exact impulse-energy-corrected high-pass filter ``gn - G_{0.95}(gn)`` so white
+    noise standard deviation is recovered unbiasedly, floored at ``0.4%`` of ``obs_rms`` on
+    clean synthetic scenes.
+    """
+    w1d, _ = _gaussian_1d_weights(0.95, gn_b1hw.device, gn_b1hw.dtype)
+    w0 = w1d[w1d.numel() // 2]
+    w_sq_sum = (w1d * w1d).sum()
+    c_hp = torch.sqrt((1.0 - 2.0 * (w0 * w0) + w_sq_sum * w_sq_sum).clamp_min(1e-6))
+
+    hp = gn_b1hw - gaussian_blur_2d(gn_b1hw, sigma=0.95)
+    # sqrt(pi / 2) = 1.253314 converts E[|N(0, sigma^2)|] -> sigma
+    sigma_white = 1.253314 * hp.abs().mean(dim=(1, 2, 3)) / c_hp  # (B,)
+
+    # Account for smoothing attenuation when comparing against Gaussian-smoothed LW residual (sigma=1.35)
+    w_lw, _ = _gaussian_1d_weights(1.35, gn_b1hw.device, gn_b1hw.dtype)
+    lw_atten = float((w_lw * w_lw).sum().item())  # 2D white-noise RMS attenuation = sum(w_lw^2)
+    min_floor = 0.004 * obs_rms_over_scale
+    max_floor = 0.18 * obs_rms_over_scale
+    # Blend attenuated white-noise floor + mild margin for correlated geological clutter
+    est = torch.maximum(min_floor, sigma_white * max(0.45, lw_atten * 1.35))
+    return torch.minimum(est, max_floor)
+
+
 def _concat_amoeba_states(a: AmoebaState, b: AmoebaState) -> AmoebaState:
-    """Concatenate two ``AmoebaState`` objects along the slot dimension ``dim=1``."""
     return AmoebaState(
         center_xy_raw=torch.cat([a.center_xy_raw, b.center_xy_raw], dim=1),
         slice_drift_xy=torch.cat([a.slice_drift_xy, b.slice_drift_xy], dim=1),
@@ -58,6 +105,22 @@ def _concat_amoeba_states(a: AmoebaState, b: AmoebaState) -> AmoebaState:
         radial_coeffs=torch.cat([a.radial_coeffs, b.radial_coeffs], dim=1),
         rho_raw=torch.cat([a.rho_raw, b.rho_raw], dim=1),
         exist_logit=torch.cat([a.exist_logit, b.exist_logit], dim=1),
+    )
+
+
+def _where_amoeba_state(mask_b: torch.Tensor, new_s: AmoebaState, old_s: AmoebaState) -> AmoebaState:
+    """Select ``new_s`` where ``mask_b (B,)`` is True and freeze ``old_s`` where False."""
+    m2 = mask_b.view(-1, 1)
+    m3 = mask_b.view(-1, 1, 1)
+    m4 = mask_b.view(-1, 1, 1, 1)
+    return AmoebaState(
+        center_xy_raw=torch.where(m3, new_s.center_xy_raw, old_s.center_xy_raw),
+        slice_drift_xy=torch.where(m4, new_s.slice_drift_xy, old_s.slice_drift_xy),
+        z_top_raw=torch.where(m2, new_s.z_top_raw, old_s.z_top_raw),
+        dz_raw=torch.where(m3, new_s.dz_raw, old_s.dz_raw),
+        radial_coeffs=torch.where(m4, new_s.radial_coeffs, old_s.radial_coeffs),
+        rho_raw=torch.where(m2, new_s.rho_raw, old_s.rho_raw),
+        exist_logit=torch.where(m2, new_s.exist_logit, old_s.exist_logit),
     )
 
 
@@ -100,7 +163,6 @@ class FieldEncoder2DV2(nn.Module):
             nn.GroupNorm(_gn_groups(fpn_ch), fpn_ch),
             nn.SiLU(),
         )
-        # Full-resolution (24x24) anomaly salience head on enc_map (133 m spacing)
         self.salience_head = nn.Sequential(
             nn.Conv2d(fpn_ch, fpn_ch, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(fpn_ch), fpn_ch),
@@ -117,7 +179,8 @@ class FieldEncoder2DV2(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b, _, h, w = gn.shape
         dev, dt = gn.device, gn.dtype
-        dx, dy, gmag = _spatial_grad_2d(gn)
+        gn_lw = gaussian_blur_2d(gn, sigma=1.15)
+        dx, dy, gmag = _spatial_grad_2d(gn_lw)
 
         xs = torch.linspace(-1.0, 1.0, h, device=dev, dtype=dt)
         ys = torch.linspace(-1.0, 1.0, w, device=dev, dtype=dt)
@@ -149,9 +212,8 @@ class FieldEncoder2DV2(nn.Module):
         )
         enc_map = self.fpn_out(fpn)
 
-        # Full-resolution (H x W) physics-guided salience logits
-        sal_grid = 3.0 * gn.abs() + 0.5 * gmag - 1.2 + self.salience_head(enc_map)  # (B, 1, H, W)
-        salience_full = sal_grid.flatten(1)  # (B, H*W)
+        sal_grid = 3.0 * gn_lw.abs() + 0.5 * gmag - 1.2 + self.salience_head(enc_map)
+        salience_full = sal_grid.flatten(1)
 
         sx = torch.linspace(0.0, 1.0, h, device=dev, dtype=dt)
         sy = torch.linspace(0.0, 1.0, w, device=dev, dtype=dt)
@@ -266,7 +328,7 @@ class SeedInitHeadV2(nn.Module):
         n_c = self.cfg.n_radial_coeffs
 
         sel_idx, anchor_xy_01, anchor_sal = self._select_nms_anchors(salience_full, sal_coords_01)
-        enc_flat = enc_map.flatten(2).transpose(1, 2)  # (B, H*W, fpn_ch)
+        enc_flat = enc_map.flatten(2).transpose(1, 2)
         anchor_enc = enc_flat.gather(1, sel_idx.unsqueeze(-1).expand(b, k, enc_map.shape[1]))
         anchor_meta = torch.cat([2.0 * anchor_xy_01 - 1.0, anchor_sal.unsqueeze(-1)], dim=-1)
 
@@ -325,14 +387,7 @@ class SeedInitHeadV2(nn.Module):
 
 
 class ResidualSpawnHead(nn.Module):
-    """Residual-driven seed spawner operating on the live analytical Pohanka residual map.
-
-    Predicts a full-resolution ``H x W`` residual salience map, picks its global peak with
-    **no XY exclusion against active bodies** (enabling concentric ``NestedHalo`` cores,
-    ``VertStack`` layers, and ``SaltComplex`` caprocks), cross-attends to existing active
-    body queries so the new seed knows its host/neighbors, and drops 1 compact amoeba seed
-    whose density is polarity-nudged by ``res_norm(x*, y*)``.
-    """
+    """Long-wavelength residual-driven seed spawner with host query cross-attention."""
 
     def __init__(
         self,
@@ -347,8 +402,9 @@ class ResidualSpawnHead(nn.Module):
         self.cfg = cfg
         self.d_model = int(d_model)
 
+        # Input: [res_lw, res_norm, gn, res_lw_dx, res_lw_dy, tn, enc_map] = 6 + fpn_ch
         self.res_sal_cnn = nn.Sequential(
-            nn.Conv2d(5 + fpn_ch, res_ch, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(6 + fpn_ch, res_ch, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(res_ch), res_ch),
             nn.SiLU(),
             _ResBlock2D(res_ch, res_ch, stride=1),
@@ -359,11 +415,10 @@ class ResidualSpawnHead(nn.Module):
 
         self.spawn_slot_embed = nn.Embedding(max_spawns, d_model)
         self.peak_feat_proj = nn.Sequential(
-            nn.Linear(res_ch + fpn_ch + 4, d_model),  # [res_sal_feat, enc_feat, ax, ay, peak_sal, res_rms]
+            nn.Linear(res_ch + fpn_ch + 5, d_model),  # [rs, enc, ax, ay, peak_sal, lw_rms, lw_excess]
             nn.LayerNorm(d_model),
             nn.SiLU(),
         )
-        # Cross-attend to currently active body queries so the spawned seed sees its host/neighbors
         self.ln_q = nn.LayerNorm(d_model)
         self.ln_kv = nn.LayerNorm(d_model)
         self.host_cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
@@ -383,14 +438,13 @@ class ResidualSpawnHead(nn.Module):
         nn.init.normal_(self.xy_refine[-1].weight, std=0.02)
         nn.init.zeros_(self.xy_refine[-1].bias)
 
-        # Local residual probes at peak: [res_norm, gn, res_gmag, tn, peak_sal, res_rms] = 6
-        in_d = d_model + 6
+        # Probes at peak: [res_lw, res_norm, gn, res_lw_gmag, tn, peak_sal, lw_excess] = 7
+        in_d = d_model + 7
         self.head_z_top = nn.Sequential(nn.Linear(in_d, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 1))
         self.head_dz = nn.Sequential(nn.Linear(in_d, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 1))
         self.head_r0 = nn.Sequential(nn.Linear(in_d, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 1))
         self.head_rho = nn.Sequential(nn.Linear(in_d, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 1))
         self.head_exist = nn.Sequential(nn.Linear(in_d, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 1))
-        # Initialize spawn existence slightly conservative so clutter doesn't trigger phantom spawns early
         nn.init.constant_(self.head_exist[-1].bias, -0.5)
 
         s_u = torch.linspace(-1.0, 1.0, cfg.n_slices, dtype=torch.float32)
@@ -408,6 +462,8 @@ class ResidualSpawnHead(nn.Module):
         gn: torch.Tensor,
         tn: torch.Tensor,
         scale_s: torch.Tensor,
+        noise_floor_norm: torch.Tensor,
+        obs_rms_over_scale: torch.Tensor,
         enc_map: torch.Tensor,
         sal_coords_01: torch.Tensor,
         q_active: torch.Tensor,
@@ -422,23 +478,26 @@ class ResidualSpawnHead(nn.Module):
         if detach_feedback:
             gz_map = gz_map.detach()
         res_norm = ((obs_gz - gz_map) / scale_s).clamp(-4.0, 4.0)
-        res_dx, res_dy, res_gmag = _spatial_grad_2d(res_norm)
-        res_rms = torch.sqrt(res_norm.pow(2).mean(dim=(1, 2, 3)) + 1e-12)  # (B,)
+        res_lw = gaussian_blur_2d(res_norm, sigma=1.35)
+        res_dx, res_dy, res_gmag = _spatial_grad_2d(res_lw)
 
-        rs_feat = self.res_sal_cnn(torch.cat([res_norm, gn, res_dx, res_dy, tn, enc_map], dim=1))
-        res_sal_grid = 3.0 * res_norm.abs() + 0.5 * res_gmag - 1.2 + self.res_sal_out(rs_feat)  # (B, 1, H, W)
-        res_sal_flat = res_sal_grid.flatten(1)  # (B, H*W)
+        lw_rms = torch.sqrt(res_lw.pow(2).mean(dim=(1, 2, 3)) + 1e-12)  # (B,)
+        lw_excess_rel = ((lw_rms - 0.85 * noise_floor_norm) / obs_rms_over_scale.clamp_min(0.05)).clamp_min(0.0)
 
-        # Global peak selection (mild border margin only; NO XY suppression against active bodies)
+        rs_feat = self.res_sal_cnn(torch.cat([res_lw, res_norm, gn, res_dx, res_dy, tn, enc_map], dim=1))
+        # Physics salience anchored on LONG-WAVELENGTH residual (ignores single-station white noise spikes)
+        res_sal_grid = 3.2 * res_lw.abs() + 0.5 * res_gmag - 1.2 + self.res_sal_out(rs_feat)
+        res_sal_flat = res_sal_grid.flatten(1)
+
         work = res_sal_flat.detach().clone()
         border_mask = (
             (sal_coords_01[..., 0] < 0.06) | (sal_coords_01[..., 0] > 0.94)
             | (sal_coords_01[..., 1] < 0.06) | (sal_coords_01[..., 1] > 0.94)
         )
         work = work - 0.15 * border_mask.to(work.dtype)
-        peak_idx = work.argmax(dim=-1)  # (B,)
-        peak_sal = res_sal_flat.gather(1, peak_idx.unsqueeze(1))  # (B, 1)
-        peak_xy_01 = sal_coords_01.gather(1, peak_idx.view(b, 1, 1).expand(b, 1, 2))  # (B, 1, 2)
+        peak_idx = work.argmax(dim=-1)
+        peak_sal = res_sal_flat.gather(1, peak_idx.unsqueeze(1))
+        peak_xy_01 = sal_coords_01.gather(1, peak_idx.view(b, 1, 1).expand(b, 1, 2))
 
         rs_flat = rs_feat.flatten(2).transpose(1, 2)
         enc_flat = enc_map.flatten(2).transpose(1, 2)
@@ -447,19 +506,20 @@ class ResidualSpawnHead(nn.Module):
         pk_meta = torch.cat([
             2.0 * peak_xy_01 - 1.0,
             peak_sal.unsqueeze(-1),
-            res_rms.view(b, 1, 1),
-        ], dim=-1)  # (B, 1, 4)
+            lw_rms.view(b, 1, 1),
+            lw_excess_rel.view(b, 1, 1),
+        ], dim=-1)
 
         sp_i = min(int(spawn_idx), self.spawn_slot_embed.num_embeddings - 1)
         q_sp = (
             self.peak_feat_proj(torch.cat([pk_rs, pk_enc, pk_meta], dim=-1))
             + self.spawn_slot_embed.weight[sp_i].view(1, 1, self.d_model)
             + cond.unsqueeze(1)
-        )  # (B, 1, D)
+        )
         kv = self.ln_kv(q_active)
         q_sp = q_sp + self.host_cross_attn(self.ln_q(q_sp), kv, kv, need_weights=False)[0]
         q_sp = q_sp + self.ffn(self.ln_ff(q_sp))
-        q_sp = self.ln_out(q_sp)  # (B, 1, D)
+        q_sp = self.ln_out(q_sp)
 
         u_xy = ((peak_xy_01 - 0.04) / 0.92).clamp(0.03, 0.97)
         center_xy_raw = (_safe_logit(u_xy) + 0.35 * torch.tanh(self.xy_refine(q_sp))).clamp(-5.0, 5.0)
@@ -468,10 +528,10 @@ class ResidualSpawnHead(nn.Module):
         seed_xy_m = torch.stack([
             (0.04 + 0.92 * c_sig[..., 0]) * self.cfg.domain_x_m,
             (0.04 + 0.92 * c_sig[..., 1]) * self.cfg.domain_y_m,
-        ], dim=-1)  # (B, 1, 2)
-        probe_stack = torch.cat([res_norm, gn, res_gmag, tn], dim=1)
-        local_f = sample_map_at_xy(probe_stack, seed_xy_m.detach(), self.cfg.domain_x_m, self.cfg.domain_y_m)  # (B, 1, 4)
-        q_loc = torch.cat([q_sp, local_f, peak_sal.unsqueeze(-1), res_rms.view(b, 1, 1)], dim=-1)  # (B, 1, D + 6)
+        ], dim=-1)
+        probe_stack = torch.cat([res_lw, res_norm, gn, res_gmag, tn], dim=1)
+        local_f = sample_map_at_xy(probe_stack, seed_xy_m.detach(), self.cfg.domain_x_m, self.cfg.domain_y_m)
+        q_loc = torch.cat([q_sp, local_f, peak_sal.unsqueeze(-1), lw_excess_rel.view(b, 1, 1)], dim=-1)
 
         z_top_raw = -1.3 + 1.5 * torch.tanh(self.head_z_top(q_loc).squeeze(-1))
         dz_scalar = -2.0 + 1.0 * torch.tanh(self.head_dz(q_loc).squeeze(-1))
@@ -482,11 +542,11 @@ class ResidualSpawnHead(nn.Module):
         radial_coeffs[:, :, :, 0] = a0_base.unsqueeze(-1) + self.seed_taper.view(1, 1, s_n)
         slice_drift_xy = q_sp.new_zeros((b, 1, s_n, 2))
 
-        # Residual-polarity density nudge: positive residual -> dense body, negative -> cavity/salt
+        # Polarity nudge driven by smooth LONG-WAVELENGTH residual at peak
         rho_raw = (
             self.rho_zero_raw
             + 1.6 * torch.tanh(self.head_rho(q_loc).squeeze(-1))
-            + 0.85 * local_f[..., 0]
+            + 0.90 * local_f[..., 0]
         ).clamp(-3.5, 3.5)
         exist_logit = (
             self.head_exist(q_loc).squeeze(-1)
@@ -506,7 +566,7 @@ class ResidualSpawnHead(nn.Module):
 
 
 class AmoebaEvolutionBlockV2(nn.Module):
-    """Per-slot-age closed-loop grow/shrink block with CrossBodySliceAttention."""
+    """Step-invariant Morozov-equilibrium grow/shrink block with CrossBodySliceAttention."""
 
     def __init__(
         self,
@@ -515,16 +575,15 @@ class AmoebaEvolutionBlockV2(nn.Module):
         enc_ch: int = 48,
         res_ch: int = 48,
         n_heads: int = 4,
-        max_steps: int = 12,
     ):
         super().__init__()
         self.cfg = cfg
         self.d_model = int(d_model)
         self.res_ch = int(res_ch)
-        self.max_steps = int(max_steps)
 
+        # 6 input channels: [res_lw, res_norm, gn, res_lw_dx, res_lw_dy, tn]
         self.res_cnn = nn.Sequential(
-            nn.Conv2d(5, res_ch, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(6, res_ch, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(res_ch), res_ch),
             nn.SiLU(),
             _ResBlock2D(res_ch, res_ch, stride=1),
@@ -545,7 +604,12 @@ class AmoebaEvolutionBlockV2(nn.Module):
             nn.SiLU(),
         )
         self.slice_pos = nn.Parameter(torch.randn(1, 1, cfg.n_slices, d_model) * 0.02)
-        self.age_emb = nn.Embedding(max_steps, d_model)
+        # Continuous step-invariant age + LW-residual conditioning (valid for ANY t = 1..30+)
+        self.age_mlp = nn.Sequential(
+            nn.Linear(4, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
 
         self.slice_conv1 = _ResBlock1D(d_model)
         self.slice_conv2 = _ResBlock1D(d_model)
@@ -596,6 +660,8 @@ class AmoebaEvolutionBlockV2(nn.Module):
         gn: torch.Tensor,
         tn: torch.Tensor,
         scale_s: torch.Tensor,
+        noise_floor_norm: torch.Tensor,
+        obs_rms_over_scale: torch.Tensor,
         enc_map: torch.Tensor,
         cond: torch.Tensor,
         cos_a: torch.Tensor,
@@ -607,19 +673,27 @@ class AmoebaEvolutionBlockV2(nn.Module):
         b, _, h, w = obs_gz.shape
         k = state.z_top_raw.shape[1]
         s_n, m_n = cfg.n_slices, cfg.n_angles
+        dt = obs_gz.dtype
 
         gz_map = gz_pred_flat.reshape(b, 1, h, w)
         if detach_feedback:
             gz_map = gz_map.detach()
         res_norm = ((obs_gz - gz_map) / scale_s).clamp(-4.0, 4.0)
-        res_dx, res_dy, _ = _spatial_grad_2d(res_norm)
-        res_rms_b = torch.sqrt(res_norm.pow(2).mean(dim=(1, 2, 3)) + 1e-12)
+        res_lw = gaussian_blur_2d(res_norm, sigma=1.35)
+        res_dx, res_dy, _ = _spatial_grad_2d(res_lw)
 
-        res_feat = self.res_cnn(torch.cat([res_norm, gn, res_dx, res_dy, tn], dim=1))
+        lw_rms = torch.sqrt(res_lw.pow(2).mean(dim=(1, 2, 3)) + 1e-12)  # (B,)
+        lw_rel = lw_rms / obs_rms_over_scale.clamp_min(0.05)             # (B,)
+        noise_rel = noise_floor_norm / obs_rms_over_scale.clamp_min(0.05)
+        # Morozov discrepancy gate: bold steps while LW residual > noise floor; smooth equilibrium floor at convergence
+        lw_excess = (lw_rel - 0.85 * noise_rel).clamp_min(0.0)
+        morozov_gate = (lw_excess / (lw_excess + 0.025)).clamp(0.08, 1.0)  # (B,)
+
+        res_feat = self.res_cnn(torch.cat([res_lw, res_norm, gn, res_dx, res_dy, tn], dim=1))
         rt_grid = self.res_tok_proj(res_feat)
         rh1, rw1 = rt_grid.shape[-2:]
-        rtx = torch.linspace(-1.0 + 1.0 / rh1, 1.0 - 1.0 / rh1, rh1, device=obs_gz.device, dtype=obs_gz.dtype)
-        rty = torch.linspace(-1.0 + 1.0 / rw1, 1.0 - 1.0 / rw1, rw1, device=obs_gz.device, dtype=obs_gz.dtype)
+        rtx = torch.linspace(-1.0 + 1.0 / rh1, 1.0 - 1.0 / rh1, rh1, device=obs_gz.device, dtype=dt)
+        rty = torch.linspace(-1.0 + 1.0 / rw1, 1.0 - 1.0 / rw1, rw1, device=obs_gz.device, dtype=dt)
         rxx, ryy = torch.meshgrid(rtx, rty, indexing="ij")
         rpos = self.res_pos_mlp(torch.stack([rxx, ryy], dim=-1).reshape(1, rh1 * rw1, 2))
         res_tokens = rt_grid.flatten(2).transpose(1, 2) + rpos
@@ -631,6 +705,8 @@ class AmoebaEvolutionBlockV2(nn.Module):
         prob_p = decoded["exist_prob"].detach() if detach_feedback else decoded["exist_prob"]
         vol_p = decoded["volume"].detach() if detach_feedback else decoded["volume"]
 
+        # Probe smooth LW-dominant residual (80% LW + 20% raw) so perimeter forces ignore white station noise
+        probe_res = 0.80 * res_lw + 0.20 * res_norm
         dir_xy = torch.stack([cos_a, sin_a], dim=-1).view(1, 1, 1, m_n, 2)
         r_exp = r_p.unsqueeze(-1)
         xy_exp = xy_p.unsqueeze(3)
@@ -639,9 +715,9 @@ class AmoebaEvolutionBlockV2(nn.Module):
             xy_exp + 1.00 * r_exp * dir_xy,
             xy_exp + 1.45 * r_exp * dir_xy,
         ], dim=3)
-        p_rings = sample_map_at_xy(res_norm, xy_rings, cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
+        p_rings = sample_map_at_xy(probe_res, xy_rings, cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
         p_in, p_bd, p_out = p_rings[:, :, :, 0, :], p_rings[:, :, :, 1, :], p_rings[:, :, :, 2, :]
-        p_ctr = sample_map_at_xy(res_norm, xy_p, cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
+        p_ctr = sample_map_at_xy(probe_res, xy_p, cfg.domain_x_m, cfg.domain_y_m).squeeze(-1)
 
         sign_rho = torch.tanh(2.5 * rho_p).view(b, k, 1, 1)
         f_in = sign_rho * p_in
@@ -667,7 +743,7 @@ class AmoebaEvolutionBlockV2(nn.Module):
         ctr_enc_f = sample_map_at_xy(enc_map, xy_p, cfg.domain_x_m, cfg.domain_y_m)
         bd_res_f = sample_map_at_xy(res_feat, xy_exp + 1.00 * r_exp * dir_xy, cfg.domain_x_m, cfg.domain_y_m).mean(dim=3)
 
-        s_u = torch.linspace(-1.0, 1.0, s_n, device=xy_p.device, dtype=xy_p.dtype).view(1, 1, s_n).expand(b, k, -1)
+        s_u = torch.linspace(-1.0, 1.0, s_n, device=xy_p.device, dtype=dt).view(1, 1, s_n).expand(b, k, -1)
         r_mean = r_p.mean(dim=-1) / 500.0
         r_std = torch.sqrt(r_p.var(dim=-1, unbiased=False) + 1e-6) / 250.0
         dz_local = torch.zeros_like(z_p)
@@ -683,14 +759,21 @@ class AmoebaEvolutionBlockV2(nn.Module):
             (rho_p / PRIOR_RHO_SCALE).unsqueeze(-1).expand(b, k, s_n),
             prob_p.unsqueeze(-1).expand(b, k, s_n),
             (torch.log(vol_p.clamp_min(1e4)) / 20.0).unsqueeze(-1).expand(b, k, s_n),
-            res_rms_b.view(b, 1, 1).expand(b, k, s_n),
+            lw_rel.clamp(0.0, 2.0).view(b, 1, 1).expand(b, k, s_n),
             f_ctr,
             dz_local,
         ], dim=-1)
 
-        # Per-slot age embedding & trust-region scale (freshly spawned slots make bold moves!)
-        ages_idx = slot_ages.clamp(0, self.max_steps - 1)  # (K,)
-        age_v = self.age_emb(ages_idx).view(1, k, 1, self.d_model)
+        # Continuous step-invariant age + LW-residual conditioning (valid for ANY rollout depth t = 1..25+)
+        age_f = slot_ages.to(dt).view(1, k).expand(b, k)  # (B, K)
+        age_feat = torch.stack([
+            1.0 / (1.0 + 0.35 * age_f),
+            age_f / (age_f + 4.0),
+            lw_rel.clamp(0.0, 1.5).unsqueeze(1).expand(b, k),
+            morozov_gate.unsqueeze(1).expand(b, k),
+        ], dim=-1)  # (B, K, 4)
+        age_v = self.age_mlp(age_feat).unsqueeze(2)  # (B, K, 1, D)
+
         s_feat = torch.cat([ctr_res_f, ctr_enc_f, bd_res_f, f_fourier_flat, shift_cues, geom_desc], dim=-1)
         h_s = self.slice_in_proj(s_feat) + q.unsqueeze(2) + self.slice_pos + age_v
 
@@ -710,8 +793,11 @@ class AmoebaEvolutionBlockV2(nn.Module):
         q_new = (1.0 - gate) * q + gate * h_body
         h_s_out = h_s + q_new.unsqueeze(2)
 
-        # Per-slot damped trust-region step size
-        s_scale = (1.0 / (1.0 + 0.30 * slot_ages.to(obs_gz.dtype))).view(1, k)  # (1, K)
+        # Morozov-gated trust-region step authority: 1 / (1 + 0.22 * age) retains strong mid/late authority
+        # (0.48 @ age=5, 0.36 @ age=8) while remaining summable, and damps smoothly near the noise floor.
+        age_decay = 1.0 / (1.0 + 0.22 * age_f)           # (B, K)
+        s_scale = morozov_gate.unsqueeze(1) * age_decay  # (B, K)
+
         d_cxy = (0.65 * s_scale.unsqueeze(-1)) * torch.tanh(self.head_cxy(q_new))
         d_ztop = (0.75 * s_scale) * torch.tanh(self.head_ztop(q_new).squeeze(-1))
         d_rho = (0.65 * s_scale) * torch.tanh(self.head_rho(q_new).squeeze(-1))
@@ -721,13 +807,13 @@ class AmoebaEvolutionBlockV2(nn.Module):
             self.force_shift_gain[0] * shift_cues[..., 0:2]
             + self.force_shift_gain[1] * shift_cues[..., 2:4]
         )
-        d_drift = (0.85 * s_scale.view(1, k, 1, 1)) * torch.tanh(self.head_drift(h_s_out) + phys_shift)
+        d_drift = (0.85 * s_scale.view(b, k, 1, 1)) * torch.tanh(self.head_drift(h_s_out) + phys_shift)
 
         h_pair = 0.5 * (h_s_out[:, :, :-1, :] + h_s_out[:, :, 1:, :])
         d_dz = (0.80 * s_scale.unsqueeze(-1)) * torch.tanh(self.head_dz(h_pair).squeeze(-1))
 
         phys_rad = torch.einsum("bkscq,q->bksc", f_fourier, self.force_rad_gain)
-        d_rad = (1.20 * s_scale.view(1, k, 1, 1)) * torch.tanh(self.head_rad(h_s_out) + phys_rad)
+        d_rad = (1.20 * s_scale.view(b, k, 1, 1)) * torch.tanh(self.head_rad(h_s_out) + phys_rad)
 
         next_drift = state.slice_drift_xy + d_drift
         next_drift = (next_drift - next_drift.mean(dim=2, keepdim=True)).clamp(-5.0, 5.0)
@@ -745,14 +831,14 @@ class AmoebaEvolutionBlockV2(nn.Module):
 
 
 class PolyhedralAmoebaNetV2(nn.Module):
-    """Phase-2 (`p2`) Residual-Driven Spawning Polyhedral Neural Amoeba Network."""
+    """Phase-2 (`p2`) Long-Wavelength Equilibrium & Residual-Spawning Polyhedral Neural Amoeba."""
 
     def __init__(
         self,
         cfg: AmoebaConfig | None = None,
         k_init: int = 3,
         max_slots: int = 5,
-        n_evo_steps: int = 5,
+        n_evo_steps: int = 6,
         spawn_before_steps: tuple[int, ...] = (2, 3),
         d_model: int = 128,
         fpn_ch: int = 48,
@@ -787,7 +873,6 @@ class PolyhedralAmoebaNetV2(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model, d_model),
         )
-        # Bias-free geological prior projection -> exact 0.00e+00 blind parity across all epochs
         self.prior_mlp = nn.Sequential(
             nn.Linear(PRIOR_DIM, d_model, bias=False),
             nn.SiLU(),
@@ -817,10 +902,13 @@ class PolyhedralAmoebaNetV2(nn.Module):
         born_at: list[int],
         terrain: torch.Tensor,
         stations: torch.Tensor,
+        obs_gz: torch.Tensor,
         obs_flat: torch.Tensor,
         obs_rms: torch.Tensor,
+        scale_s: torch.Tensor,
         station_chunk: int,
     ) -> dict:
+        b, _, h, w = obs_gz.shape
         decoded = decode_amoeba_batch(
             state, self.cfg, self.fourier_basis, self.cos_a, self.sin_a, self.faces,
             terrain_depth_b1hw=terrain,
@@ -829,6 +917,8 @@ class PolyhedralAmoebaNetV2(nn.Module):
             decoded, self.faces, stations, station_chunk=station_chunk, use_exist_gate=True,
         )
         res_rel = (torch.sqrt((gz_total - obs_flat).pow(2).mean(dim=1) + 1e-12) / obs_rms).detach()
+        res_norm = ((obs_gz - gz_total.detach().reshape(b, 1, h, w)) / scale_s).clamp(-4.0, 4.0)
+        lw_rms = torch.sqrt(gaussian_blur_2d(res_norm, sigma=1.35).pow(2).mean(dim=(1, 2, 3)) + 1e-12).detach()
         return {
             "step": step_idx,
             "k_alive": int(state.z_top_raw.shape[1]),
@@ -838,6 +928,7 @@ class PolyhedralAmoebaNetV2(nn.Module):
             "gz_pred": gz_total,
             "gz_per_body": gz_per_body,
             "res_rel": res_rel,
+            "lw_rms": lw_rms,
         }
 
     def forward(
@@ -848,11 +939,24 @@ class PolyhedralAmoebaNetV2(nn.Module):
         prior_vec: torch.Tensor | None = None,
         n_evo_steps: int | None = None,
         station_chunk: int | None = None,
+        adaptive_stop: bool = False,
+        min_evo_steps: int | None = None,
+        lw_stop_mult: float = 1.10,
+        early_break: bool = False,
     ) -> dict:
+        """Run ``t=0`` seed drop + staged residual spawning + Morozov-equilibrium evolution.
+
+        When ``adaptive_stop=True``, each scene in the batch automatically freezes as soon as
+        its long-wavelength residual ``lw_rms <= lw_stop_mult * noise_floor_norm`` (after at
+        least ``min_evo_steps``), while unfinished complex scenes keep evolving up to
+        ``n_evo_steps``.
+        """
         b = obs_gz.shape[0]
         dev = obs_gz.device
         t_steps = self.n_evo_steps if n_evo_steps is None else int(n_evo_steps)
         s_chunk = self.station_chunk if station_chunk is None else int(station_chunk)
+        min_spawn_ready = (max(self.spawn_before_steps) + 1) if self.spawn_before_steps else 2
+        t_min = max(min_spawn_ready, int(min_evo_steps) if min_evo_steps is not None else min(4, t_steps))
 
         scale_s = obs_gz.abs().amax(dim=(2, 3), keepdim=True).clamp_min(1e-3)
         gn = obs_gz / scale_s
@@ -861,6 +965,9 @@ class PolyhedralAmoebaNetV2(nn.Module):
         s_flat = scale_s.reshape(b)
         obs_flat = obs_gz.reshape(b, -1)
         obs_rms = torch.sqrt(obs_flat.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
+        obs_rms_over_scale = (obs_rms / s_flat).clamp(0.05, 1.0)
+        noise_floor_norm = estimate_noise_floor_norm(gn, obs_rms_over_scale)  # (B,)
+
         scale_vec = torch.stack([
             torch.log(s_flat + 1e-3),
             s_flat / (s_flat + 1.0),
@@ -877,16 +984,16 @@ class PolyhedralAmoebaNetV2(nn.Module):
 
         enc_map, tokens, sal_coords_01, salience_full, gmag = self.encoder(gn, tn)
 
-        # Step t = 0: drop k_init primary compact seeds on full-res 24x24 salience map
         state, q = self.seed_head(enc_map, tokens, sal_coords_01, salience_full, cond, obs_gz, gn, gmag, tn)
         born_at = [0] * self.k_init
-        cur_rec = self._eval_step(0, state, born_at, terrain, stations, obs_flat, obs_rms, s_chunk)
+        cur_rec = self._eval_step(0, state, born_at, terrain, stations, obs_gz, obs_flat, obs_rms, scale_s, s_chunk)
         trajectory = [cur_rec]
         spawn_events: list[dict] = []
         spawn_counter = 0
+        stop_step = torch.full((b,), t_steps, device=dev, dtype=torch.long)
+        frozen_b = torch.zeros((b,), device=dev, dtype=torch.bool)
 
         for step_idx in range(1, t_steps + 1):
-            # Optional residual-driven seed birth before evolution step `step_idx`
             if (
                 self.spawn_head is not None
                 and step_idx in self.spawn_before_steps
@@ -899,6 +1006,8 @@ class PolyhedralAmoebaNetV2(nn.Module):
                     gn=gn,
                     tn=tn,
                     scale_s=scale_s,
+                    noise_floor_norm=noise_floor_norm,
+                    obs_rms_over_scale=obs_rms_over_scale,
                     enc_map=enc_map,
                     sal_coords_01=sal_coords_01,
                     q_active=q,
@@ -911,7 +1020,6 @@ class PolyhedralAmoebaNetV2(nn.Module):
                     "res_sal_tok": res_sal_flat,
                     "pre_decoded": cur_rec["decoded"],
                 })
-                # Decode the newly spawned single seed so the evolver probes its exact position immediately
                 sp_dec = decode_amoeba_batch(
                     sp_state, self.cfg, self.fourier_basis, self.cos_a, self.sin_a, self.faces,
                     terrain_depth_b1hw=terrain,
@@ -928,12 +1036,20 @@ class PolyhedralAmoebaNetV2(nn.Module):
             else:
                 evo_in_dec = cur_rec["decoded"]
 
+            # Per-scene Morozov noise-floor check once spawns have matured
+            if adaptive_stop and (step_idx - 1) >= t_min:
+                newly_done = (~frozen_b) & (cur_rec["lw_rms"] <= lw_stop_mult * noise_floor_norm)
+                stop_step = torch.where(newly_done, torch.full_like(stop_step, step_idx - 1), stop_step)
+                frozen_b = frozen_b | newly_done
+                if early_break and bool(frozen_b.all().item()):
+                    break
+
             slot_ages = torch.tensor(
                 [max(0, (step_idx - 1) - tb) for tb in born_at],
                 device=dev,
                 dtype=torch.long,
             )
-            state, q = self.evolver(
+            cand_state, cand_q = self.evolver(
                 slot_ages=slot_ages,
                 state=state,
                 decoded=evo_in_dec,
@@ -943,6 +1059,8 @@ class PolyhedralAmoebaNetV2(nn.Module):
                 gn=gn,
                 tn=tn,
                 scale_s=scale_s,
+                noise_floor_norm=noise_floor_norm,
+                obs_rms_over_scale=obs_rms_over_scale,
                 enc_map=enc_map,
                 cond=cond,
                 cos_a=self.cos_a,
@@ -950,13 +1068,60 @@ class PolyhedralAmoebaNetV2(nn.Module):
                 fourier_pinv=self.fourier_pinv,
                 detach_feedback=self.detach_feedback,
             )
-            cur_rec = self._eval_step(step_idx, state, born_at, terrain, stations, obs_flat, obs_rms, s_chunk)
+            cand_rec = self._eval_step(
+                step_idx, cand_state, born_at, terrain, stations, obs_gz, obs_flat, obs_rms, scale_s, s_chunk,
+            )
+
+            # Trust-region monotonic LW-residual acceptance for t > t_min:
+            # accept cand_state per scene iff not frozen AND long-wavelength residual strictly improves!
+            if adaptive_stop and step_idx > t_min:
+                improved_b = (~frozen_b) & (cand_rec["lw_rms"] < cur_rec["lw_rms"] * 0.998)
+                stalled_b = (~frozen_b) & (~improved_b)
+                stop_step = torch.where(stalled_b, torch.full_like(stop_step, step_idx - 1), stop_step)
+                frozen_b = frozen_b | stalled_b
+
+                if bool(improved_b.all().item()):
+                    state, q, cur_rec = cand_state, cand_q, cand_rec
+                elif not bool(improved_b.any().item()):
+                    # All scenes frozen/converged — carry forward exact best state with zero overshoot
+                    cur_rec = {
+                        **cur_rec,
+                        "step": step_idx,
+                    }
+                    if early_break:
+                        trajectory.append(cur_rec)
+                        break
+                else:
+                    state = _where_amoeba_state(improved_b, cand_state, state)
+                    q = torch.where(improved_b.view(-1, 1, 1), cand_q, q)
+                    m2 = improved_b.view(-1, 1)
+                    merged_step_dec = {}
+                    for k_name, v_new in cand_rec["decoded"].items():
+                        v_old = cur_rec["decoded"][k_name]
+                        view_shape = (-1,) + (1,) * (v_new.ndim - 1)
+                        merged_step_dec[k_name] = torch.where(improved_b.view(view_shape), v_new, v_old)
+                    cur_rec = {
+                        "step": step_idx,
+                        "k_alive": cand_rec["k_alive"],
+                        "born_at": cand_rec["born_at"],
+                        "state": state,
+                        "decoded": merged_step_dec,
+                        "gz_pred": torch.where(m2, cand_rec["gz_pred"], cur_rec["gz_pred"]),
+                        "gz_per_body": torch.where(improved_b.view(-1, 1, 1), cand_rec["gz_per_body"], cur_rec["gz_per_body"]),
+                        "res_rel": torch.where(improved_b, cand_rec["res_rel"], cur_rec["res_rel"]),
+                        "lw_rms": torch.where(improved_b, cand_rec["lw_rms"], cur_rec["lw_rms"]),
+                    }
+            else:
+                state, q, cur_rec = cand_state, cand_q, cand_rec
+
             trajectory.append(cur_rec)
 
         return {
             "trajectory": trajectory,
             "final": trajectory[-1],
             "scale_s": scale_s,
+            "noise_floor_norm": noise_floor_norm,
+            "stop_step": stop_step,
             "salience_tok": salience_full,
             "tok_coords_01": sal_coords_01,
             "spawn_events": spawn_events,

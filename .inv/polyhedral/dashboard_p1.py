@@ -1140,6 +1140,10 @@ void main() {
     val_misfit_t4: { dir: '\u2193', tip: 'Step t=4 final neural amoeba Pohanka gravity misfit (lower is better).' },
     val_misfit_t5: { dir: '\u2193', tip: 'Step t=5 neural amoeba Pohanka gravity misfit (lower is better).' },
     val_misfit_t6: { dir: '\u2193', tip: 'Step t=6 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t7: { dir: '\u2193', tip: 'Step t=7 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t8: { dir: '\u2193', tip: 'Step t=8 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t9: { dir: '\u2193', tip: 'Step t=9 neural amoeba Pohanka gravity misfit (lower is better).' },
+    val_misfit_t10: { dir: '\u2193', tip: 'Step t=10 neural amoeba Pohanka gravity misfit (lower is better).' },
     val_misfit_hard: { dir: '\u2193', tip: 'Hard-gated export Pohanka misfit (active bodies with p >= 0.5 at full constant density, lower is better).' },
     val_polish_misfit: { dir: '\u2193', tip: 'Pohanka gravity misfit after optional post-inference analytical Adam polish (lower is better).' },
     data_rel_misfit: { dir: '\u2193', tip: 'Final step Pohanka surface gravity misfit ||Pred gz - Clean gz|| / ||Clean gz|| (lower is better).' },
@@ -1191,6 +1195,9 @@ void main() {
         { key: 'val_misfit_t4', color: pal.misfitColor, label: 't=4' },
         { key: 'val_misfit_t5', color: '#a855f7', label: 't=5' },
         { key: 'val_misfit_t6', color: '#ec4899', label: 't=6' },
+        { key: 'val_misfit_t8', color: '#f97316', label: 't=8', dash: true },
+        { key: 'val_misfit_t9', color: '#06b6d4', label: 't=9' },
+        { key: 'val_misfit_t10', color: '#22c55e', label: 't=10' },
         { key: 'val_misfit_hard', color: pal.valColor, label: 'Hard-Gated' },
         { key: 'val_polish_misfit', color: '#14b8a6', label: 'Polished', dash: true }
       ]
@@ -2005,13 +2012,21 @@ def _eval_ckpt_for_dashboard(
     """Load a checkpoint on CPU and run forward + optional polish on ``vis_syn``."""
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     mk = dict(ckpt.get("model_kwargs", {}))
-    if ckpt.get("arch") == "p2":
+    is_p2 = ckpt.get("arch") == "p2"
+    if is_p2:
         model = PolyhedralAmoebaNetV2(cfg=cfg, **mk).eval()
     else:
         model = PolyhedralAmoebaNet(cfg=cfg, **mk).eval()
     model.load_state_dict(ckpt.get("ema_state", ckpt["model_state"]))
     with torch.no_grad():
-        out = model(vis_syn["obs_gz"], vis_syn["terrain"], vis_syn["stations"], prior_vec=vis_syn["prior_vec"])
+        if is_p2:
+            ev_t = int(ckpt.get("eval_max_steps", model.n_evo_steps))
+            out = model(
+                vis_syn["obs_gz"], vis_syn["terrain"], vis_syn["stations"],
+                prior_vec=vis_syn["prior_vec"], n_evo_steps=ev_t, adaptive_stop=True,
+            )
+        else:
+            out = model(vis_syn["obs_gz"], vis_syn["terrain"], vis_syn["stations"], prior_vec=vis_syn["prior_vec"])
     pol = None
     if polish_steps > 0:
         with torch.enable_grad():

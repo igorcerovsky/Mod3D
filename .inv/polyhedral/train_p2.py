@@ -62,10 +62,12 @@ def evaluate_p2(
     iou_max_samples: int = 32,
     polish_steps: int = 0,
     vis_max_samples: int = 12,
+    eval_max_steps: int | None = None,
+    adaptive_stop: bool = True,
 ) -> tuple[dict[str, float], dict, tuple[dict[str, torch.Tensor], dict, dict | None] | None]:
-    """Run deterministic validation for ``p2`` across fixed scenes."""
+    """Run deterministic validation for ``p2`` with per-scene Morozov long-wavelength stopping."""
     model.eval()
-    n_evo = model.n_evo_steps
+    n_evo = int(eval_max_steps) if eval_max_steps is not None else int(model.n_evo_steps)
     accum: dict[str, float] = {
         "loss": 0.0,
         "geom": 0.0,
@@ -80,6 +82,7 @@ def evaluate_p2(
         "misfit_drop": 0.0,
         "res_salience": 0.0,
         "spawn_active_rate": 0.0,
+        "mean_stop_step": 0.0,
     }
     for wn in _WLOSS_NAMES:
         accum[f"wloss_{wn}"] = 0.0
@@ -101,9 +104,14 @@ def evaluate_p2(
 
     for bi_idx, syn in enumerate(val_batches):
         b_sz = int(syn["obs_gz"].shape[0])
-        out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
+        out = model(
+            syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"],
+            n_evo_steps=n_evo, adaptive_stop=adaptive_stop,
+        )
         if first_out is None:
             first_out = out
+        if "stop_step" in out:
+            accum["mean_stop_step"] += float(out["stop_step"].float().sum().item())
         loss, stats = criterion(
             out["trajectory"], syn["clean_gz"], syn["gt_dec"], syn["gt_mask"], syn["prior_vec"],
             salience_tok=out.get("salience_tok"),
@@ -198,6 +206,7 @@ def evaluate_p2(
         "misfit_drop": accum["misfit_drop"] / denom_s,
         "res_salience": accum["res_salience"] / denom_s,
         "spawn_active_rate": accum["spawn_active_rate"] / denom_s,
+        "mean_stop_step": accum["mean_stop_step"] / denom_s,
         "cnt_acc": accum["cnt_acc"] / denom_s,
         "rho_mae": accum["rho_mae"] / max(1, n_matched_total),
         "ctr_xy": accum["ctr_xy"] / max(1, n_matched_total),
@@ -240,7 +249,11 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--max-bodies", type=int, default=4)
     p.add_argument("--k-init", type=int, default=3, help="Primary seeds dropped at t=0 on 24x24 salience map")
     p.add_argument("--max-slots", type=int, default=5, help="Total slots after residual spawning")
-    p.add_argument("--evo-steps", type=int, default=5)
+    p.add_argument("--evo-steps", type=int, default=6, help="Nominal evolution steps")
+    p.add_argument("--train-evo-range", type=int, nargs=2, default=(5, 9), metavar=("MIN_T", "MAX_T"),
+                   help="Randomize per-batch training rollout depth in [MIN_T, MAX_T] for equilibrium stability")
+    p.add_argument("--eval-max-steps", type=int, default=9,
+                   help="Max evolution horizon during adaptive Morozov-discrepancy validation")
     p.add_argument("--spawn-before", type=int, nargs="+", default=[2, 3],
                    help="Evolution step indices immediately preceded by a residual-driven seed spawn")
     p.add_argument("--nms-radius", type=float, default=280.0, help="t=0 spatial NMS radius [m] on 24x24 salience")
@@ -275,6 +288,15 @@ def main(argv: list[str] | None = None) -> None:
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     args = build_argparser().parse_args(argv)
     explicit_evo_steps = any(a == "--evo-steps" or a.startswith("--evo-steps=") for a in raw_argv)
+    explicit_train_range = any(a == "--train-evo-range" or a.startswith("--train-evo-range=") for a in raw_argv)
+    explicit_eval_max = any(a == "--eval-max-steps" or a.startswith("--eval-max-steps=") for a in raw_argv)
+    if explicit_evo_steps and not explicit_train_range:
+        args.train_evo_range = (int(args.evo_steps), int(args.evo_steps))
+    if explicit_evo_steps and not explicit_eval_max:
+        args.eval_max_steps = int(args.evo_steps)
+    tr_t_min = max(2, int(min(args.train_evo_range)))
+    tr_t_max = max(tr_t_min, int(max(args.train_evo_range)))
+    eval_t_max = max(int(args.evo_steps), int(args.eval_max_steps))
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     os.makedirs(args.save_dir, exist_ok=True)
@@ -299,6 +321,10 @@ def main(argv: list[str] | None = None) -> None:
         if "n_evo_steps" in mk and not explicit_evo_steps and int(mk["n_evo_steps"]) != int(args.evo_steps):
             print(f"[resume] restoring --evo-steps {mk['n_evo_steps']} from checkpoint", flush=True)
             args.evo_steps = int(mk["n_evo_steps"])
+        if "eval_max_steps" in ckpt and not explicit_eval_max:
+            eval_t_max = int(ckpt["eval_max_steps"])
+        if "train_evo_range" in ckpt and not explicit_train_range and isinstance(ckpt["train_evo_range"], (list, tuple)):
+            tr_t_min, tr_t_max = int(ckpt["train_evo_range"][0]), int(ckpt["train_evo_range"][1])
 
     model = PolyhedralAmoebaNetV2(
         cfg=cfg,
@@ -319,7 +345,7 @@ def main(argv: list[str] | None = None) -> None:
         f"p2 PolyhedralAmoebaNetV2 | device={device} | params={n_params / 1e6:.2f}M | "
         f"grid={args.grid_n}x{args.grid_n} | slots={args.k_init}->{args.max_slots} (spawn@{list(model.spawn_before_steps)}) | "
         f"bodies={args.min_bodies}..{args.max_bodies} | hard={args.hard_prob:.2f} clutter={args.clutter_prob:.2f} | "
-        f"evo_steps={args.evo_steps} | batch={args.batch_size}x{args.grad_accum}",
+        f"train_T={tr_t_min}..{tr_t_max} eval_T<={eval_t_max} (Morozov LW stop) | batch={args.batch_size}x{args.grad_accum}",
         flush=True,
     )
 
@@ -430,7 +456,8 @@ def main(argv: list[str] | None = None) -> None:
 
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        tr_accum = {"loss": 0.0, "misfit_t0": 0.0, f"misfit_t{args.evo_steps}": 0.0, "geom": 0.0, "rho": 0.0, "exist": 0.0}
+        tr_rng = np.random.default_rng(args.seed * 1009 + epoch * 7919)
+        tr_accum = {"loss": 0.0, "misfit_t0": 0.0, "misfit_tT": 0.0, "geom": 0.0, "rho": 0.0, "exist": 0.0}
         for wn in _WLOSS_NAMES:
             tr_accum[f"wloss_{wn}"] = 0.0
         n_tr = 0
@@ -439,8 +466,12 @@ def main(argv: list[str] | None = None) -> None:
         n_total_batches = len(train_loader)
 
         for step_idx, raw_batch in enumerate(train_loader, start=1):
+            t_batch = int(tr_rng.integers(tr_t_min, tr_t_max + 1))
             syn = synthesize_p1_batch(raw_batch, cfg, device, station_chunk=args.station_chunk)
-            out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
+            out = model(
+                syn["obs_gz"], syn["terrain"], syn["stations"],
+                prior_vec=syn["prior_vec"], n_evo_steps=t_batch,
+            )
             loss, stats = criterion(
                 out["trajectory"], syn["clean_gz"], syn["gt_dec"], syn["gt_mask"], syn["prior_vec"],
                 salience_tok=out.get("salience_tok"),
@@ -471,7 +502,7 @@ def main(argv: list[str] | None = None) -> None:
 
             tr_accum["loss"] += float(loss.detach().item())
             tr_accum["misfit_t0"] += stats["misfit_t0"]
-            tr_accum[f"misfit_t{args.evo_steps}"] += stats[f"misfit_t{args.evo_steps}"]
+            tr_accum["misfit_tT"] += stats[f"misfit_t{t_batch}"]
             tr_accum["geom"] += stats["geom"]
             tr_accum["rho"] += stats["rho"]
             tr_accum["exist"] += stats["exist"]
@@ -484,13 +515,17 @@ def main(argv: list[str] | None = None) -> None:
             iou_max_samples=args.val_iou_samples,
             polish_steps=args.polish_eval_steps,
             vis_max_samples=(min(args.dashboard_samples, args.val_samples) if dash_mon is not None else 0),
+            eval_max_steps=eval_t_max,
+            adaptive_stop=True,
         )
         dt_s = time.perf_counter() - t0
 
         tr_loss = tr_accum["loss"] / max(1, n_tr)
         tr_m0 = tr_accum["misfit_t0"] / max(1, n_tr)
-        tr_mT = tr_accum[f"misfit_t{args.evo_steps}"] / max(1, n_tr)
-        step_str = " -> ".join(f"{val_res[f'misfit_t{t}']:.3f}" for t in range(args.evo_steps + 1))
+        tr_mT = tr_accum["misfit_tT"] / max(1, n_tr)
+        # Compact trajectory display when eval_t_max > 6 (e.g. t0 -> t2 -> t4 -> t6 -> t9)
+        disp_ts = list(range(eval_t_max + 1)) if eval_t_max <= 6 else sorted(set([0, 1, 2, 3, 5, 7, eval_t_max]))
+        step_str = " -> ".join(f"{val_res[f'misfit_t{t}']:.3f}" for t in disp_ts if f"misfit_t{t}" in val_res)
         pol_str = (
             f" | pol mis {val_res['polish_misfit']:.3f} IoU {val_res['polish_iou']:.3f}"
             if args.polish_eval_steps > 0 else ""
@@ -501,7 +536,7 @@ def main(argv: list[str] | None = None) -> None:
             f"val loss {val_res['loss']:.3f} sel {val_res['sel']:.4f} "
             f"IoU {val_res['iou_3d']:.3f} cnt {val_res['cnt_acc']:.2f} "
             f"rhoMAE {val_res['rho_mae']:.3f} xy {val_res['ctr_xy']:.0f}m |dz| {val_res['ctr_dz']:.0f}m "
-            f"spAct {val_res['spawn_active_rate']:.2f} | "
+            f"spAct {val_res['spawn_active_rate']:.2f} tStop {val_res['mean_stop_step']:.1f} | "
             f"mis [{step_str}] hard {val_res['misfit_hard']:.3f}{pol_str}"
             f"{f' | bin {criterion.lambda_binary:.2f}' if criterion.lambda_binary > 0 else ''}"
             f"{f' | skip {n_skipped}' if n_skipped > 0 else ''}",
@@ -527,6 +562,8 @@ def main(argv: list[str] | None = None) -> None:
             "arch": "p2",
             "epoch": epoch,
             "best_sel": max(best_sel, val_res["sel"]),
+            "train_evo_range": [tr_t_min, tr_t_max],
+            "eval_max_steps": eval_t_max,
             "sched_start_epoch": sched_start,
             "sched_total_epochs": sched_total,
             "sched_lr": sched_lr,

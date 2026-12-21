@@ -24,6 +24,7 @@ from .losses_p1 import (
     _salience_heatmap_loss,
     hungarian_match_amoebas,
 )
+from .model_p2 import gaussian_blur_2d
 
 
 def _missing_body_residual_salience_loss(
@@ -103,7 +104,7 @@ class PolyhedralAmoebaLossV2(nn.Module):
         lambda_salience: float = 1.20,
         lambda_res_sal: float = 1.00,
         lambda_binary: float = 0.0,
-        lambda_mono: float = 0.35,
+        lambda_mono: float = 0.65,
         unmatched_exist_weight: float = 0.5,
     ):
         super().__init__()
@@ -136,13 +137,19 @@ class PolyhedralAmoebaLossV2(nn.Module):
         dev = gz_pred.device
         dt = gz_pred.dtype
         b, k_alive = pred_dec["rho"].shape
+        _, _, h_g, w_g = clean_gz.shape
 
         clean_flat = clean_gz.reshape(b, -1)
         rms = torch.sqrt(clean_flat.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
         diff_g = gz_pred - clean_flat
         rel_l2 = torch.sqrt(diff_g.pow(2).mean(dim=1) + 1e-12) / rms
         rel_l1 = diff_g.abs().mean(dim=1) / rms
-        l_data = (rel_l2 + 0.35 * rel_l1).mean()
+        # Explicit long-wavelength Pohanka residual loss so regional/body-scale error is crushed first
+        diff_lw = gaussian_blur_2d(diff_g.reshape(b, 1, h_g, w_g), sigma=1.35).reshape(b, -1)
+        clean_lw = gaussian_blur_2d(clean_gz, sigma=1.35).reshape(b, -1)
+        rms_lw = torch.sqrt(clean_lw.pow(2).mean(dim=1) + 1e-12).clamp_min(0.05)
+        rel_lw_l2 = torch.sqrt(diff_lw.pow(2).mean(dim=1) + 1e-12) / rms_lw
+        l_data = (rel_l2 + 0.55 * rel_lw_l2 + 0.35 * rel_l1).mean()
 
         exist_tgt = torch.zeros((b, k_alive), device=dev, dtype=dt)
         exist_w = torch.full((b, k_alive), self.unmatched_exist_weight, device=dev, dtype=dt)
