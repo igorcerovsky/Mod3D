@@ -835,7 +835,7 @@ void main() {
       // 1. Domain bounding box wireframe
       drawLines(pm.boxVerts, 24, [boxRgb[0], boxRgb[1], boxRgb[2], dark ? 0.58 : 0.62]);
 
-      // 2. Optional active E-W / S-N profile slice frame
+      // 2. Optional active E-W / S-N profile slice plane (translucent tinted quad + crisp border)
       if (vol3dOpts.showSlice) {
         const sAxis = (sliceAxis === 1 || sliceAxis === 'sn') ? 1 : 0;
         const sN = Math.max(1, sAxis === 1 ? nx : ny);
@@ -849,7 +849,27 @@ void main() {
               -1,sCoord,-0.5,  1,sCoord,-0.5,   1,sCoord,-0.5,  1,sCoord, 0.5,
                1,sCoord, 0.5, -1,sCoord, 0.5,  -1,sCoord, 0.5, -1,sCoord,-0.5,
             ]);
-        drawLines(sLines, 16, [accRgb[0], accRgb[1], accRgb[2], 0.85]);
+        // Subtle tinted plane fill (rendered before bodies with depthMask off so it never hides polyhedra)
+        const sQuad = sAxis === 1
+          ? new Float32Array([
+              sCoord,-1,-0.5, 1,0,0,  sCoord, 1,-0.5, 1,0,0,  sCoord, 1, 0.5, 1,0,0,
+              sCoord,-1,-0.5, 1,0,0,  sCoord, 1, 0.5, 1,0,0,  sCoord,-1, 0.5, 1,0,0,
+            ])
+          : new Float32Array([
+              -1,sCoord,-0.5, 0,1,0,   1,sCoord,-0.5, 0,1,0,   1,sCoord, 0.5, 0,1,0,
+              -1,sCoord,-0.5, 0,1,0,   1,sCoord, 0.5, 0,1,0,  -1,sCoord, 0.5, 0,1,0,
+            ]);
+        gl.depthMask(false);
+        gl.useProgram(pm.solidProg);
+        setCam(pm.solidLocs);
+        gl.uniform4f(pm.solidLocs.uColor, accRgb[0], accRgb[1], accRgb[2], 0.11);
+        gl.uniform1f(pm.solidLocs.uDark, dark ? 1.0 : 0.0);
+        gl.bindVertexArray(pm.solidVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, pm.solidVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, sQuad, gl.DYNAMIC_DRAW);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.depthMask(true);
+        drawLines(sLines, 16, [accRgb[0], accRgb[1], accRgb[2], 0.92]);
       }
 
       // 3. Build & sort analytical polyhedral bodies (inner/smaller first, enclosing outer shells translucent)

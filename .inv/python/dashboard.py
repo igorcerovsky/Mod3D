@@ -1602,6 +1602,7 @@ __DATA_SCRIPTS_HTML__
   let playTimer = null;
   let pollTimer = null;
   let hoverCell = null;
+  let crosshairLocked = false;
 
   // Shared 3D camera & transfer-function state (guarantees identical transforms for Truth, Pred, Diff)
   const cam3d = { yaw: -0.62, pitch: -0.22, dist: 4.0 };
@@ -1888,6 +1889,7 @@ __DATA_SCRIPTS_HTML__
     slice2dStateBySample.clear();
     lastSyncedSig = '';
     hoverCell = null;
+    crosshairLocked = false;
     if (overviewGrid && overviewGrid.dataset) overviewGrid.dataset.rangeKey = '';
     if (sampleSelect) sampleSelect.innerHTML = '';
     if (statusText && entry) {
@@ -2620,14 +2622,43 @@ __DATA_SCRIPTS_HTML__
     [cvsTruth, cvsPred, cvsDiff, cvsTruth2d, cvsPred2d, cvsProfile].forEach(cvs => {
       if (!cvs) return;
       cvs.addEventListener('mousemove', onCanvasHover);
+      cvs.addEventListener('click', e => {
+        const isLinked2dCanvas = (e.target === cvsTruth2d || e.target === cvsPred2d);
+        if (renderMode === '3d' && e.target !== cvsProfile) return;
+        if (renderMode === '2d3d' && !isLinked2dCanvas && e.target !== cvsProfile) return;
+        if (!crosshairLocked) {
+          onCanvasHover(e, true);
+          if (hoverCell) crosshairLocked = true;
+        } else {
+          crosshairLocked = false;
+          onCanvasHover(e, true);
+        }
+        if (voxelHoverPill) {
+          const cur = voxelHoverPill.textContent.replace(/\\s*\\[LOCKED\\]$/, '');
+          voxelHoverPill.textContent = crosshairLocked ? `${cur} [LOCKED]` : cur;
+        }
+        if (profileHoverVal) {
+          const curP = profileHoverVal.textContent.replace(/\\s*\\[LOCKED\\]$/, '');
+          profileHoverVal.textContent = crosshairLocked ? `${curP} [LOCKED]` : curP;
+        }
+        if (renderMode === '2d') renderCurrentVoxelData();
+        else if (renderMode === '2d3d') {
+          renderLinked2dProfileCanvases();
+          scheduleVol3dRender();
+        } else if (renderMode === '3d') {
+          scheduleVol3dRender();
+        }
+        renderProfileCanvas();
+      });
       cvs.addEventListener('mouseleave', () => {
+        if (crosshairLocked) return;
         hoverCell = null;
         voxelHoverPill.textContent = renderMode === '2d3d'
-          ? 'Drag 3D to orbit \u2022 Sweep Profile slider or hover/scroll 2D profile'
+          ? 'Drag 3D to orbit \u2022 Sweep Profile slider or hover/click 2D profile to lock crosshair'
           : (renderMode === '3d'
             ? 'Drag any 3D view to orbit (equal Truth/Pred transform) \u2022 Scroll to zoom'
-            : 'Hover over any voxel cell to inspect numerical values');
-        profileHoverVal.textContent = "Move mouse over cross-section to inspect coordinates";
+            : 'Hover over any voxel cell (click to lock crosshair)');
+        profileHoverVal.textContent = "Move mouse over cross-section to inspect coordinates (click to lock)";
         if (renderMode === '2d') renderCurrentVoxelData();
         else if (renderMode === '2d3d') {
           renderLinked2dProfileCanvases();
@@ -3525,9 +3556,17 @@ __DATA_SCRIPTS_HTML__
   }
 
   function setSampleSlice2dAxis(sampleIdx, axis) {
+    const meta = getMeta() || {};
+    const vMeta = window.VOL3D_META;
+    const nx = (vMeta && vMeta.nx) || meta.nx || 64;
+    const ny = (vMeta && vMeta.ny) || meta.ny || 64;
     const st = getSampleSlice2dState(sampleIdx);
     st.axis = (axis === 'sn') ? 'sn' : 'ew';
-    hoverCell = null;
+    // Keep 2D screen (ix, iz) coordinates pinned across E-W / S-N switch
+    if (hoverCell) {
+      const nHoriz = (st.axis === 'sn' ? ny : nx);
+      hoverCell.ix = Math.max(0, Math.min(nHoriz - 1, hoverCell.ix));
+    }
     updateMetaDisplay();
     renderCurrentVoxelData();
     renderProfileCanvas();
@@ -3543,7 +3582,11 @@ __DATA_SCRIPTS_HTML__
     const clamped = Math.max(0, Math.min(maxIdx, idx));
     if (st.axis === 'sn') st.sn = clamped;
     else st.ew = clamped;
-    hoverCell = null;
+    // Keep 2D screen (ix, iz) coordinates pinned while sweeping the profile plane
+    if (hoverCell) {
+      const nHoriz = (st.axis === 'sn' ? ny : nx);
+      hoverCell.ix = Math.max(0, Math.min(nHoriz - 1, hoverCell.ix));
+    }
     updateMetaDisplay();
     renderCurrentVoxelData();
     renderProfileCanvas();
@@ -3559,7 +3602,6 @@ __DATA_SCRIPTS_HTML__
     const st = getSampleSlice2dState(sampleIdx);
     if (st.axis === 'sn') st.sn = st.defaultSn;
     else st.ew = st.defaultEw;
-    hoverCell = null;
     updateMetaDisplay();
     renderCurrentVoxelData();
     renderProfileCanvas();
@@ -4212,9 +4254,11 @@ void main() {
           if (uShowTerrain == 0 || uvwS.z >= terrS - 0.004) {
             float b = min(1.0 - horizAbs, (0.5 - abs(ps.z)) * 2.0);
             float bTerr = (uShowTerrain == 1) ? abs(uvwS.z - terrS) : 1.0;
-            float edgeFrame = (b < 0.028) ? (1.0 - smoothstep(0.010, 0.028, b)) * 0.80 : 0.0;
-            float edgeTerr = (uShowTerrain == 1 && bTerr < 0.024) ? (1.0 - smoothstep(0.006, 0.024, bTerr)) * 0.85 : 0.0;
-            float aBest = max(edgeFrame, edgeTerr);
+            float edgeFrame = (b < 0.042) ? (1.0 - smoothstep(0.014, 0.042, b)) * 0.92 : 0.0;
+            float edgeTerr = (uShowTerrain == 1 && bTerr < 0.032) ? (1.0 - smoothstep(0.008, 0.032, bTerr)) * 0.95 : 0.0;
+            // Subtle translucent tinted plane fill so the active 2D profile plane is clearly readable in 3D
+            float fillPlane = 0.09;
+            float aBest = max(fillPlane, max(edgeFrame, edgeTerr));
             if (aBest > 0.005) {
               tSlice = ts;
               sliceEdgeAlpha = aBest;
@@ -5979,7 +6023,8 @@ void main() {
     }
   }
 
-  function onCanvasHover(e) {
+  function onCanvasHover(e, forceUpdate = false) {
+    if (crosshairLocked && !forceUpdate) return;
     const isLinked2dCanvas = (e.target === cvsTruth2d || e.target === cvsPred2d);
     if (renderMode === '3d' && e.target !== cvsProfile) return;
     if (renderMode === '2d3d' && !isLinked2dCanvas && e.target !== cvsProfile) return;
@@ -6036,21 +6081,21 @@ void main() {
       }
 
       if (isAir) {
-        voxelHoverPill.textContent = `${hAxis} = ${xKm} km | Depth = ${zM} m (AIR above relief: surface at ${terrM} m)`;
+        voxelHoverPill.textContent = `${hAxis} = ${xKm} km | Depth = ${zM} m (AIR above relief: surface at ${terrM} m)${crosshairLocked ? ' [LOCKED]' : ''}`;
       } else if (!pSlice.length) {
         const lithoTag = (colormapMode === 'lithology') ? ` [${getLithologyName(tVal)}]` : '';
-        voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${lithoTag}`;
+        voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${lithoTag}${crosshairLocked ? ' [LOCKED]' : ''}`;
       } else {
         const pLitho = (colormapMode === 'lithology') ? ` [${getLithologyName(pVal)}]` : '';
         const tLitho = (colormapMode === 'lithology') ? ` [${getLithologyName(tVal)}]` : '';
-        voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Pred: ${pVal > 0 ? '+' : ''}${pVal.toFixed(3)} g/cm\u00b3${pLitho} | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${tLitho} | Diff: ${diffVal > 0 ? '+' : ''}${diffVal.toFixed(3)}`;
+        voxelHoverPill.textContent = `${hAxis} = ${xKm} km, Depth = ${zM} m | Pred: ${pVal > 0 ? '+' : ''}${pVal.toFixed(3)} g/cm\u00b3${pLitho} | Truth: ${tVal > 0 ? '+' : ''}${tVal.toFixed(3)} g/cm\u00b3${tLitho} | Diff: ${diffVal > 0 ? '+' : ''}${diffVal.toFixed(3)}${crosshairLocked ? ' [LOCKED]' : ''}`;
       }
     }
 
     if (obsProf && obsProf.length) {
       const gzVal = obsProf[ix] != null ? obsProf[ix].toFixed(2) : '--';
       const predTxt = (predProf && predProf.length && predProf[ix] != null) ? ` | Inv gz = ${predProf[ix].toFixed(2)} mGal` : '';
-      profileHoverVal.textContent = `Profile ${hAxis} = ${xKm} km | Obs gz = ${gzVal} mGal${predTxt} | Relief Depth = ${terrM} m`;
+      profileHoverVal.textContent = `Profile ${hAxis} = ${xKm} km | Obs gz = ${gzVal} mGal${predTxt} | Relief Depth = ${terrM} m${crosshairLocked ? ' [LOCKED]' : ''}`;
     }
 
     if (renderMode === '2d') renderCurrentVoxelData();
