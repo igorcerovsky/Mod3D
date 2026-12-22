@@ -28,5 +28,20 @@ window.DEMO_P_MODELS = [
       "polish_iou": 0.6646,
       "polish_misfit": 0.0243
     }
+  },
+  {
+    "id": "p2_hard",
+    "label": "p2 Hard (Residual Spawning + LW Equilibrium, T=9)",
+    "file": "demo_p2_hard.js",
+    "best_epoch": 248,
+    "n_samples": 32,
+    "metrics": {
+      "iou_3d": 0.6093,
+      "cnt_acc": 0.9375,
+      "misfit_hard": 0.0662,
+      "rho_mae": 0.1861,
+      "polish_iou": 0.6166,
+      "polish_misfit": 0.0303
+    }
   }
 ];

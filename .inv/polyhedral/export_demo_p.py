@@ -652,6 +652,7 @@ def evaluate_p1_checkpoint_to_bundle(
     seed: int = 500021,
     batch_size: int = 8,
     device: torch.device | None = None,
+    adaptive_stop: bool = False,
 ) -> tuple[dict, dict]:
     """Evaluate a ``p1`` checkpoint (default CPU, zero MPS impact) into a static demo bundle."""
     dev = device if device is not None else torch.device("cpu")
@@ -699,7 +700,7 @@ def evaluate_p1_checkpoint_to_bundle(
         if is_p2:
             out = model(
                 syn["obs_gz"], syn["terrain"], syn["stations"],
-                prior_vec=syn["prior_vec"], n_evo_steps=p2_eval_steps, adaptive_stop=True,
+                prior_vec=syn["prior_vec"], n_evo_steps=p2_eval_steps, adaptive_stop=adaptive_stop,
             )
         else:
             out = model(syn["obs_gz"], syn["terrain"], syn["stations"], prior_vec=syn["prior_vec"])
@@ -939,6 +940,7 @@ def export_p_demo(
     seed: int = 500021,
     append: bool = False,
     prepend: bool = False,
+    adaptive_stop: bool = False,
 ) -> dict:
     """Export ``p``-tier models and refresh ``polyhedral.html``, ``voxel.html``, and ``index.html``."""
     os.makedirs(out_dir, exist_ok=True)
@@ -962,6 +964,7 @@ def export_p_demo(
             polish_steps=polish_steps,
             seed=seed + idx * 1000,
             device=torch.device("cpu"),
+            adaptive_stop=adaptive_stop,
         )
         dt = time.perf_counter() - t0
         fname = f"demo_{mid}.js"
@@ -1055,6 +1058,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--threads", type=int, default=2, help="CPU threads (keeps active MPS training unaffected)")
     p.add_argument("--append", action="store_true")
     p.add_argument("--prepend", action="store_true")
+    p.add_argument("--adaptive-stop", action="store_true", help="Enable p2 adaptive LW-residual early stopping (default: fixed full T)")
     args = p.parse_args(argv)
 
     torch.set_num_threads(max(1, int(args.threads)))
@@ -1067,6 +1071,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
         append=args.append,
         prepend=args.prepend,
+        adaptive_stop=args.adaptive_stop,
     )
     print(
         f"Demo updated in {res['out_dir']} | index.html + voxel.html ({len(res['v_models'])} v-tier) + "
