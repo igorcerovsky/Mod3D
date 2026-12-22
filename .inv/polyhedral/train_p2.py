@@ -253,7 +253,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--train-evo-range", type=int, nargs=2, default=(5, 9), metavar=("MIN_T", "MAX_T"),
                    help="Randomize per-batch training rollout depth in [MIN_T, MAX_T] for equilibrium stability")
     p.add_argument("--eval-max-steps", type=int, default=9,
-                   help="Max evolution horizon during adaptive Morozov-discrepancy validation")
+                   help="Max evolution horizon during validation")
+    p.add_argument("--no-adaptive-stop", action="store_true",
+                   help="Disable 0.998 monotonic LW-residual early stopping during validation (evaluate full eval-max-steps)")
     p.add_argument("--spawn-before", type=int, nargs="+", default=[2, 3],
                    help="Evolution step indices immediately preceded by a residual-driven seed spawn")
     p.add_argument("--nms-radius", type=float, default=280.0, help="t=0 spatial NMS radius [m] on 24x24 salience")
@@ -290,6 +292,8 @@ def main(argv: list[str] | None = None) -> None:
     explicit_evo_steps = any(a == "--evo-steps" or a.startswith("--evo-steps=") for a in raw_argv)
     explicit_train_range = any(a == "--train-evo-range" or a.startswith("--train-evo-range=") for a in raw_argv)
     explicit_eval_max = any(a == "--eval-max-steps" or a.startswith("--eval-max-steps=") for a in raw_argv)
+    explicit_stop_flag = any(a == "--no-adaptive-stop" for a in raw_argv)
+    eval_adaptive_stop = not bool(args.no_adaptive_stop)
     if explicit_evo_steps and not explicit_train_range:
         args.train_evo_range = (int(args.evo_steps), int(args.evo_steps))
     if explicit_evo_steps and not explicit_eval_max:
@@ -323,6 +327,8 @@ def main(argv: list[str] | None = None) -> None:
             args.evo_steps = int(mk["n_evo_steps"])
         if "eval_max_steps" in ckpt and not explicit_eval_max:
             eval_t_max = int(ckpt["eval_max_steps"])
+        if "eval_adaptive_stop" in ckpt and not explicit_stop_flag:
+            eval_adaptive_stop = bool(ckpt["eval_adaptive_stop"])
         if "train_evo_range" in ckpt and not explicit_train_range and isinstance(ckpt["train_evo_range"], (list, tuple)):
             tr_t_min, tr_t_max = int(ckpt["train_evo_range"][0]), int(ckpt["train_evo_range"][1])
 
@@ -341,11 +347,12 @@ def main(argv: list[str] | None = None) -> None:
     criterion = PolyhedralAmoebaLossV2(cfg=cfg, lambda_res_sal=args.lambda_res_sal).to(device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    stop_lbl = "Morozov LW stop" if eval_adaptive_stop else "fixed full T"
     print(
         f"p2 PolyhedralAmoebaNetV2 | device={device} | params={n_params / 1e6:.2f}M | "
-        f"grid={args.grid_n}x{args.grid_n} | slots={args.k_init}->{args.max_slots} (spawn@{list(model.spawn_before_steps)}) | "
+        f"grid={args.grid_n}x{args.grid_n} | nms={args.nms_radius:.0f}m | slots={args.k_init}->{args.max_slots} (spawn@{list(model.spawn_before_steps)}) | "
         f"bodies={args.min_bodies}..{args.max_bodies} | hard={args.hard_prob:.2f} clutter={args.clutter_prob:.2f} | "
-        f"train_T={tr_t_min}..{tr_t_max} eval_T<={eval_t_max} (Morozov LW stop) | batch={args.batch_size}x{args.grad_accum}",
+        f"train_T={tr_t_min}..{tr_t_max} eval_T<={eval_t_max} ({stop_lbl}) | batch={args.batch_size}x{args.grad_accum}",
         flush=True,
     )
 
@@ -516,7 +523,7 @@ def main(argv: list[str] | None = None) -> None:
             polish_steps=args.polish_eval_steps,
             vis_max_samples=(min(args.dashboard_samples, args.val_samples) if dash_mon is not None else 0),
             eval_max_steps=eval_t_max,
-            adaptive_stop=True,
+            adaptive_stop=eval_adaptive_stop,
         )
         dt_s = time.perf_counter() - t0
 
@@ -564,6 +571,7 @@ def main(argv: list[str] | None = None) -> None:
             "best_sel": max(best_sel, val_res["sel"]),
             "train_evo_range": [tr_t_min, tr_t_max],
             "eval_max_steps": eval_t_max,
+            "eval_adaptive_stop": eval_adaptive_stop,
             "sched_start_epoch": sched_start,
             "sched_total_epochs": sched_total,
             "sched_lr": sched_lr,
