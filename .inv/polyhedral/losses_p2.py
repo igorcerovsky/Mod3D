@@ -99,7 +99,7 @@ class PolyhedralAmoebaLossV2(nn.Module):
         lambda_rho: float = 1.0,
         lambda_exist: float = 1.0,
         lambda_smooth: float = 0.08,
-        lambda_repulse: float = 0.25,
+        lambda_repulse: float = 1.50,
         lambda_prior: float = 0.50,
         lambda_salience: float = 1.20,
         lambda_res_sal: float = 1.00,

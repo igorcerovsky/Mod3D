@@ -37,6 +37,7 @@ from .amoeba import (
     _fourier_basis,
     amoeba_batch_forward_gz,
     amoeba_batch_smoothness,
+    amoeba_pairwise_overlap_loss,
     build_stacked_prism_faces,
     decode_amoeba_batch,
     sample_map_at_xy,
@@ -948,6 +949,7 @@ def polish_amoeba_state(
     steps: int = 20,
     lr: float = 0.012,
     lambda_smooth: float = 0.08,
+    lambda_overlap: float = 3.50,
     lambda_prior: float = 0.50,
     station_chunk: int = 192,
     hard_gate: bool = True,
@@ -1008,9 +1010,10 @@ def polish_amoeba_state(
         rel_l1 = diff.abs().mean(dim=1) / rms
         l_data = (rel_l2 + 0.25 * rel_l1).mean()
         l_sm = amoeba_batch_smoothness(st, cfg, weights_bk=active_w)
+        l_ov = amoeba_pairwise_overlap_loss(dec, cos_a, sin_a, margin_m=15.0)
         l_tshift = (dec["terrain_shift"] * active_w).mean() * 0.002
 
-        loss = l_data + lambda_smooth * l_sm + l_tshift
+        loss = l_data + lambda_smooth * l_sm + lambda_overlap * l_ov + l_tshift
         if prior_vec is not None:
             has_b = (prior_vec[:, 0] > 0.5).to(dt)
             if float(has_b.sum().item()) > 0.0:

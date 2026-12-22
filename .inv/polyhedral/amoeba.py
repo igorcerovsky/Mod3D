@@ -673,6 +673,108 @@ def amoeba_batch_smoothness(state: AmoebaState, cfg: AmoebaConfig, weights_bk: t
     return (per_body * w).sum() / w_sum
 
 
+def amoeba_pairwise_overlap_loss(
+    decoded: dict[str, torch.Tensor],
+    cos_a: torch.Tensor,
+    sin_a: torch.Tensor,
+    margin_m: float = 15.0,
+) -> torch.Tensor:
+    """Exact differentiable 3D interpenetration penalty across all active pairs ``(i != j)``.
+
+    For every slice ``s`` of body ``i`` at depth ``z_q = z_i[s]``, linearly interpolates body ``j``'s
+    exact horizontal center ``xy_j(z_q)`` and polar contour ``radii_j(z_q)`` at that exact depth
+    ``z_q`` and tests all ``M`` perimeter vertices + center of slice ``s`` against ``r_j(z_q, theta)``.
+    Strictly zero whenever bodies are disjoint by ``>= margin_m`` (even for steeply dipping dikes,
+    mushrooming salt overhangs, and tight contacts/stacks), and strongly penalizes any 3D overlap.
+    """
+    xy = decoded["xy"]                # (B, K, S, 2)
+    z_all = decoded["z_all"]          # (B, K, S)
+    radii = decoded["radii"]          # (B, K, S, M)
+    prob = decoded["exist_prob"]      # (B, K)
+    b, k, s_n, m_n = radii.shape
+    if k < 2:
+        return xy.new_zeros(())
+
+    # Query depths z_q from body i: (B, K_i, 1, S) vs body j's monotonic z_all: (B, 1, K_j, S)
+    z_q = z_all[:, :, None, :].expand(b, k, k, s_n).contiguous()  # (B, K_i, K_j, S)
+    z_j = z_all[:, None, :, :].expand(b, k, k, s_n).contiguous()  # (B, K_i, K_j, S)
+
+    # Smooth vertical containment gate of z_q inside [z_j_top - margin, z_j_bot + margin]
+    z_in_dist = torch.minimum(z_q - z_j[..., :1], z_j[..., -1:] - z_q) + margin_m
+    ov_z = (F.relu(z_in_dist) / max(15.0, margin_m + 15.0)).clamp(0.0, 1.0)  # (B, K_i, K_j, S)
+
+    # Exact bracketing slice index s_idx in [0, S-2] for body j at depth z_q
+    s_idx = (torch.searchsorted(z_j.detach(), z_q.detach(), right=True) - 1).clamp(0, s_n - 2)
+    s_idx1 = s_idx + 1
+
+    z_lo = torch.gather(z_j, -1, s_idx)
+    z_hi = torch.gather(z_j, -1, s_idx1)
+    w_z = ((z_q - z_lo) / (z_hi - z_lo).clamp_min(1e-4)).clamp(0.0, 1.0)  # (B, K_i, K_j, S)
+
+    # Interpolate body j's center xy_j(z_q) -> (B, K_i, K_j, S, 2)
+    xy_j = xy[:, None, :, :, :].expand(b, k, k, s_n, 2)
+    idx_xy0 = s_idx.unsqueeze(-1).expand(b, k, k, s_n, 2)
+    idx_xy1 = s_idx1.unsqueeze(-1).expand(b, k, k, s_n, 2)
+    ctr_j = (1.0 - w_z.unsqueeze(-1)) * torch.gather(xy_j, 3, idx_xy0) + w_z.unsqueeze(-1) * torch.gather(xy_j, 3, idx_xy1)
+
+    # Interpolate body j's radial contour radii_j(z_q) -> (B, K_i, K_j, S, M)
+    rad_j = radii[:, None, :, :, :].expand(b, k, k, s_n, m_n)
+    idx_r0 = s_idx.unsqueeze(-1).expand(b, k, k, s_n, m_n)
+    idx_r1 = s_idx1.unsqueeze(-1).expand(b, k, k, s_n, m_n)
+    r_ring_j = (1.0 - w_z.unsqueeze(-1)) * torch.gather(rad_j, 3, idx_r0) + w_z.unsqueeze(-1) * torch.gather(rad_j, 3, idx_r1)
+
+    # 1. Exact center-to-center directional boundary overlap along u_ij = (ctr_i - ctr_j) / d_ctr:
+    #    ALWAYS produces a strictly outward separating gradient (even when bodies are deeply superimposed)
+    #    and shrinks the exact facing lobes r_i(-u_ij) and r_j(+u_ij).
+    dtheta = 2.0 * math.pi / m_n
+    dcx = xy[:, :, None, :, 0] - ctr_j[..., 0]                  # (B, K_i, K_j, S)
+    dcy = xy[:, :, None, :, 1] - ctr_j[..., 1]                  # (B, K_i, K_j, S)
+    d_ctr = torch.sqrt(dcx * dcx + dcy * dcy + 1e-4)
+
+    def _lookup_r(r_ring: torch.Tensor, ang: torch.Tensor) -> torch.Tensor:
+        pos = (ang % (2.0 * math.pi)) / dtheta
+        m0 = torch.floor(pos).long() % m_n
+        m1 = (m0 + 1) % m_n
+        frac = pos - torch.floor(pos)
+        return (1.0 - frac) * torch.gather(r_ring, -1, m0) + frac * torch.gather(r_ring, -1, m1)
+
+    ang_ji = torch.atan2(dcy, dcx + 1e-6)                       # direction from j -> i
+    ang_ij = ang_ji + math.pi                                   # direction from i -> j
+    r_j_toward_i = _lookup_r(r_ring_j, ang_ji.unsqueeze(-1)).squeeze(-1)
+    r_i_exp = radii[:, :, None, :, :].expand(b, k, k, s_n, m_n)
+    r_i_toward_j = _lookup_r(r_i_exp, ang_ij.unsqueeze(-1)).squeeze(-1)
+
+    pen_sep = (F.relu(r_i_toward_j + r_j_toward_i + margin_m - d_ctr) / 200.0) * ov_z  # (B, K, K, S)
+
+    # 2. Oblique perimeter lobe penetration (for elongated dikes/lobes poking past the center-to-center line),
+    #    gated to the non-crossed half-space so gradients never pull a deeply overlapped body across ctr_j.
+    ca = cos_a.to(device=xy.device, dtype=xy.dtype).view(1, 1, 1, m_n)
+    sa = sin_a.to(device=xy.device, dtype=xy.dtype).view(1, 1, 1, m_n)
+    pts_x = xy[..., 0:1] + radii * ca                           # (B, K_i, S, M)
+    pts_y = xy[..., 1:2] + radii * sa
+    dx = pts_x[:, :, None, :, :] - ctr_j[..., 0:1]              # (B, K_i, K_j, S, M)
+    dy = pts_y[:, :, None, :, :] - ctr_j[..., 1:2]
+    dist = torch.sqrt(dx * dx + dy * dy + 1e-4)
+    ang_p = torch.atan2(dy, dx + 1e-6)
+    r_j_dir = _lookup_r(r_ring_j, ang_p)
+    # Only apply vertex repulsion when vertex has NOT crossed past ctr_j
+    same_side = ((dx * dcx.unsqueeze(-1) + dy * dcy.unsqueeze(-1)) >= 0.0).to(xy.dtype)
+    pen_lobe = (F.relu(r_j_dir + margin_m - dist) / 200.0) * ov_z.unsqueeze(-1) * same_side
+
+    sep_sq = pen_sep * pen_sep + 0.30 * pen_sep
+    lobe_sq = pen_lobe * pen_lobe + 0.25 * pen_lobe
+
+    # Combine center-to-center separation + oblique lobe penetration per ordered pair (i, j)
+    pair_pen = (
+        sep_sq.mean(dim=-1) + 0.50 * sep_sq.amax(dim=-1)
+        + 0.50 * lobe_sq.mean(dim=(-1, -2)) + 0.25 * lobe_sq.amax(dim=(-1, -2))
+    )  # (B, K, K)
+
+    eye = torch.eye(k, device=xy.device, dtype=torch.bool).unsqueeze(0)
+    pair_w = (prob.unsqueeze(2) * prob.unsqueeze(1)).masked_fill(eye, 0.0)
+    return (pair_pen * pair_w).sum() / float(max(1, b))
+
+
 @torch.no_grad()
 def rasterize_decoded_amoeba(
     decoded: dict[str, torch.Tensor],

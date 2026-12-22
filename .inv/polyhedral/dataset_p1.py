@@ -81,7 +81,7 @@ SCENE_TYPES = (
     "abutting_contact",
     "fault_split",
     "vertical_stack",
-    "nested_halo",
+    "zoned_pair",
     "salt_dome_complex",
     "tight_cluster",
     "broad_basin_pluton",
@@ -91,7 +91,7 @@ SCENE_TYPE_LABELS = {
     1: "Contact",
     2: "FaultSplit",
     3: "VertStack",
-    4: "NestedHalo",
+    4: "ZonedPair",
     5: "SaltComplex",
     6: "TightCluster",
     7: "BroadBasin",
@@ -167,6 +167,169 @@ def _local_z_terr(
         ys = np.concatenate([[cy], (cy + np.outer(rs, sa)).ravel()])
         z_max = float(_sample_terrain_bilinear_np(terrain_hw, cfg, xs, ys).max())
     return z_max + max(cfg.min_clearance_m, 18.0)
+
+
+def _sigmoid_np(x: np.ndarray | float) -> np.ndarray | float:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
+
+
+_NP_FOURIER_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _get_fourier_np(n_angles: int, n_harmonics: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    key = (int(n_angles), int(n_harmonics))
+    if key not in _NP_FOURIER_CACHE:
+        angles = np.linspace(0.0, 2.0 * math.pi, n_angles, endpoint=False, dtype=np.float32)
+        cols = [np.ones_like(angles)]
+        for h in range(1, n_harmonics + 1):
+            cols.append(np.cos(h * angles))
+            cols.append(np.sin(h * angles))
+        _NP_FOURIER_CACHE[key] = (np.stack(cols, axis=-1), np.cos(angles), np.sin(angles))
+    return _NP_FOURIER_CACHE[key]
+
+
+def _decode_body_slices_np(
+    bp: dict,
+    cfg: AmoebaConfig,
+    terrain_hw: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact NumPy mirror of ``decode_amoeba_batch`` for one body: returns ``(z_all (S,), xy (S,2), radii (S,M))``."""
+    s_n, m_n = cfg.n_slices, cfg.n_angles
+    basis, cos_a, sin_a = _get_fourier_np(m_n, cfg.n_harmonics)
+    margin_x, margin_y = 0.04 * cfg.domain_x_m, 0.04 * cfg.domain_y_m
+
+    c_sig = _sigmoid_np(bp["center_xy_raw"])
+    base_xy = np.array([
+        margin_x + (cfg.domain_x_m - 2.0 * margin_x) * float(c_sig[0]),
+        margin_y + (cfg.domain_y_m - 2.0 * margin_y) * float(c_sig[1]),
+    ], dtype=np.float32)
+
+    drift_raw = 4.5 * np.tanh(bp["slice_drift_xy"] / 4.5)
+    drift = (drift_raw - drift_raw.mean(axis=0, keepdims=True)) * cfg.scale_m
+    xy = base_xy[None, :] + drift
+    xy[:, 0] = np.clip(xy[:, 0], 0.0, cfg.domain_x_m)
+    xy[:, 1] = np.clip(xy[:, 1], 0.0, cfg.domain_y_m)
+
+    z_terr = float(_sample_terrain_bilinear_np(terrain_hw, cfg, xy[0:1, 0], xy[0:1, 1])[0]) + cfg.min_clearance_m
+    max_z_top = cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1) - 10.0
+    z0_span = max(10.0, max_z_top - z_terr)
+    z0 = z_terr + z0_span * float(_sigmoid_np(float(bp["z_top_raw"])))
+
+    dz = cfg.min_slice_dz_m + (cfg.max_slice_dz_m - cfg.min_slice_dz_m) * _sigmoid_np(bp["dz_raw"])
+    z_cum = np.cumsum(dz)
+    total_h = max(1.0, float(z_cum[-1]))
+    avail_h = max(cfg.min_slice_dz_m * (s_n - 1), cfg.z_floor_m - z0)
+    scale_h = min(1.0, avail_h / total_h)
+    z_all = np.concatenate([[z0], z0 + z_cum * scale_h]).astype(np.float32)
+
+    raw_r = bp["radial_coeffs"] @ basis.T  # (S, M)
+    radii = (cfg.min_radius_m + (cfg.max_radius_m - cfg.min_radius_m) * _sigmoid_np(raw_r)).astype(np.float32)
+
+    # Full-footprint terrain shift (exact mirror of decode_amoeba_batch step 4b)
+    r_fracs = np.array([0.35, 0.70, 1.00], dtype=np.float32)[:, None]
+    z_req_s = np.empty((s_n,), dtype=np.float32)
+    for s in range(s_n):
+        xs = np.concatenate([[xy[s, 0]], (xy[s, 0] + (r_fracs * radii[s][None, :]) * cos_a[None, :]).ravel()])
+        ys = np.concatenate([[xy[s, 1]], (xy[s, 1] + (r_fracs * radii[s][None, :]) * sin_a[None, :]).ravel()])
+        z_req_s[s] = float(_sample_terrain_bilinear_np(terrain_hw, cfg, xs, ys).max()) + cfg.min_clearance_m
+
+    terr_shift = max(0.0, float((z_req_s - z_all).max()))
+    z_shifted = z_all + terr_shift
+    max_top_allow = cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1)
+    z_piv = min(max_top_allow, max(float(z_shifted[0]), float(z_req_s.max())))
+    above = np.maximum(0.0, z_shifted - z_piv)
+    below = np.minimum(z_shifted, z_piv)
+    avail_s = max(1.0, cfg.z_floor_m - z_piv)
+    span_s = max(1.0, float(z_shifted[-1]) - z_piv)
+    alpha_s = min(1.0, avail_s / span_s)
+    z_all = (below + above * alpha_s).astype(np.float32)
+    return z_all, xy, radii
+
+
+def _interp_slice_at_z(
+    z_all: np.ndarray,
+    xy: np.ndarray,
+    radii: np.ndarray,
+    z_q: float,
+) -> tuple[float, float, np.ndarray]:
+    if z_q <= float(z_all[0]):
+        return float(xy[0, 0]), float(xy[0, 1]), radii[0]
+    if z_q >= float(z_all[-1]):
+        return float(xy[-1, 0]), float(xy[-1, 1]), radii[-1]
+    idx = int(np.searchsorted(z_all, z_q, side="right")) - 1
+    idx = max(0, min(len(z_all) - 2, idx))
+    w = (z_q - float(z_all[idx])) / max(1e-6, float(z_all[idx + 1] - z_all[idx]))
+    cx = (1.0 - w) * float(xy[idx, 0]) + w * float(xy[idx + 1, 0])
+    cy = (1.0 - w) * float(xy[idx, 1]) + w * float(xy[idx + 1, 1])
+    rad = (1.0 - w) * radii[idx] + w * radii[idx + 1]
+    return cx, cy, rad
+
+
+def _slice_polygons_overlap_2d(
+    cxa: float, cya: float, ra: np.ndarray,
+    cxb: float, cyb: float, rb: np.ndarray,
+    cos_a: np.ndarray, sin_a: np.ndarray,
+    margin_m: float,
+) -> bool:
+    d_ctr = math.hypot(cxa - cxb, cya - cyb)
+    if d_ctr >= float(ra.max()) + float(rb.max()) + margin_m:
+        return False
+    m_n = len(ra)
+    dtheta = 2.0 * math.pi / m_n
+
+    def _pts_in_poly(px: np.ndarray, py: np.ndarray, cx: float, cy: float, r_ring: np.ndarray) -> bool:
+        dx = px - cx
+        dy = py - cy
+        dist = np.hypot(dx, dy)
+        ang = np.arctan2(dy, dx) % (2.0 * math.pi)
+        pos = ang / dtheta
+        m0 = np.floor(pos).astype(np.int32) % m_n
+        m1 = (m0 + 1) % m_n
+        frac = pos - np.floor(pos)
+        r_dir = (1.0 - frac) * r_ring[m0] + frac * r_ring[m1]
+        return bool(np.any(dist < r_dir + margin_m))
+
+    ax = np.concatenate([[cxa], cxa + ra * cos_a])
+    ay = np.concatenate([[cya], cya + ra * sin_a])
+    if _pts_in_poly(ax, ay, cxb, cyb, rb):
+        return True
+    bx = np.concatenate([[cxb], cxb + rb * cos_a])
+    by = np.concatenate([[cyb], cyb + rb * sin_a])
+    return _pts_in_poly(bx, by, cxa, cya, ra)
+
+
+def _bodies_overlap_3d(bp_a: dict, bp_b: dict, margin_m: float = 24.0) -> bool:
+    """Exact 3D stacked-section polyhedron overlap check with safety margin ``margin_m``."""
+    za, xya, rada = bp_a["_geom"]
+    zb, xyb, radb = bp_b["_geom"]
+    if float(za[-1]) + margin_m <= float(zb[0]) or float(zb[-1]) + margin_m <= float(za[0]):
+        return False
+
+    z_ov_lo = max(float(za[0]), float(zb[0]))
+    z_ov_hi = min(float(za[-1]), float(zb[-1]))
+    if z_ov_hi < z_ov_lo:
+        # Within vertical margin_m gap: test closest end caps against each other
+        z_checks = [0.5 * (z_ov_lo + z_ov_hi)]
+    else:
+        z_checks = list(np.linspace(z_ov_lo, z_ov_hi, 5))
+        for z in za:
+            if z_ov_lo <= float(z) <= z_ov_hi:
+                z_checks.append(float(z))
+        for z in zb:
+            if z_ov_lo <= float(z) <= z_ov_hi:
+                z_checks.append(float(z))
+
+    _, cos_a, sin_a = _get_fourier_np(rada.shape[1], 1)
+    for zq in z_checks:
+        cxa, cya, ra = _interp_slice_at_z(za, xya, rada, zq)
+        cxb, cyb, rb = _interp_slice_at_z(zb, xyb, radb, zq)
+        if _slice_polygons_overlap_2d(cxa, cya, ra, cxb, cyb, rb, cos_a, sin_a, margin_m):
+            return True
+    return False
+
+
+def _overlaps_any(bp: dict, bodies: list[dict], margin_m: float = 24.0) -> bool:
+    return any(_bodies_overlap_3d(bp, other, margin_m=margin_m) for other in bodies)
 
 
 def _pack_body_params(
@@ -247,7 +410,7 @@ def _pack_body_params(
     rho_half = 0.5 * (cfg.rho_max - cfg.rho_min)
     rho_raw = math.atanh(max(-0.995, min(0.995, (rho_c - rho_mid) / rho_half)))
 
-    return {
+    bp = {
         "center_xy_raw": np.array([c_raw_x, c_raw_y], dtype=np.float32),
         "slice_drift_xy": drift_xy,
         "z_top_raw": np.float32(z_top_raw),
@@ -269,6 +432,8 @@ def _pack_body_params(
         "lobe3_ang": float(lobe3_ang),
         "taper": taper.astype(np.float32),
     }
+    bp["_geom"] = _decode_body_slices_np(bp, cfg, terrain_hw)
+    return bp
 
 
 def _sample_single_body_params(
@@ -285,50 +450,14 @@ def _sample_single_body_params(
     forced_rho: float | None = None,
     forced_r_scale: float = 1.0,
     terrain_info: dict | None = None,
-) -> tuple[dict, str]:
-    """Sample unconstrained ``AmoebaState`` parameters for one realistic geological polyhedron."""
+    existing_bodies: list[dict] | None = None,
+    overlap_margin_m: float = 26.0,
+) -> tuple[dict | None, str]:
+    """Sample unconstrained ``AmoebaState`` parameters for one strictly non-overlapping geological polyhedron."""
     arch = archetype if archetype is not None else str(rng.choice(ARCHETYPES, p=ARCHETYPE_WEIGHTS))
     s_n = cfg.n_slices
     margin_x = margin_frac * cfg.domain_x_m
     margin_y = margin_frac * cfg.domain_y_m
-
-    if forced_xy is not None:
-        cx, cy = float(forced_xy[0]), float(forced_xy[1])
-    else:
-        # Geologically coupled placement: sedimentary basins prefer topographic basins/valleys;
-        # dense bedrock/ore targets occasionally anchor beneath mountain massifs.
-        hint_xy = None
-        if terrain_info is not None:
-            if arch == "sediment_basin" and terrain_info.get("basin_xy") is not None and rng.random() < 0.70:
-                hint_xy = terrain_info["basin_xy"]
-            elif arch in ("mafic_intrusion", "ore_body") and terrain_info.get("mountain_xy") is not None and rng.random() < 0.45:
-                hint_xy = terrain_info["mountain_xy"]
-
-        cx, cy = cfg.domain_x_m * 0.5, cfg.domain_y_m * 0.5
-        if hint_xy is not None:
-            jitter = 0.08 * min(cfg.domain_x_m, cfg.domain_y_m)
-            cand_x = float(np.clip(hint_xy[0] + rng.uniform(-jitter, jitter), margin_x, cfg.domain_x_m - margin_x))
-            cand_y = float(np.clip(hint_xy[1] + rng.uniform(-jitter, jitter), margin_y, cfg.domain_y_m - margin_y))
-            ok_hint = all(math.hypot(cand_x - ox, cand_y - oy) >= max(min_sep_m, sep_rad_mult * o_r) for ox, oy, o_r in existing_xy)
-            if ok_hint:
-                cx, cy = cand_x, cand_y
-            else:
-                hint_xy = None
-
-        if hint_xy is None:
-            for _ in range(30):
-                cand_x = float(rng.uniform(margin_x, cfg.domain_x_m - margin_x))
-                cand_y = float(rng.uniform(margin_y, cfg.domain_y_m - margin_y))
-                ok = True
-                for ox, oy, o_r in existing_xy:
-                    if math.hypot(cand_x - ox, cand_y - oy) < max(min_sep_m, sep_rad_mult * o_r):
-                        ok = False
-                        break
-                cx, cy = cand_x, cand_y
-                if ok:
-                    break
-
-    z_terr = _local_z_terr(terrain_hw, cfg, cx, cy)
     s_u = np.linspace(0.0, 1.0, s_n, dtype=np.float32)
 
     ellip_amp = float(rng.uniform(0.0, 0.65))
@@ -336,28 +465,26 @@ def _sample_single_body_params(
     lobe3_amp = float(rng.uniform(0.0, 0.28)) if cfg.n_harmonics >= 3 else 0.0
     lobe3_ang = float(rng.uniform(0.0, 2.0 * math.pi))
     twist_rad = float(rng.uniform(-0.35, 0.35)) if rng.random() < 0.35 else 0.0
-
-    # Depth stratification: occasional deep targets (~25%) to match v14 depth difficulty
     deep_shift = float(rng.uniform(160.0, 380.0)) if rng.random() < 0.22 else 0.0
 
     if arch == "air_cavity":
         rho = float(rng.uniform(-2.67, -2.25))
         r_base = float(rng.uniform(100.0, 260.0))
-        z_top = z_terr + float(rng.uniform(45.0, 260.0)) + 0.5 * deep_shift
+        z_off = float(rng.uniform(45.0, 260.0)) + 0.5 * deep_shift
         height = float(rng.uniform(130.0, 360.0))
         taper = np.sqrt(np.clip(1.0 - 0.55 * (2.0 * s_u - 1.0) ** 2, 0.35, 1.0))
         dip_scale = float(rng.uniform(0.0, 0.9))
     elif arch == "water_cavity":
         rho = float(rng.uniform(-1.82, -1.52))
         r_base = float(rng.uniform(120.0, 300.0))
-        z_top = z_terr + float(rng.uniform(55.0, 310.0)) + 0.6 * deep_shift
+        z_off = float(rng.uniform(55.0, 310.0)) + 0.6 * deep_shift
         height = float(rng.uniform(150.0, 410.0))
         taper = np.sqrt(np.clip(1.0 - 0.50 * (2.0 * s_u - 1.0) ** 2, 0.40, 1.0))
         dip_scale = float(rng.uniform(0.0, 1.1))
     elif arch == "coal_light":
         rho = float(rng.uniform(-1.45, -0.90))
         r_base = float(rng.uniform(170.0, 410.0))
-        z_top = z_terr + float(rng.uniform(60.0, 360.0)) + 0.7 * deep_shift
+        z_off = float(rng.uniform(60.0, 360.0)) + 0.7 * deep_shift
         height = float(rng.uniform(130.0, 380.0))
         taper = 0.75 + 0.25 * np.sin(math.pi * s_u)
         dip_scale = float(rng.uniform(0.2, 1.7))
@@ -365,7 +492,7 @@ def _sample_single_body_params(
     elif arch == "sediment_basin":
         rho = float(rng.uniform(-0.78, -0.20))
         r_base = float(rng.uniform(280.0, 620.0))
-        z_top = z_terr + float(rng.uniform(8.0, 75.0))
+        z_off = float(rng.uniform(12.0, 75.0))
         height = float(rng.uniform(220.0, 560.0))
         taper = np.linspace(1.18, 0.42, s_n, dtype=np.float32)
         dip_scale = float(rng.uniform(0.0, 0.9))
@@ -373,16 +500,15 @@ def _sample_single_body_params(
     elif arch == "salt_dome":
         rho = float(rng.uniform(-0.56, -0.34))
         r_base = float(rng.uniform(210.0, 430.0))
-        z_top = z_terr + float(rng.uniform(75.0, 320.0))
+        z_off = float(rng.uniform(75.0, 320.0))
         height = float(rng.uniform(620.0, 1100.0))
         taper = np.array([0.70, 1.16, 1.08, 0.76, 0.86, 1.14][:s_n], dtype=np.float32)
         dip_scale = float(rng.uniform(0.1, 1.2))
     elif arch == "dike_sill":
-        # Elongated tabular dipping dike or horizontal sheet/sill (3:1 to 4:1 aspect ratio)
         is_dike = bool(rng.random() < 0.60)
         rho = float(rng.uniform(0.32, 1.15)) if rng.random() < 0.78 else float(rng.uniform(-1.35, -0.45))
         r_base = float(rng.uniform(200.0, 420.0))
-        z_top = z_terr + float(rng.uniform(45.0, 320.0)) + 0.5 * deep_shift
+        z_off = float(rng.uniform(45.0, 320.0)) + 0.5 * deep_shift
         height = float(rng.uniform(360.0, 820.0)) if is_dike else float(rng.uniform(130.0, 260.0))
         taper = np.linspace(0.92, 1.06, s_n, dtype=np.float32)
         dip_scale = float(rng.uniform(1.1, 2.7)) if is_dike else float(rng.uniform(0.1, 0.8))
@@ -391,31 +517,61 @@ def _sample_single_body_params(
     elif arch == "mafic_intrusion":
         rho = float(rng.uniform(0.28, 0.80))
         r_base = float(rng.uniform(190.0, 470.0))
-        z_top = z_terr + float(rng.uniform(70.0, 380.0)) + deep_shift
+        z_off = float(rng.uniform(70.0, 380.0)) + deep_shift
         height = float(rng.uniform(260.0, 740.0))
         taper = np.linspace(0.80, 1.14, s_n, dtype=np.float32) * (0.85 + 0.2 * np.sin(math.pi * s_u))
         dip_scale = float(rng.uniform(0.3, 2.1))
     else:  # ore_body
         rho = float(rng.uniform(0.85, 1.72))
         r_base = float(rng.uniform(110.0, 290.0))
-        z_top = z_terr + float(rng.uniform(55.0, 340.0)) + 0.7 * deep_shift
+        z_off = float(rng.uniform(55.0, 340.0)) + 0.7 * deep_shift
         height = float(rng.uniform(160.0, 440.0))
         taper = np.sqrt(np.clip(1.0 - 0.55 * (2.0 * s_u - 1.0) ** 2, 0.35, 1.0))
         dip_scale = float(rng.uniform(0.2, 1.7))
 
     r_base = r_base * float(forced_r_scale)
-    if forced_z_top is not None:
-        z_top = float(forced_z_top)
     if forced_rho is not None:
         rho = float(forced_rho)
-
     dip_ang = float(rng.uniform(0.0, 2.0 * math.pi))
-    bp = _pack_body_params(
-        cfg, terrain_hw, cx, cy, z_top, height, r_base, taper, rho,
-        dip_scale, dip_ang, ellip_amp, ellip_ang, lobe3_amp, lobe3_ang, twist_rad,
-    )
-    existing_xy.append((bp["cx"], bp["cy"], bp["r_base"]))
-    return bp, arch
+
+    # Geologically coupled XY hint (sediment_basin -> topographic basin; mafic/ore -> mountain massif)
+    hint_xy = None
+    if forced_xy is None and terrain_info is not None:
+        if arch == "sediment_basin" and terrain_info.get("basin_xy") is not None and rng.random() < 0.70:
+            hint_xy = terrain_info["basin_xy"]
+        elif arch in ("mafic_intrusion", "ore_body") and terrain_info.get("mountain_xy") is not None and rng.random() < 0.45:
+            hint_xy = terrain_info["mountain_xy"]
+
+    max_tries = 1 if forced_xy is not None else 36
+    for attempt in range(max_tries):
+        if forced_xy is not None:
+            cx, cy = float(forced_xy[0]), float(forced_xy[1])
+        elif attempt == 0 and hint_xy is not None:
+            jitter = 0.08 * min(cfg.domain_x_m, cfg.domain_y_m)
+            cx = float(np.clip(hint_xy[0] + rng.uniform(-jitter, jitter), margin_x, cfg.domain_x_m - margin_x))
+            cy = float(np.clip(hint_xy[1] + rng.uniform(-jitter, jitter), margin_y, cfg.domain_y_m - margin_y))
+        else:
+            cx = float(rng.uniform(margin_x, cfg.domain_x_m - margin_x))
+            cy = float(rng.uniform(margin_y, cfg.domain_y_m - margin_y))
+
+        # Gently shrink radius on late retries in crowded 3-4 body scenes so valid non-overlapping slots fit
+        r_try = r_base * (0.82 if attempt >= 24 else (0.90 if attempt >= 16 else 1.0))
+        if forced_xy is None and existing_xy and attempt < 28:
+            if any(math.hypot(cx - ox, cy - oy) < max(min_sep_m, sep_rad_mult * (o_r + r_try) * 0.65) for ox, oy, o_r in existing_xy):
+                continue
+
+        z_terr = _local_z_terr(terrain_hw, cfg, cx, cy, footprint_r_m=r_try)
+        z_top = float(forced_z_top) if forced_z_top is not None else (z_terr + z_off)
+        bp = _pack_body_params(
+            cfg, terrain_hw, cx, cy, z_top, height, r_try, taper, rho,
+            dip_scale, dip_ang, ellip_amp, ellip_ang, lobe3_amp, lobe3_ang, twist_rad,
+        )
+        if existing_bodies and _overlaps_any(bp, existing_bodies, margin_m=overlap_margin_m):
+            continue
+        existing_xy.append((bp["cx"], bp["cy"], bp["r_base"]))
+        return bp, arch
+
+    return None, arch
 
 
 def _sample_hard_scene(
@@ -437,101 +593,146 @@ def _sample_hard_scene(
     if max_bodies < 2 and regime_id in (1, 2, 3, 4, 5, 6):
         regime_id = 7  # broad_basin_pluton supports 1 body cleanly
 
-    # 1. Abutting zero-gap contact: two contrasting bodies touching edge-to-edge
+    # 1. Abutting close-contact: two contrasting non-overlapping bodies placed tightly side-by-side
     if regime_id == 1:
         pos_arch = str(rng.choice(["mafic_intrusion", "ore_body", "dike_sill"]))
         neg_arch = str(rng.choice(["sediment_basin", "coal_light", "water_cavity", "salt_dome"]))
-        if rng.random() < 0.5:
-            a1, a2 = pos_arch, neg_arch
-        else:
-            a1, a2 = neg_arch, pos_arch
-        cx1 = float(rng.uniform(0.26, 0.74) * cfg.domain_x_m)
-        cy1 = float(rng.uniform(0.26, 0.74) * cfg.domain_y_m)
+        a1, a2 = (pos_arch, neg_arch) if rng.random() < 0.5 else (neg_arch, pos_arch)
+        cx1 = float(rng.uniform(0.28, 0.72) * cfg.domain_x_m)
+        cy1 = float(rng.uniform(0.28, 0.72) * cfg.domain_y_m)
         bp1, arch1 = _sample_single_body_params(
-            rng, cfg, terrain_hw, existing_xy, archetype=a1, forced_xy=(cx1, cy1), forced_r_scale=0.92,
+            rng, cfg, terrain_hw, existing_xy, archetype=a1, forced_xy=(cx1, cy1), forced_r_scale=0.88,
         )
-        # Ensure opposite signs for sharp zero-gap geophysical contact
+        bodies.append(bp1)
+        archs.append(arch1)
+
         rho2 = None
         if arch1 == "dike_sill" and float(bp1["rho"]) < 0.0:
             rho2 = float(rng.uniform(0.40, 1.25))
         elif arch1 == "dike_sill" and float(bp1["rho"]) > 0.0:
             rho2 = float(rng.uniform(-1.35, -0.35))
-        contact_ang = float(rng.uniform(0.0, 2.0 * math.pi))
-        r2_est = float(rng.uniform(160.0, 360.0))
-        gap_factor = float(rng.uniform(0.88, 1.06))  # touching or slight bevel overlap
-        sep = gap_factor * (bp1["r_base"] + r2_est)
-        cx2 = float(np.clip(bp1["cx"] + sep * math.cos(contact_ang), 0.12 * cfg.domain_x_m, 0.88 * cfg.domain_x_m))
-        cy2 = float(np.clip(bp1["cy"] + sep * math.sin(contact_ang), 0.12 * cfg.domain_y_m, 0.88 * cfg.domain_y_m))
         z_top2 = bp1["z_top"] + float(rng.uniform(-70.0, 90.0))
-        bp2, arch2 = _sample_single_body_params(
-            rng, cfg, terrain_hw, existing_xy, archetype=a2,
-            forced_xy=(cx2, cy2), forced_z_top=z_top2, forced_rho=rho2, forced_r_scale=0.88,
-        )
-        bodies.extend([bp1, bp2])
-        archs.extend([arch1, arch2])
+
+        # Step outward along contact_ang until the two bodies are tightly adjacent with zero 3D overlap
+        bp2_ok = None
+        for _ in range(12):
+            contact_ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            r1_max = float(bp1["_geom"][2].max())
+            for mult in (1.05, 1.18, 1.32, 1.50, 1.70, 1.95):
+                sep = mult * (r1_max + 220.0)
+                cx2 = bp1["cx"] + sep * math.cos(contact_ang)
+                cy2 = bp1["cy"] + sep * math.sin(contact_ang)
+                if not (0.10 * cfg.domain_x_m <= cx2 <= 0.90 * cfg.domain_x_m and 0.10 * cfg.domain_y_m <= cy2 <= 0.90 * cfg.domain_y_m):
+                    break
+                cand, arch2 = _sample_single_body_params(
+                    rng, cfg, terrain_hw, existing_xy, archetype=a2,
+                    forced_xy=(cx2, cy2), forced_z_top=z_top2, forced_rho=rho2, forced_r_scale=0.84,
+                    existing_bodies=bodies, overlap_margin_m=26.0,
+                )
+                if cand is not None:
+                    bp2_ok = (cand, arch2)
+                    break
+            if bp2_ok is not None:
+                break
+        if bp2_ok is not None:
+            bodies.append(bp2_ok[0])
+            archs.append(bp2_ok[1])
         if max_bodies >= 3 and rng.random() < 0.40:
-            bp3, arch3 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy, min_sep_m=420.0)
-            bodies.append(bp3)
-            archs.append(arch3)
+            bp3, arch3 = _sample_single_body_params(
+                rng, cfg, terrain_hw, existing_xy, min_sep_m=420.0, existing_bodies=bodies,
+            )
+            if bp3 is not None:
+                bodies.append(bp3)
+                archs.append(arch3)
         return bodies, archs, regime_id
 
-    # 2. Planar fault split: one parent body offset across a fault into hanging/footwall halves
+    # 2. Planar fault split: one parent body offset cleanly across a fault into non-overlapping blocks
     if regime_id == 2:
         arch = str(rng.choice(["mafic_intrusion", "coal_light", "ore_body", "dike_sill", "sediment_basin"]))
-        cx0 = float(rng.uniform(0.28, 0.72) * cfg.domain_x_m)
-        cy0 = float(rng.uniform(0.28, 0.72) * cfg.domain_y_m)
+        cx0 = float(rng.uniform(0.30, 0.70) * cfg.domain_x_m)
+        cy0 = float(rng.uniform(0.30, 0.70) * cfg.domain_y_m)
         bp_base, arch = _sample_single_body_params(
-            rng, cfg, terrain_hw, existing_xy, archetype=arch, forced_xy=(cx0, cy0), forced_r_scale=0.78,
+            rng, cfg, terrain_hw, existing_xy, archetype=arch, forced_xy=(cx0, cy0), forced_r_scale=0.72,
         )
-        existing_xy.pop()  # will append the two faulted blocks
-        fault_ang = float(rng.uniform(0.0, 2.0 * math.pi))
-        heave = float(rng.uniform(1.05, 1.55)) * bp_base["r_base"]
-        throw_z = float(rng.uniform(110.0, 290.0)) * (1.0 if rng.random() < 0.5 else -1.0)
-        hx = 0.5 * heave * math.cos(fault_ang)
-        hy = 0.5 * heave * math.sin(fault_ang)
-
-        z1 = bp_base["z_top"]
-        z2 = bp_base["z_top"] + throw_z
-        if z2 < _local_z_terr(terrain_hw, cfg, cx0 + hx, cy0 + hy) + 25.0:
-            shift_down = (_local_z_terr(terrain_hw, cfg, cx0 + hx, cy0 + hy) + 35.0) - z2
-            z1 += shift_down
-            z2 += shift_down
-
+        existing_xy.pop()
+        r_max_base = float(bp_base["_geom"][2].max())
         rho_shared = float(bp_base["rho"])
-        bp1 = _pack_body_params(
-            cfg, terrain_hw, cx0 - hx, cy0 - hy, z1, bp_base["height"],
-            bp_base["r_base"], bp_base["taper"], rho_shared,
-            bp_base["dip_scale"], bp_base["dip_ang"],
-            bp_base["ellip_amp"], bp_base["ellip_ang"],
-            bp_base["lobe3_amp"], bp_base["lobe3_ang"],
-        )
-        bp2 = _pack_body_params(
-            cfg, terrain_hw, cx0 + hx, cy0 + hy, z2,
-            bp_base["height"] * float(rng.uniform(0.88, 1.12)),
-            bp_base["r_base"] * float(rng.uniform(0.88, 1.12)),
-            bp_base["taper"], rho_shared * float(rng.uniform(0.95, 1.05)),
-            bp_base["dip_scale"], bp_base["dip_ang"],
-            bp_base["ellip_amp"], bp_base["ellip_ang"],
-            bp_base["lobe3_amp"], bp_base["lobe3_ang"],
-        )
-        existing_xy.extend([(bp1["cx"], bp1["cy"], bp1["r_base"]), (bp2["cx"], bp2["cy"], bp2["r_base"])])
-        bodies.extend([bp1, bp2])
-        archs.extend([arch, arch])
+        h2_mult = float(rng.uniform(0.88, 1.12))
+        r2_mult = float(rng.uniform(0.88, 1.12))
+        rho2_mult = float(rng.uniform(0.95, 1.05))
+
+        pair_ok = None
+        for _ in range(12):
+            fault_ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            throw_z = float(rng.uniform(110.0, 290.0)) * (1.0 if rng.random() < 0.5 else -1.0)
+            for h_mult in (1.95, 2.20, 2.50, 2.85, 3.20):
+                heave = h_mult * max(bp_base["r_base"], r_max_base)
+                hx = 0.5 * heave * math.cos(fault_ang)
+                hy = 0.5 * heave * math.sin(fault_ang)
+                x1, y1 = cx0 - hx, cy0 - hy
+                x2, y2 = cx0 + hx, cy0 + hy
+                if not (
+                    0.09 * cfg.domain_x_m <= x1 <= 0.91 * cfg.domain_x_m
+                    and 0.09 * cfg.domain_y_m <= y1 <= 0.91 * cfg.domain_y_m
+                    and 0.09 * cfg.domain_x_m <= x2 <= 0.91 * cfg.domain_x_m
+                    and 0.09 * cfg.domain_y_m <= y2 <= 0.91 * cfg.domain_y_m
+                ):
+                    break
+                z1 = bp_base["z_top"]
+                z2 = bp_base["z_top"] + throw_z
+                zt2 = _local_z_terr(terrain_hw, cfg, x2, y2, footprint_r_m=r_max_base)
+                if z2 < zt2 + 25.0:
+                    shift_down = (zt2 + 35.0) - z2
+                    z1 += shift_down
+                    z2 += shift_down
+                bp1 = _pack_body_params(
+                    cfg, terrain_hw, x1, y1, z1, bp_base["height"],
+                    bp_base["r_base"], bp_base["taper"], rho_shared,
+                    bp_base["dip_scale"], bp_base["dip_ang"],
+                    bp_base["ellip_amp"], bp_base["ellip_ang"],
+                    bp_base["lobe3_amp"], bp_base["lobe3_ang"],
+                )
+                bp2 = _pack_body_params(
+                    cfg, terrain_hw, x2, y2, z2,
+                    bp_base["height"] * h2_mult,
+                    bp_base["r_base"] * r2_mult,
+                    bp_base["taper"], rho_shared * rho2_mult,
+                    bp_base["dip_scale"], bp_base["dip_ang"],
+                    bp_base["ellip_amp"], bp_base["ellip_ang"],
+                    bp_base["lobe3_amp"], bp_base["lobe3_ang"],
+                )
+                if not _bodies_overlap_3d(bp1, bp2, margin_m=26.0):
+                    pair_ok = (bp1, bp2)
+                    break
+            if pair_ok is not None:
+                break
+        if pair_ok is not None:
+            bp1, bp2 = pair_ok
+            existing_xy.extend([(bp1["cx"], bp1["cy"], bp1["r_base"]), (bp2["cx"], bp2["cy"], bp2["r_base"])])
+            bodies.extend([bp1, bp2])
+            archs.extend([arch, arch])
+        else:
+            existing_xy.append((bp_base["cx"], bp_base["cy"], bp_base["r_base"]))
+            bodies.append(bp_base)
+            archs.append(arch)
         if max_bodies >= 3 and rng.random() < 0.35:
-            bp3, arch3 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy, min_sep_m=420.0)
-            bodies.append(bp3)
-            archs.append(arch3)
+            bp3, arch3 = _sample_single_body_params(
+                rng, cfg, terrain_hw, existing_xy, min_sep_m=420.0, existing_bodies=bodies,
+            )
+            if bp3 is not None:
+                bodies.append(bp3)
+                archs.append(arch3)
         return bodies, archs, regime_id
 
-    # 3. Vertical stack: shallow body directly above or partially overlapping a deeper body
+    # 3. Vertical stack: shallow body strictly above a deeper non-overlapping body
     if regime_id == 3:
         cx1 = float(rng.uniform(0.22, 0.78) * cfg.domain_x_m)
         cy1 = float(rng.uniform(0.22, 0.78) * cfg.domain_y_m)
-        z_t1 = _local_z_terr(terrain_hw, cfg, cx1, cy1)
+        z_t1 = _local_z_terr(terrain_hw, cfg, cx1, cy1, footprint_r_m=280.0)
         a_sh = str(rng.choice(["sediment_basin", "coal_light", "water_cavity", "mafic_intrusion", "ore_body"]))
-        z_sh = z_t1 + float(rng.uniform(20.0, 140.0))
-        h_sh = float(rng.uniform(140.0, 270.0))
-        r_sh = float(rng.uniform(150.0, 320.0))
+        z_sh = z_t1 + float(rng.uniform(20.0, 120.0))
+        h_sh = float(rng.uniform(140.0, 260.0))
+        r_sh = float(rng.uniform(150.0, 310.0))
         rho_sh = (
             float(rng.uniform(-1.65, -0.35))
             if a_sh in ("sediment_basin", "coal_light", "water_cavity")
@@ -544,16 +745,19 @@ def _sample_hard_scene(
             float(rng.uniform(0.0, 0.55)), float(rng.uniform(0.0, math.pi)),
             float(rng.uniform(0.0, 0.20)), float(rng.uniform(0.0, 2.0 * math.pi)),
         )
+        bodies.append(bp_sh)
+        archs.append(a_sh)
+        existing_xy.append((bp_sh["cx"], bp_sh["cy"], bp_sh["r_base"]))
 
-        # Deeper body below shallow body with small XY offset (0..260 m)
+        # Deeper body strictly below bp_sh's actual decoded bottom depth + vertical clearance
+        z_sh_bot = float(bp_sh["_geom"][0][-1])
         off_r = float(rng.uniform(0.0, 260.0))
         off_a = float(rng.uniform(0.0, 2.0 * math.pi))
         cx2 = float(np.clip(cx1 + off_r * math.cos(off_a), 0.14 * cfg.domain_x_m, 0.86 * cfg.domain_x_m))
         cy2 = float(np.clip(cy1 + off_r * math.sin(off_a), 0.14 * cfg.domain_y_m, 0.86 * cfg.domain_y_m))
-        z_dp = bp_sh["z_top"] + bp_sh["height"] + float(rng.uniform(60.0, 200.0))
-        h_dp = float(rng.uniform(280.0, 560.0))
-        r_dp = float(rng.uniform(240.0, 480.0))
-        # 65% opposite-sign (hardest gravity cancellation), 35% same-sign
+        z_dp = z_sh_bot + float(rng.uniform(55.0, 180.0))
+        h_dp = float(rng.uniform(260.0, 520.0))
+        r_dp = float(rng.uniform(230.0, 460.0))
         if rng.random() < 0.65:
             if rho_sh < 0.0:
                 a_dp = "mafic_intrusion" if rng.random() < 0.6 else "ore_body"
@@ -565,83 +769,145 @@ def _sample_hard_scene(
             a_dp = "mafic_intrusion" if rho_sh > 0.0 else "coal_light"
             rho_dp = float(rng.uniform(0.40, 1.15)) if rho_sh > 0.0 else float(rng.uniform(-1.25, -0.40))
         taper_dp = np.linspace(0.85, 1.12, s_n, dtype=np.float32)
-        bp_dp = _pack_body_params(
-            cfg, terrain_hw, cx2, cy2, z_dp, h_dp, r_dp, taper_dp, rho_dp,
-            float(rng.uniform(0.1, 1.3)), float(rng.uniform(0.0, 2.0 * math.pi)),
-            float(rng.uniform(0.0, 0.55)), float(rng.uniform(0.0, math.pi)),
-            float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
-        )
-        existing_xy.extend([(bp_sh["cx"], bp_sh["cy"], bp_sh["r_base"]), (bp_dp["cx"], bp_dp["cy"], bp_dp["r_base"])])
-        bodies.extend([bp_sh, bp_dp])
-        archs.extend([a_sh, a_dp])
+        if z_dp < cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1) - 60.0:
+            bp_dp = _pack_body_params(
+                cfg, terrain_hw, cx2, cy2, z_dp, h_dp, r_dp, taper_dp, rho_dp,
+                float(rng.uniform(0.1, 1.3)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                float(rng.uniform(0.0, 0.55)), float(rng.uniform(0.0, math.pi)),
+                float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
+            )
+            if not _overlaps_any(bp_dp, bodies, margin_m=26.0):
+                existing_xy.append((bp_dp["cx"], bp_dp["cy"], bp_dp["r_base"]))
+                bodies.append(bp_dp)
+                archs.append(a_dp)
         if max_bodies >= 3 and rng.random() < 0.35:
-            bp3, arch3 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy, min_sep_m=460.0)
-            bodies.append(bp3)
-            archs.append(arch3)
+            bp3, arch3 = _sample_single_body_params(
+                rng, cfg, terrain_hw, existing_xy, min_sep_m=460.0, existing_bodies=bodies,
+            )
+            if bp3 is not None:
+                bodies.append(bp3)
+                archs.append(arch3)
         return bodies, archs, regime_id
 
-    # 4. Nested core-in-host envelope (exact additive linear superposition: rho_host + rho_inner_delta)
+    # 4. Zoned same-sign complex: compact high-contrast core cleanly adjacent to or directly
+    #    underlying a broader lower-contrast alteration/basin lobe (STRICTLY non-overlapping!)
     if regime_id == 4:
-        cx = float(rng.uniform(0.24, 0.76) * cfg.domain_x_m)
-        cy = float(rng.uniform(0.24, 0.76) * cfg.domain_y_m)
-        z_t = _local_z_terr(terrain_hw, cfg, cx, cy)
-        r_host = float(rng.uniform(320.0, 560.0))
-        h_host = float(rng.uniform(420.0, 740.0))
-        z_host = z_t + float(rng.uniform(40.0, 220.0))
+        cx = float(rng.uniform(0.26, 0.74) * cfg.domain_x_m)
+        cy = float(rng.uniform(0.26, 0.74) * cfg.domain_y_m)
+        z_t = _local_z_terr(terrain_hw, cfg, cx, cy, footprint_r_m=380.0)
         if rng.random() < 0.55:
-            # High-grade ore core inside broader mafic alteration halo
             arch_h, arch_c = "mafic_intrusion", "ore_body"
             rho_host = float(rng.uniform(0.28, 0.58))
-            rho_inner = float(rng.uniform(0.65, 1.15))  # total core density = rho_host + rho_inner
+            rho_core = float(rng.uniform(0.95, 1.65))
         else:
-            # Air/water cavity or dense coal pocket nested inside broader sediment basin
             arch_h = "sediment_basin"
             arch_c = "air_cavity" if rng.random() < 0.5 else "water_cavity"
             rho_host = float(rng.uniform(-0.55, -0.22))
-            rho_inner = float(rng.uniform(-1.95, -1.05))  # total core density = rho_host + rho_inner
+            rho_core = float(rng.uniform(-2.55, -1.60))
 
-        taper_h = np.sqrt(np.clip(1.0 - 0.35 * (2.0 * s_u - 1.0) ** 2, 0.55, 1.0))
-        bp_host = _pack_body_params(
-            cfg, terrain_hw, cx, cy, z_host, h_host, r_host, taper_h, rho_host,
-            float(rng.uniform(0.0, 0.9)), float(rng.uniform(0.0, 2.0 * math.pi)),
-            float(rng.uniform(0.0, 0.45)), float(rng.uniform(0.0, math.pi)),
-            float(rng.uniform(0.0, 0.24)), float(rng.uniform(0.0, 2.0 * math.pi)),
-        )
-        # Inner core slightly offset inside host volume
-        off_r = float(rng.uniform(0.0, 0.25 * r_host))
-        off_a = float(rng.uniform(0.0, 2.0 * math.pi))
-        r_core = float(rng.uniform(0.32, 0.50)) * r_host
-        h_core = float(rng.uniform(0.38, 0.58)) * bp_host["height"]
-        z_core = bp_host["z_top"] + float(rng.uniform(0.15, 0.38)) * (bp_host["height"] - h_core)
-        taper_c = np.sqrt(np.clip(1.0 - 0.55 * (2.0 * s_u - 1.0) ** 2, 0.38, 1.0))
-        bp_core = _pack_body_params(
-            cfg, terrain_hw, cx + off_r * math.cos(off_a), cy + off_r * math.sin(off_a),
-            z_core, h_core, r_core, taper_c, rho_inner,
-            float(rng.uniform(0.0, 0.6)), float(rng.uniform(0.0, 2.0 * math.pi)),
-            float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
-        )
-        existing_xy.append((bp_host["cx"], bp_host["cy"], bp_host["r_base"]))
-        bodies.extend([bp_host, bp_core])
-        archs.extend([arch_h, arch_c])
+        vertical_zone = bool(rng.random() < 0.50)
+        if vertical_zone:
+            # Compact high-contrast ore/cavity zone cleanly below or above broader host lobe
+            r_host = float(rng.uniform(280.0, 480.0))
+            h_host = float(rng.uniform(220.0, 360.0))
+            z_host = z_t + float(rng.uniform(25.0, 120.0))
+            taper_h = np.sqrt(np.clip(1.0 - 0.35 * (2.0 * s_u - 1.0) ** 2, 0.55, 1.0))
+            bp_host = _pack_body_params(
+                cfg, terrain_hw, cx, cy, z_host, h_host, r_host, taper_h, rho_host,
+                float(rng.uniform(0.0, 0.8)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                float(rng.uniform(0.0, 0.40)), float(rng.uniform(0.0, math.pi)),
+                float(rng.uniform(0.0, 0.20)), float(rng.uniform(0.0, 2.0 * math.pi)),
+            )
+            bodies.append(bp_host)
+            archs.append(arch_h)
+            existing_xy.append((bp_host["cx"], bp_host["cy"], bp_host["r_base"]))
+
+            z_core = float(bp_host["_geom"][0][-1]) + float(rng.uniform(45.0, 120.0))
+            r_core = float(rng.uniform(130.0, 230.0))
+            h_core = float(rng.uniform(180.0, 340.0))
+            off_r = float(rng.uniform(0.0, 140.0))
+            off_a = float(rng.uniform(0.0, 2.0 * math.pi))
+            taper_c = np.sqrt(np.clip(1.0 - 0.55 * (2.0 * s_u - 1.0) ** 2, 0.38, 1.0))
+            if z_core < cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1) - 60.0:
+                bp_core = _pack_body_params(
+                    cfg, terrain_hw,
+                    float(np.clip(cx + off_r * math.cos(off_a), 0.14 * cfg.domain_x_m, 0.86 * cfg.domain_x_m)),
+                    float(np.clip(cy + off_r * math.sin(off_a), 0.14 * cfg.domain_y_m, 0.86 * cfg.domain_y_m)),
+                    z_core, h_core, r_core, taper_c, rho_core,
+                    float(rng.uniform(0.0, 0.5)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                    float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
+                )
+                if not _overlaps_any(bp_core, bodies, margin_m=26.0):
+                    bodies.append(bp_core)
+                    archs.append(arch_c)
+                    existing_xy.append((bp_core["cx"], bp_core["cy"], bp_core["r_base"]))
+        else:
+            # Lateral zoned pair: compact high-contrast core abutting broader same-sign host lobe
+            r_host = float(rng.uniform(280.0, 460.0))
+            h_host = float(rng.uniform(320.0, 580.0))
+            z_host = z_t + float(rng.uniform(40.0, 200.0))
+            taper_h = np.sqrt(np.clip(1.0 - 0.35 * (2.0 * s_u - 1.0) ** 2, 0.55, 1.0))
+            bp_host = _pack_body_params(
+                cfg, terrain_hw, cx, cy, z_host, h_host, r_host, taper_h, rho_host,
+                float(rng.uniform(0.0, 0.8)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                float(rng.uniform(0.0, 0.40)), float(rng.uniform(0.0, math.pi)),
+                float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
+            )
+            bodies.append(bp_host)
+            archs.append(arch_h)
+            existing_xy.append((bp_host["cx"], bp_host["cy"], bp_host["r_base"]))
+
+            r_h_max = float(bp_host["_geom"][2].max())
+            r_core = float(rng.uniform(130.0, 230.0))
+            h_core = float(rng.uniform(180.0, 340.0))
+            taper_c = np.sqrt(np.clip(1.0 - 0.55 * (2.0 * s_u - 1.0) ** 2, 0.38, 1.0))
+            for _ in range(10):
+                ang_c = float(rng.uniform(0.0, 2.0 * math.pi))
+                found_c = False
+                for mult in (1.05, 1.18, 1.35, 1.55):
+                    sep_c = mult * (r_h_max + r_core)
+                    ccx = bp_host["cx"] + sep_c * math.cos(ang_c)
+                    ccy = bp_host["cy"] + sep_c * math.sin(ang_c)
+                    if not (0.10 * cfg.domain_x_m <= ccx <= 0.90 * cfg.domain_x_m and 0.10 * cfg.domain_y_m <= ccy <= 0.90 * cfg.domain_y_m):
+                        break
+                    bp_core = _pack_body_params(
+                        cfg, terrain_hw, ccx, ccy,
+                        bp_host["z_top"] + float(rng.uniform(-40.0, 80.0)),
+                        h_core, r_core, taper_c, rho_core,
+                        float(rng.uniform(0.0, 0.5)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                        float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
+                    )
+                    if not _overlaps_any(bp_core, bodies, margin_m=26.0):
+                        bodies.append(bp_core)
+                        archs.append(arch_c)
+                        existing_xy.append((bp_core["cx"], bp_core["cy"], bp_core["r_base"]))
+                        found_c = True
+                        break
+                if found_c:
+                    break
+
         if max_bodies >= 3 and rng.random() < 0.35:
-            bp3, arch3 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy, min_sep_m=480.0)
-            bodies.append(bp3)
-            archs.append(arch3)
+            bp3, arch3 = _sample_single_body_params(
+                rng, cfg, terrain_hw, existing_xy, min_sep_m=480.0, existing_bodies=bodies,
+            )
+            if bp3 is not None:
+                bodies.append(bp3)
+                archs.append(arch3)
         return bodies, archs, regime_id
 
-    # 5. Salt dome complex: rooted mushrooming diapir + anhydrite caprock OR flanking rim-syncline
+    # 5. Salt dome complex: rooted mushrooming diapir + non-overlapping caprock + flanking rim-syncline
     if regime_id == 5:
         cx = float(rng.uniform(0.24, 0.76) * cfg.domain_x_m)
         cy = float(rng.uniform(0.24, 0.76) * cfg.domain_y_m)
-        z_t = _local_z_terr(terrain_hw, cfg, cx, cy)
-        z_salt = z_t + float(rng.uniform(140.0, 320.0))
-        h_salt = float(rng.uniform(680.0, 1120.0))
-        r_salt = float(rng.uniform(230.0, 420.0))
+        z_t = _local_z_terr(terrain_hw, cfg, cx, cy, footprint_r_m=380.0)
+        z_salt = z_t + float(rng.uniform(180.0, 340.0))
+        h_salt = float(rng.uniform(640.0, 1060.0))
+        r_salt = float(rng.uniform(220.0, 400.0))
         rho_salt = float(rng.uniform(-0.56, -0.35))
         taper_salt = np.array([0.68, 1.18, 1.10, 0.74, 0.86, 1.18][:s_n], dtype=np.float32)
         bp_salt = _pack_body_params(
             cfg, terrain_hw, cx, cy, z_salt, h_salt, r_salt, taper_salt, rho_salt,
-            float(rng.uniform(0.0, 1.0)), float(rng.uniform(0.0, 2.0 * math.pi)),
+            float(rng.uniform(0.0, 0.9)), float(rng.uniform(0.0, 2.0 * math.pi)),
             float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
             float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
         )
@@ -649,56 +915,80 @@ def _sample_hard_scene(
         bodies.append(bp_salt)
         archs.append("salt_dome")
 
-        # Dense anhydrite caprock directly over the salt crest
-        if rng.random() < 0.60 and (bp_salt["z_top"] - z_t) >= 120.0:
-            h_cap = float(rng.uniform(100.0, min(175.0, bp_salt["z_top"] - z_t - 15.0)))
-            z_cap = max(z_t + 12.0, bp_salt["z_top"] - h_cap + 10.0)
-            r_cap = float(rng.uniform(0.68, 0.92)) * r_salt
+        # Dense anhydrite caprock strictly ABOVE the salt crest (zero vertical overlap!)
+        z_salt_top = float(bp_salt["_geom"][0][0])
+        z_cap_min = _local_z_terr(terrain_hw, cfg, cx, cy, footprint_r_m=0.9 * r_salt) + 10.0
+        avail_cap = z_salt_top - z_cap_min - 32.0
+        if rng.random() < 0.60 and avail_cap >= 115.0:
+            h_cap = float(rng.uniform(105.0, min(175.0, avail_cap)))
+            z_cap = z_salt_top - h_cap - float(rng.uniform(28.0, min(55.0, max(30.0, z_salt_top - z_cap_min - h_cap))))
+            r_cap = float(rng.uniform(0.65, 0.90)) * r_salt
             rho_cap = float(rng.uniform(0.24, 0.55))
             taper_cap = np.array([0.85, 1.05, 1.08, 1.02, 0.95, 0.82][:s_n], dtype=np.float32)
             bp_cap = _pack_body_params(
                 cfg, terrain_hw, cx, cy, z_cap, h_cap, r_cap, taper_cap, rho_cap,
                 0.0, 0.0, float(rng.uniform(0.0, 0.25)), float(rng.uniform(0.0, math.pi)),
             )
-            bodies.append(bp_cap)
-            archs.append("caprock")
+            if not _overlaps_any(bp_cap, bodies, margin_m=24.0):
+                bodies.append(bp_cap)
+                archs.append("caprock")
 
-        # Flanking rim-syncline basin (if room in max_bodies)
+        # Flanking rim-syncline basin (strictly non-overlapping against salt overhang & caprock)
         if len(bodies) < max_bodies and (len(bodies) == 1 or rng.random() < 0.55):
-            rim_ang = float(rng.uniform(0.0, 2.0 * math.pi))
-            r_rim = float(rng.uniform(220.0, 380.0))
-            sep_rim = float(rng.uniform(1.05, 1.35)) * (r_salt + r_rim)
-            cx_r = float(np.clip(cx + sep_rim * math.cos(rim_ang), 0.12 * cfg.domain_x_m, 0.88 * cfg.domain_x_m))
-            cy_r = float(np.clip(cy + sep_rim * math.sin(rim_ang), 0.12 * cfg.domain_y_m, 0.88 * cfg.domain_y_m))
-            bp_rim, arch_rim = _sample_single_body_params(
-                rng, cfg, terrain_hw, existing_xy, archetype="sediment_basin",
-                forced_xy=(cx_r, cy_r), forced_r_scale=0.80,
-            )
-            bodies.append(bp_rim)
-            archs.append(arch_rim)
+            r_salt_max = float(bp_salt["_geom"][2].max())
+            for _ in range(10):
+                rim_ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                found_rim = False
+                for mult in (1.15, 1.32, 1.50, 1.72):
+                    sep_rim = mult * (r_salt_max + 280.0)
+                    cx_r = cx + sep_rim * math.cos(rim_ang)
+                    cy_r = cy + sep_rim * math.sin(rim_ang)
+                    if not (0.10 * cfg.domain_x_m <= cx_r <= 0.90 * cfg.domain_x_m and 0.10 * cfg.domain_y_m <= cy_r <= 0.90 * cfg.domain_y_m):
+                        break
+                    bp_rim, arch_rim = _sample_single_body_params(
+                        rng, cfg, terrain_hw, existing_xy, archetype="sediment_basin",
+                        forced_xy=(cx_r, cy_r), forced_r_scale=0.76,
+                        existing_bodies=bodies, overlap_margin_m=26.0,
+                    )
+                    if bp_rim is not None:
+                        bodies.append(bp_rim)
+                        archs.append(arch_rim)
+                        found_rim = True
+                        break
+                if found_rim:
+                    break
         return bodies, archs, regime_id
 
-    # 6. Tight multi-body cluster: 3..max_bodies closely spaced mixed-sign targets
+    # 6. Tight multi-body cluster: 2..max_bodies closely spaced, strictly non-overlapping targets
     if regime_id == 6:
         n_cl = int(rng.integers(min(max_bodies, max(2, min_bodies)), max_bodies + 1))
         if max_bodies >= 3:
             n_cl = int(rng.integers(3, max_bodies + 1))
-        # Cluster center so bodies interact strongly in gz
-        cl_cx = float(rng.uniform(0.28, 0.72) * cfg.domain_x_m)
-        cl_cy = float(rng.uniform(0.28, 0.72) * cfg.domain_y_m)
+        cl_cx = float(rng.uniform(0.30, 0.70) * cfg.domain_x_m)
+        cl_cy = float(rng.uniform(0.30, 0.70) * cfg.domain_y_m)
         for m in range(n_cl):
-            ang = (2.0 * math.pi * m / max(1, n_cl)) + float(rng.uniform(-0.45, 0.45))
-            rad = float(rng.uniform(260.0, 540.0)) if n_cl >= 3 else float(rng.uniform(200.0, 380.0))
-            bx = float(np.clip(cl_cx + rad * math.cos(ang), 0.11 * cfg.domain_x_m, 0.89 * cfg.domain_x_m))
-            by = float(np.clip(cl_cy + rad * math.sin(ang), 0.11 * cfg.domain_y_m, 0.89 * cfg.domain_y_m))
-            bp, arch = _sample_single_body_params(
-                rng, cfg, terrain_hw, existing_xy, forced_xy=(bx, by), forced_r_scale=0.80,
-            )
-            bodies.append(bp)
-            archs.append(arch)
+            ang = (2.0 * math.pi * m / max(1, n_cl)) + float(rng.uniform(-0.35, 0.35))
+            for rad in (360.0, 480.0, 620.0, 760.0, 900.0):
+                bx = cl_cx + rad * math.cos(ang)
+                by = cl_cy + rad * math.sin(ang)
+                if not (0.10 * cfg.domain_x_m <= bx <= 0.90 * cfg.domain_x_m and 0.10 * cfg.domain_y_m <= by <= 0.90 * cfg.domain_y_m):
+                    continue
+                bp, arch = _sample_single_body_params(
+                    rng, cfg, terrain_hw, existing_xy, forced_xy=(bx, by), forced_r_scale=0.72,
+                    existing_bodies=bodies, overlap_margin_m=26.0,
+                )
+                if bp is not None:
+                    bodies.append(bp)
+                    archs.append(arch)
+                    break
+        if not bodies:
+            bp0, arch0 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy)
+            if bp0 is not None:
+                bodies.append(bp0)
+                archs.append(arch0)
         return bodies, archs, regime_id
 
-    # 7. Broad asymmetric multi-lobed basin or deep batholith/pluton (+ optional satellite body)
+    # 7. Broad asymmetric multi-lobed basin or deep batholith/pluton (+ optional non-overlapping satellite)
     has_topo_basin = terrain_info is not None and terrain_info.get("basin_xy") is not None
     is_basin = bool(rng.random() < (0.78 if has_topo_basin else 0.55))
     if is_basin and has_topo_basin and rng.random() < 0.80:
@@ -748,10 +1038,12 @@ def _sample_hard_scene(
     if max_bodies >= 2 and rng.random() < 0.65:
         sat_arch = str(rng.choice(["ore_body", "dike_sill", "air_cavity", "water_cavity", "coal_light"]))
         bp_sat, arch_sat = _sample_single_body_params(
-            rng, cfg, terrain_hw, existing_xy, archetype=sat_arch, min_sep_m=480.0, forced_r_scale=0.85,
+            rng, cfg, terrain_hw, existing_xy, archetype=sat_arch, min_sep_m=480.0, forced_r_scale=0.82,
+            existing_bodies=bodies, overlap_margin_m=26.0,
         )
-        bodies.append(bp_sat)
-        archs.append(arch_sat)
+        if bp_sat is not None:
+            bodies.append(bp_sat)
+            archs.append(arch_sat)
     return bodies, archs, 7
 
 
@@ -877,12 +1169,21 @@ class PolyhedralSceneDataset(Dataset):
             for _ in range(n_bodies):
                 bp, arch = _sample_single_body_params(
                     rng, cfg, terrain, existing_xy, terrain_info=terrain_info,
+                    existing_bodies=bodies_list, overlap_margin_m=26.0,
                 )
-                bodies_list.append(bp)
-                archs.append(arch)
+                if bp is not None:
+                    bodies_list.append(bp)
+                    archs.append(arch)
 
-        bodies_list = bodies_list[:k_max]
-        archs = archs[:k_max]
+        # Final belt-and-suspenders non-overlapping invariant across all regimes
+        clean_bodies: list[dict] = []
+        clean_archs: list[str] = []
+        for bp, arch in zip(bodies_list[:k_max], archs[:k_max]):
+            if bp is not None and not _overlaps_any(bp, clean_bodies, margin_m=22.0):
+                clean_bodies.append(bp)
+                clean_archs.append(arch)
+        bodies_list = clean_bodies
+        archs = clean_archs
         rhos: list[float] = []
         for m, bp in enumerate(bodies_list):
             center_xy_raw[m] = bp["center_xy_raw"]
