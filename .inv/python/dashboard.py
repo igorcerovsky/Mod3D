@@ -1584,7 +1584,7 @@ __DATA_SCRIPTS_HTML__
   let gridStartIndex = IS_DEMO_MODE ? 5 : 0;
   let layoutRows = IS_DEMO_MODE ? 2 : 1;
   let layoutCols = IS_DEMO_MODE ? 2 : 1;
-  let renderMode = IS_DEMO_MODE ? '3d' : '2d'; // '2d' or '3d'
+  let renderMode = IS_DEMO_MODE ? '2d3d' : '2d'; // '2d', '3d', or '2d3d'
   let desiredRenderMode = renderMode;
   let applyRenderModeFn = null;
   let lossLogScale = true;
@@ -2527,6 +2527,7 @@ __DATA_SCRIPTS_HTML__
       if (chkShowDiff.checked && !IS_DEMO_MODE && hasVol3dSamples()) ensureVol3dForCurrentEpoch();
       if (currentIndex >= 0) renderCurrentVoxelData();
     });
+    if (IS_DEMO_MODE && chkShowDiff) chkShowDiff.checked = true;
     syncDiffPanelsVisibility();
 
     function setField2dMode(mode, persist) {
