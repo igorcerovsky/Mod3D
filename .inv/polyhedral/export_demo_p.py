@@ -1,11 +1,11 @@
-"""Export standalone static ``p``-tier Polyhedral Neural Amoeba previews into ``.inv/demo``.
+"""Export standalone static ``p``-class Polyhedral Neural Amoeba previews into ``.inv/demo``.
 
 Builds the split multi-paradigm Mod3D ``.inv`` static demo site (works over both ``file://``
 and GitHub Pages):
-  * ``index.html``      — Scientific landing page comparing ``v``-tier (Swin-3D Voxel) and
-                          ``p``-tier (Polyhedral Neural Amoeba) paradigms with 1-click routing
+  * ``index.html``      — Scientific landing page comparing ``v``-class (Swin-3D Voxel) and
+                          ``p``-class (Polyhedral Neural Amoeba) paradigms with 1-click routing
                           and deep-linked model cards.
-  * ``voxel.html``      — Existing ``v``-tier Swin-3D Voxel viewer (reading ``demo_models.js``)
+  * ``voxel.html``      — Existing ``v``-class Swin-3D Voxel viewer (reading ``demo_models.js``)
                           with shared top navigation.
   * ``polyhedral.html`` — Native WebGL2 3D Polyhedral Neural Amoeba viewer (reading
                           ``demo_p_models.js``) with interactive ``Polyhedra | Voxels``,
@@ -74,8 +74,8 @@ def _nav_html(active: str) -> str:
     """Shared top navigation pill matching Mod3D dashboard's Light/Dark theme switch."""
     items = (
         ("overview", "index.html", "Overview"),
-        ("voxel", "voxel.html", "v-tier Voxel"),
-        ("polyhedral", "polyhedral.html", "p-tier Polyhedral"),
+        ("voxel", "voxel.html", "v-class Voxel"),
+        ("polyhedral", "polyhedral.html", "p-class Polyhedral"),
     )
     links = []
     for key, href, label in items:
@@ -101,7 +101,7 @@ def _load_manifest(manifest_path: str) -> list[dict]:
 
 
 def build_demo_landing_html() -> str:
-    """Build the Mod3D ``.inv`` landing page (``index.html``) routing to ``v``-tier and ``p``-tier."""
+    """Build the Mod3D ``.inv`` landing page (``index.html``) routing to ``v``-class and ``p``-class."""
     nav = _nav_html("overview")
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="light">
@@ -243,13 +243,13 @@ def build_demo_landing_html() -> str:
     max-width: 920px;
   }}
 
-  .tier-grid {{
+  .class-grid {{
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
     gap: 16px;
     margin-bottom: 18px;
   }}
-  .tier-card {{
+  .class-card {{
     background: var(--card-bg);
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -261,15 +261,15 @@ def build_demo_landing_html() -> str:
     position: relative;
     overflow: hidden;
   }}
-  .tier-card.v-tier {{ border-top: 3px solid var(--accent); }}
-  .tier-card.p-tier {{ border-top: 3px solid var(--accent-p); }}
-  .tier-head {{
+  .class-card.v-class {{ border-top: 3px solid var(--accent); }}
+  .class-card.p-class {{ border-top: 3px solid var(--accent-p); }}
+  .class-head {{
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
   }}
-  .tier-pill {{
+  .class-pill {{
     display: inline-block;
     font-size: 0.70rem;
     font-weight: 700;
@@ -279,10 +279,10 @@ def build_demo_landing_html() -> str:
     border-radius: 999px;
     margin-bottom: 4px;
   }}
-  .v-tier .tier-pill {{ background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }}
-  .p-tier .tier-pill {{ background: var(--accent-p-soft); color: var(--accent-p); border: 1px solid var(--accent-p-border); }}
-  .tier-card h3 {{ font-size: 1.12rem; font-weight: 750; }}
-  .tier-desc {{ font-size: 0.87rem; color: var(--text-secondary); }}
+  .v-class .class-pill {{ background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }}
+  .p-class .class-pill {{ background: var(--accent-p-soft); color: var(--accent-p); border: 1px solid var(--accent-p-border); }}
+  .class-card h3 {{ font-size: 1.12rem; font-weight: 750; }}
+  .class-desc {{ font-size: 0.87rem; color: var(--text-secondary); }}
   .diagram-box {{
     background: var(--surface-inset);
     border: 1px solid var(--border);
@@ -305,7 +305,7 @@ def build_demo_landing_html() -> str:
     font-weight: 700;
     color: var(--accent);
   }}
-  .p-tier .highlights li::before {{ color: var(--accent-p); }}
+  .p-class .highlights li::before {{ color: var(--accent-p); }}
   .highlights strong {{ color: var(--text-primary); }}
 
   .models-section-title {{
@@ -339,7 +339,7 @@ def build_demo_landing_html() -> str:
     border-color: var(--accent);
     transform: translateY(-1px);
   }}
-  .p-tier .model-chip:hover {{ border-color: var(--accent-p); }}
+  .p-class .model-chip:hover {{ border-color: var(--accent-p); }}
   .model-chip .m-name {{ font-weight: 650; }}
   .model-chip .m-meta {{
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -361,7 +361,7 @@ def build_demo_landing_html() -> str:
     background: var(--accent);
     transition: filter 0.15s, transform 0.12s;
   }}
-  .p-tier .cta-btn {{ background: var(--accent-p); }}
+  .p-class .cta-btn {{ background: var(--accent-p); }}
   .cta-btn:hover {{ filter: brightness(1.08); transform: translateY(-1px); }}
 
   .compare-card {{
@@ -408,7 +408,7 @@ def build_demo_landing_html() -> str:
     color: var(--text-secondary);
   }}
   @media (max-width: 520px) {{
-    .tier-grid {{ grid-template-columns: 1fr; }}
+    .class-grid {{ grid-template-columns: 1fr; }}
   }}
 </style>
 </head>
@@ -430,26 +430,26 @@ def build_demo_landing_html() -> str:
     <p>
       Mod3D <code>.inv</code> combines exact analytical geophysical forward physics with deep neural priors to recover
       3D subsurface density structures from surface Bouguer gravity anomalies <code>g<sub>z</sub></code> and topography.
-      Explore both active model families below: dense <strong><code>v</code>-tier voxel transformers</strong> and
-      analytical <strong><code>p</code>-tier Polyhedral Neural Amoebas</strong>.
+      Explore both active model classes below: dense <strong><code>v</code>-class voxel transformers</strong> and
+      analytical <strong><code>p</code>-class Polyhedral Neural Amoebas</strong>.
     </p>
   </section>
 
-  <div class="tier-grid">
-    <!-- v-tier Voxel Card -->
-    <article class="tier-card v-tier">
-      <div class="tier-head">
+  <div class="class-grid">
+    <!-- v-class Voxel Card -->
+    <article class="class-card v-class">
+      <div class="class-head">
         <div>
-          <span class="tier-pill">v-tier &bull; Dense 3D Voxel Grid</span>
+          <span class="class-pill">v-class &bull; Dense 3D Voxel Grid</span>
           <h3>Swin-3D Voxel Inversion</h3>
         </div>
       </div>
-      <p class="tier-desc">
+      <p class="class-desc">
         Predicts a continuous 3D density contrast volume on Mod3D&rsquo;s <code>64&times;64&times;32</code> (50 m) grid
         via 2D-to-3D Swin-UNet attention, Nagy FFT forward physics, geological prior conditioning, and
         Functional Generative Network (FGN2) posterior uncertainty.
       </p>
-      <div class="diagram-box" aria-label="v-tier Swin-3D pipeline diagram">
+      <div class="diagram-box" aria-label="v-class Swin-3D pipeline diagram">
         <svg viewBox="0 0 540 72" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <marker id="arrV" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -482,27 +482,27 @@ def build_demo_landing_html() -> str:
         <li><strong>Interactive 3D Raycaster:</strong> WebGL2 Iso/MIP rendering, linked 2D+3D E&ndash;W/S&ndash;N profile slicing, Physics &amp; Lithology palettes, and 4-panel residual view.</li>
         <li><strong>Multi-generation benchmarks:</strong> inspect 64 unseen scenes per generation (<code>v14</code>, <code>v11.1</code>, <code>v9.1</code>).</li>
       </ul>
-      <div class="models-section-title">Bundled v-tier Models</div>
+      <div class="models-section-title">Bundled v-class Models</div>
       <div class="model-chips" id="vModelList"></div>
       <div class="cta-row">
-        <a class="cta-btn" href="voxel.html">Launch v-tier Voxel Demo &rarr;</a>
+        <a class="cta-btn" href="voxel.html">Launch v-class Voxel Demo &rarr;</a>
       </div>
     </article>
 
-    <!-- p-tier Polyhedral Amoeba Card -->
-    <article class="tier-card p-tier">
-      <div class="tier-head">
+    <!-- p-class Polyhedral Amoeba Card -->
+    <article class="class-card p-class">
+      <div class="class-head">
         <div>
-          <span class="tier-pill">p-tier &bull; Analytical Pohanka Polyhedra</span>
+          <span class="class-pill">p-class &bull; Analytical Pohanka Polyhedra</span>
           <h3>Closed-Loop Polyhedral Neural Amoeba</h3>
         </div>
       </div>
-      <p class="tier-desc">
+      <p class="class-desc">
         Drops compact ellipsoidal seeds at anomaly anchors and iteratively <strong>grows or shrinks</strong> watertight
         Mod3D stacked-section polyhedra directly against the live analytical Pohanka (1988) gravity residual, followed by
         optional exact autograd vertex polish.
       </p>
-      <div class="diagram-box" aria-label="p-tier Polyhedral Neural Amoeba pipeline diagram">
+      <div class="diagram-box" aria-label="p-class Polyhedral Neural Amoeba pipeline diagram">
         <svg viewBox="0 0 540 72" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <marker id="arrP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -537,22 +537,22 @@ def build_demo_landing_html() -> str:
         <li><strong>Native WebGL2 Polyhedra Viewer:</strong> inspect true 3D facets, Mod3D horizontal sections, <strong>3D Geometry Overlay</strong> (Pred Solid + GT Wireframe Cage), and toggle to Voxels anytime.</li>
         <li><strong>Live Growth Player:</strong> step or animate <code>t=0 Seed &rarr; t=1..3 &rarr; Final &rarr; Polish</code> (<code>&#9654; Grow</code>) on every scene.</li>
       </ul>
-      <div class="models-section-title">Bundled p-tier Models</div>
+      <div class="models-section-title">Bundled p-class Models</div>
       <div class="model-chips" id="pModelList"></div>
       <div class="cta-row">
-        <a class="cta-btn" href="polyhedral.html">Launch p-tier Polyhedral Demo &rarr;</a>
+        <a class="cta-btn" href="polyhedral.html">Launch p-class Polyhedral Demo &rarr;</a>
       </div>
     </article>
   </div>
 
   <section class="compare-card">
-    <h3>Method Comparison: v-tier Voxels vs. p-tier Polyhedral Amoeba</h3>
+    <h3>Method Comparison: v-class Voxels vs. p-class Polyhedral Amoeba</h3>
     <table class="compare">
       <thead>
         <tr>
           <th>Property</th>
-          <th>v-tier (Swin-3D Voxel Grid)</th>
-          <th>p-tier (Polyhedral Neural Amoeba)</th>
+          <th>v-class (Swin-3D Voxel Grid)</th>
+          <th>p-class (Polyhedral Neural Amoeba)</th>
         </tr>
       </thead>
       <tbody>
@@ -591,7 +591,7 @@ def build_demo_landing_html() -> str:
   </section>
 
   <p class="footer-note">
-    Mod3D &bull; Works offline over <code>file://</code> and on static web hosting &bull; Theme preference syncs across Overview, v-tier, and p-tier pages.
+    Mod3D &bull; Works offline over <code>file://</code> and on static web hosting &bull; Theme preference syncs across Overview, v-class, and p-class pages.
   </p>
 </div>
 
@@ -942,7 +942,7 @@ def export_p_demo(
     prepend: bool = False,
     adaptive_stop: bool = False,
 ) -> dict:
-    """Export ``p``-tier models and refresh ``polyhedral.html``, ``voxel.html``, and ``index.html``."""
+    """Export ``p``-class models and refresh ``polyhedral.html``, ``voxel.html``, and ``index.html``."""
     os.makedirs(out_dir, exist_ok=True)
     p_manifest_path = os.path.join(out_dir, "demo_p_models.js")
     p_manifest = _load_manifest(p_manifest_path) if (append or prepend) else []
@@ -1008,7 +1008,7 @@ def export_p_demo(
         f"window.DEMO_P_MODELS = {json.dumps(p_manifest, indent=2)};\n",
     )
 
-    # 1. Dedicated p-tier Polyhedral viewer
+    # 1. Dedicated p-class Polyhedral viewer
     poly_html = build_p1_dashboard_html(
         demo_mode=True,
         demo_models=p_manifest,
@@ -1016,7 +1016,7 @@ def export_p_demo(
     )
     _atomic_write(os.path.join(out_dir, "polyhedral.html"), poly_html)
 
-    # 2. Dedicated v-tier Voxel viewer (preserving existing demo_models.js)
+    # 2. Dedicated v-class Voxel viewer (preserving existing demo_models.js)
     v_manifest = _load_manifest(os.path.join(out_dir, "demo_models.js"))
     if v_manifest:
         voxel_html = _voxel_dashboard.build_dashboard_html(
@@ -1049,7 +1049,7 @@ def _parse_model_arg(spec_str: str) -> dict:
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Export p-tier Polyhedral Neural Amoeba models to .inv/demo (CPU-only)")
+    p = argparse.ArgumentParser(description="Export p-class Polyhedral Neural Amoeba models to .inv/demo (CPU-only)")
     p.add_argument("--model", action="append", default=[], help="Spec 'id:checkpoint_path[:label]' (repeatable)")
     p.add_argument("--out-dir", type=str, default=os.path.normpath(os.path.join(_INV_DIR, "demo")))
     p.add_argument("--n-samples", type=int, default=32)
@@ -1074,8 +1074,8 @@ def main(argv: list[str] | None = None) -> None:
         adaptive_stop=args.adaptive_stop,
     )
     print(
-        f"Demo updated in {res['out_dir']} | index.html + voxel.html ({len(res['v_models'])} v-tier) + "
-        f"polyhedral.html ({len(res['p_models'])} p-tier)",
+        f"Demo updated in {res['out_dir']} | index.html + voxel.html ({len(res['v_models'])} v-class) + "
+        f"polyhedral.html ({len(res['p_models'])} p-class)",
         flush=True,
     )
 

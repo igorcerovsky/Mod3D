@@ -92,22 +92,22 @@ def build_p1_dashboard_html(
         html = _replace_once(
             html,
             "<title>Mod3D .inv \u2014 Swin-3D Virtual Inversion Preview</title>",
-            "<title>Mod3D .inv \u2014 p-tier Polyhedral Neural Amoeba Preview</title>",
+            "<title>Mod3D .inv \u2014 p-class Polyhedral Neural Amoeba Preview</title>",
             "page_title_demo",
         )
         html = _replace_once(
             html,
-            '<h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">v-tier Voxel &bull; 3D &amp; 2D Results</span></h1>',
-            '<h1>Mod3D .inv &mdash; p-tier Polyhedral Neural Amoeba <span class="tag">Analytical Pohanka Facets &bull; Grow/Shrink Amoeba</span></h1>',
+            '<h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">v-class Voxel &bull; 3D &amp; 2D Results</span></h1>',
+            '<h1>Mod3D .inv &mdash; p-class Polyhedral Neural Amoeba <span class="tag">Analytical Pohanka Facets &bull; Grow/Shrink Amoeba</span></h1>',
             "header_h1_demo",
         )
-        # Isolate p-tier demo manifest & bundle namespace from v-tier voxel demo
+        # Isolate p-class demo manifest & bundle namespace from v-class voxel demo
         html = html.replace("demo_models.js", "demo_p_models.js")
         html = html.replace("window.DEMO_MODELS", "window.DEMO_P_MODELS")
         html = html.replace("window.DEMO_BUNDLES", "window.DEMO_P_BUNDLES")
         html = html.replace("mod3d_demo_model_id", "mod3d_demo_p_model_id")
         html = html.replace("mod3d_demo_render_mode", "mod3d_demo_p_render_mode")
-        # Default p-tier demo to full 1x1 3D Polyhedra view at scene #0 so visitors immediately see the amoeba & Grow bar
+        # Default p-class demo to full 1x1 3D Polyhedra view at scene #0 so visitors immediately see the amoeba & Grow bar
         html = _replace_once(
             html,
             "  let currentSampleIndex = IS_DEMO_MODE ? 5 : 0;\n  let gridStartIndex = IS_DEMO_MODE ? 5 : 0;\n  let layoutRows = IS_DEMO_MODE ? 2 : 1;\n  let layoutCols = IS_DEMO_MODE ? 2 : 1;",

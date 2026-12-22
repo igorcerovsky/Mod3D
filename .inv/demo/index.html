@@ -138,13 +138,13 @@
     max-width: 920px;
   }
 
-  .tier-grid {
+  .class-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
     gap: 16px;
     margin-bottom: 18px;
   }
-  .tier-card {
+  .class-card {
     background: var(--card-bg);
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -156,15 +156,15 @@
     position: relative;
     overflow: hidden;
   }
-  .tier-card.v-tier { border-top: 3px solid var(--accent); }
-  .tier-card.p-tier { border-top: 3px solid var(--accent-p); }
-  .tier-head {
+  .class-card.v-class { border-top: 3px solid var(--accent); }
+  .class-card.p-class { border-top: 3px solid var(--accent-p); }
+  .class-head {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
   }
-  .tier-pill {
+  .class-pill {
     display: inline-block;
     font-size: 0.70rem;
     font-weight: 700;
@@ -174,10 +174,10 @@
     border-radius: 999px;
     margin-bottom: 4px;
   }
-  .v-tier .tier-pill { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
-  .p-tier .tier-pill { background: var(--accent-p-soft); color: var(--accent-p); border: 1px solid var(--accent-p-border); }
-  .tier-card h3 { font-size: 1.12rem; font-weight: 750; }
-  .tier-desc { font-size: 0.87rem; color: var(--text-secondary); }
+  .v-class .class-pill { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .p-class .class-pill { background: var(--accent-p-soft); color: var(--accent-p); border: 1px solid var(--accent-p-border); }
+  .class-card h3 { font-size: 1.12rem; font-weight: 750; }
+  .class-desc { font-size: 0.87rem; color: var(--text-secondary); }
   .diagram-box {
     background: var(--surface-inset);
     border: 1px solid var(--border);
@@ -200,7 +200,7 @@
     font-weight: 700;
     color: var(--accent);
   }
-  .p-tier .highlights li::before { color: var(--accent-p); }
+  .p-class .highlights li::before { color: var(--accent-p); }
   .highlights strong { color: var(--text-primary); }
 
   .models-section-title {
@@ -234,7 +234,7 @@
     border-color: var(--accent);
     transform: translateY(-1px);
   }
-  .p-tier .model-chip:hover { border-color: var(--accent-p); }
+  .p-class .model-chip:hover { border-color: var(--accent-p); }
   .model-chip .m-name { font-weight: 650; }
   .model-chip .m-meta {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -256,7 +256,7 @@
     background: var(--accent);
     transition: filter 0.15s, transform 0.12s;
   }
-  .p-tier .cta-btn { background: var(--accent-p); }
+  .p-class .cta-btn { background: var(--accent-p); }
   .cta-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
 
   .compare-card {
@@ -303,7 +303,7 @@
     color: var(--text-secondary);
   }
   @media (max-width: 520px) {
-    .tier-grid { grid-template-columns: 1fr; }
+    .class-grid { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -312,7 +312,7 @@
   <header>
     <h1>Mod3D .inv &mdash; 3D Gravity Neural Inversion <span class="tag">Interactive WebGL2 Showcase</span></h1>
     <div class="header-actions">
-      <nav class="theme-switch" aria-label="Inversion paradigm"><a class="theme-opt active" href="index.html" aria-current="page" style="text-decoration:none;">Overview</a><a class="theme-opt" href="voxel.html" style="text-decoration:none;">v-tier Voxel</a><a class="theme-opt" href="polyhedral.html" style="text-decoration:none;">p-tier Polyhedral</a></nav>
+      <nav class="theme-switch" aria-label="Inversion paradigm"><a class="theme-opt active" href="index.html" aria-current="page" style="text-decoration:none;">Overview</a><a class="theme-opt" href="voxel.html" style="text-decoration:none;">v-class Voxel</a><a class="theme-opt" href="polyhedral.html" style="text-decoration:none;">p-class Polyhedral</a></nav>
       <div class="theme-switch" role="group" aria-label="Color theme">
         <button id="btnThemeLight" type="button" class="theme-opt active" data-theme-val="light" aria-pressed="true">&#9728; Light</button>
         <button id="btnThemeDark" type="button" class="theme-opt" data-theme-val="dark" aria-pressed="false">&#9790; Dark</button>
@@ -325,26 +325,26 @@
     <p>
       Mod3D <code>.inv</code> combines exact analytical geophysical forward physics with deep neural priors to recover
       3D subsurface density structures from surface Bouguer gravity anomalies <code>g<sub>z</sub></code> and topography.
-      Explore both active model families below: dense <strong><code>v</code>-tier voxel transformers</strong> and
-      analytical <strong><code>p</code>-tier Polyhedral Neural Amoebas</strong>.
+      Explore both active model classes below: dense <strong><code>v</code>-class voxel transformers</strong> and
+      analytical <strong><code>p</code>-class Polyhedral Neural Amoebas</strong>.
     </p>
   </section>
 
-  <div class="tier-grid">
-    <!-- v-tier Voxel Card -->
-    <article class="tier-card v-tier">
-      <div class="tier-head">
+  <div class="class-grid">
+    <!-- v-class Voxel Card -->
+    <article class="class-card v-class">
+      <div class="class-head">
         <div>
-          <span class="tier-pill">v-tier &bull; Dense 3D Voxel Grid</span>
+          <span class="class-pill">v-class &bull; Dense 3D Voxel Grid</span>
           <h3>Swin-3D Voxel Inversion</h3>
         </div>
       </div>
-      <p class="tier-desc">
+      <p class="class-desc">
         Predicts a continuous 3D density contrast volume on Mod3D&rsquo;s <code>64&times;64&times;32</code> (50 m) grid
         via 2D-to-3D Swin-UNet attention, Nagy FFT forward physics, geological prior conditioning, and
         Functional Generative Network (FGN2) posterior uncertainty.
       </p>
-      <div class="diagram-box" aria-label="v-tier Swin-3D pipeline diagram">
+      <div class="diagram-box" aria-label="v-class Swin-3D pipeline diagram">
         <svg viewBox="0 0 540 72" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <marker id="arrV" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -377,27 +377,27 @@
         <li><strong>Interactive 3D Raycaster:</strong> WebGL2 Iso/MIP rendering, linked 2D+3D E&ndash;W/S&ndash;N profile slicing, Physics &amp; Lithology palettes, and 4-panel residual view.</li>
         <li><strong>Multi-generation benchmarks:</strong> inspect 64 unseen scenes per generation (<code>v14</code>, <code>v11.1</code>, <code>v9.1</code>).</li>
       </ul>
-      <div class="models-section-title">Bundled v-tier Models</div>
+      <div class="models-section-title">Bundled v-class Models</div>
       <div class="model-chips" id="vModelList"></div>
       <div class="cta-row">
-        <a class="cta-btn" href="voxel.html">Launch v-tier Voxel Demo &rarr;</a>
+        <a class="cta-btn" href="voxel.html">Launch v-class Voxel Demo &rarr;</a>
       </div>
     </article>
 
-    <!-- p-tier Polyhedral Amoeba Card -->
-    <article class="tier-card p-tier">
-      <div class="tier-head">
+    <!-- p-class Polyhedral Amoeba Card -->
+    <article class="class-card p-class">
+      <div class="class-head">
         <div>
-          <span class="tier-pill">p-tier &bull; Analytical Pohanka Polyhedra</span>
+          <span class="class-pill">p-class &bull; Analytical Pohanka Polyhedra</span>
           <h3>Closed-Loop Polyhedral Neural Amoeba</h3>
         </div>
       </div>
-      <p class="tier-desc">
+      <p class="class-desc">
         Drops compact ellipsoidal seeds at anomaly anchors and iteratively <strong>grows or shrinks</strong> watertight
         Mod3D stacked-section polyhedra directly against the live analytical Pohanka (1988) gravity residual, followed by
         optional exact autograd vertex polish.
       </p>
-      <div class="diagram-box" aria-label="p-tier Polyhedral Neural Amoeba pipeline diagram">
+      <div class="diagram-box" aria-label="p-class Polyhedral Neural Amoeba pipeline diagram">
         <svg viewBox="0 0 540 72" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <marker id="arrP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -432,22 +432,22 @@
         <li><strong>Native WebGL2 Polyhedra Viewer:</strong> inspect true 3D facets, Mod3D horizontal sections, <strong>3D Geometry Overlay</strong> (Pred Solid + GT Wireframe Cage), and toggle to Voxels anytime.</li>
         <li><strong>Live Growth Player:</strong> step or animate <code>t=0 Seed &rarr; t=1..3 &rarr; Final &rarr; Polish</code> (<code>&#9654; Grow</code>) on every scene.</li>
       </ul>
-      <div class="models-section-title">Bundled p-tier Models</div>
+      <div class="models-section-title">Bundled p-class Models</div>
       <div class="model-chips" id="pModelList"></div>
       <div class="cta-row">
-        <a class="cta-btn" href="polyhedral.html">Launch p-tier Polyhedral Demo &rarr;</a>
+        <a class="cta-btn" href="polyhedral.html">Launch p-class Polyhedral Demo &rarr;</a>
       </div>
     </article>
   </div>
 
   <section class="compare-card">
-    <h3>Method Comparison: v-tier Voxels vs. p-tier Polyhedral Amoeba</h3>
+    <h3>Method Comparison: v-class Voxels vs. p-class Polyhedral Amoeba</h3>
     <table class="compare">
       <thead>
         <tr>
           <th>Property</th>
-          <th>v-tier (Swin-3D Voxel Grid)</th>
-          <th>p-tier (Polyhedral Neural Amoeba)</th>
+          <th>v-class (Swin-3D Voxel Grid)</th>
+          <th>p-class (Polyhedral Neural Amoeba)</th>
         </tr>
       </thead>
       <tbody>
@@ -486,7 +486,7 @@
   </section>
 
   <p class="footer-note">
-    Mod3D &bull; Works offline over <code>file://</code> and on static web hosting &bull; Theme preference syncs across Overview, v-tier, and p-tier pages.
+    Mod3D &bull; Works offline over <code>file://</code> and on static web hosting &bull; Theme preference syncs across Overview, v-class, and p-class pages.
   </p>
 </div>
 

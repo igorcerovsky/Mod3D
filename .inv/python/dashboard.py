@@ -26,7 +26,7 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     nav_block = f"\n    {demo_nav_html}" if (demo_mode and demo_nav_html) else ""
     header_html = (
         f"""<header>
-  <h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">v-tier Voxel &bull; 3D &amp; 2D Results</span></h1>
+  <h1>Mod3D .inv &mdash; Swin-3D Virtual Inversion Preview <span class="tag">v-class Voxel &bull; 3D &amp; 2D Results</span></h1>
   <div class="header-actions">{nav_block}
     <div class="theme-switch" role="group" aria-label="Color theme">
       <button id="btnThemeLight" type="button" class="theme-opt active" data-theme-val="light" aria-pressed="true" title="Light theme">&#9728; Light</button>
