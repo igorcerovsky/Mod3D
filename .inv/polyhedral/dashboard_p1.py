@@ -516,6 +516,7 @@ uniform sampler2D uField;
 uniform vec2 uTerrRange;
 uniform vec2 uTexelStep;
 uniform int uSurfaceMode;
+uniform int uTerrainOpaque;
 uniform vec3 uCamPos;
 in vec2 vUv;
 in vec3 vPos;
@@ -576,16 +577,16 @@ void main() {
   if (uSurfaceMode == 1) {
     float gNorm = texture(uField, vUv).r;
     baseCol = bouguerMod3dColor(gNorm) * (0.74 + 0.26 * hill);
-    alpha = 0.50;
+    alpha = (uTerrainOpaque == 1) ? 1.0 : 0.50;
   } else if (uSurfaceMode == 2) {
     float gVal = texture(uField, vUv).r * 2.0 - 1.0;
     baseCol = diffMod3dColor(gVal) * (0.76 + 0.24 * hill);
-    alpha = 0.50;
+    alpha = (uTerrainOpaque == 1) ? 1.0 : 0.50;
   } else {
     float span = max(0.008, uTerrRange.y - uTerrRange.x);
     float elev = clamp((uTerrRange.y - terrW) / span, 0.0, 1.0);
     baseCol = topoColor(elev) * hill;
-    alpha = 0.36;
+    alpha = (uTerrainOpaque == 1) ? 1.0 : 0.36;
   }
   fragColor = vec4(clamp(baseCol, 0.0, 1.0), alpha);
 }`;
@@ -680,6 +681,7 @@ void main() {
         uTerrRange: gl.getUniformLocation(surfProg, 'uTerrRange'),
         uTexelStep: gl.getUniformLocation(surfProg, 'uTexelStep'),
         uSurfaceMode: gl.getUniformLocation(surfProg, 'uSurfaceMode'),
+        uTerrainOpaque: gl.getUniformLocation(surfProg, 'uTerrainOpaque'),
       }),
       solidVao, solidVbo,
       lineVao, lineVbo,
@@ -1032,7 +1034,8 @@ void main() {
         gl.uniform2f(pm.surfLocs.uTerrRange, terrRange[0], terrRange[1]);
         gl.uniform2f(pm.surfLocs.uTexelStep, 1.0 / nx, 1.0 / ny);
         gl.uniform1i(pm.surfLocs.uSurfaceMode, surfaceMode);
-        gl.depthMask(false);
+        gl.uniform1i(pm.surfLocs.uTerrainOpaque, vol3dOpts.terrainOpaque ? 1 : 0);
+        gl.depthMask(Boolean(vol3dOpts.terrainOpaque));
         gl.bindVertexArray(pm.surfVao);
         gl.drawElements(gl.TRIANGLES, pm.surfCount, gl.UNSIGNED_SHORT, 0);
       }

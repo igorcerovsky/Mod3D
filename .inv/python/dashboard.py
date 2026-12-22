@@ -633,8 +633,9 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     display: flex;
     justify-content: space-between;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
+    flex-wrap: nowrap;
+    gap: 8px;
+    min-height: 22px;
     margin-bottom: 3px;
   }
   .section-title {
@@ -644,6 +645,8 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     display: flex;
     align-items: center;
     gap: 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .section-title span.val { color: var(--accent); font-family: ui-monospace, monospace; }
   .hover-pill {
@@ -654,6 +657,11 @@ def build_dashboard_html(demo_mode=False, refresh_sec=60, version_tag="v6.1", de
     border: 1px solid var(--border);
     border-radius: 4px;
     color: var(--accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    line-height: 1.35;
   }
   canvas.profile-canvas {
     width: 100%;
@@ -1417,6 +1425,9 @@ __VOL3D_EP_HTML__
             <label title="Clip air voxels above ground surface and draw terrain contour cap" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
               <input type="checkbox" id="chkVol3dTerrain" checked> Terrain
             </label>
+            <label title="Render 3D terrain relief opaque (unchecked: transparent see-through)" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
+              <input type="checkbox" id="chkVol3dTerrainOpaque"> Opaque
+            </label>
             <label title="Show active interactive 2D profile plane inside 3D volume (E-W or S-N)" style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;">
               <input type="checkbox" id="chkVol3dSlice" checked> Profile Plane
             </label>
@@ -1606,7 +1617,7 @@ __DATA_SCRIPTS_HTML__
 
   // Shared 3D camera & transfer-function state (guarantees identical transforms for Truth, Pred, Diff)
   const cam3d = { yaw: -0.62, pitch: -0.22, dist: 4.0 };
-  const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', predVolMode: 'pred', fieldMode: 'inv', epMode: IS_DEMO_MODE ? 'best' : 'match' };
+  const vol3dOpts = { thresh: 0.14, opacity: 1.2, style: 'composite', showTerrain: true, terrainOpaque: false, showSlice: true, truthReliefMode: 'topo', predReliefMode: 'inv', predVolMode: 'pred', fieldMode: 'inv', epMode: IS_DEMO_MODE ? 'best' : 'match' };
   const vol3dDiffRangeCache = new Map();
   let slice2dSource = '3d';
   const vol3dCache = new Map();
@@ -1660,6 +1671,7 @@ __DATA_SCRIPTS_HTML__
   const vol3dOpacitySlider = document.getElementById('vol3dOpacitySlider');
   const vol3dOpacityVal = document.getElementById('vol3dOpacityVal');
   const chkVol3dTerrain = document.getElementById('chkVol3dTerrain');
+  const chkVol3dTerrainOpaque = document.getElementById('chkVol3dTerrainOpaque');
   const chkVol3dSlice = document.getElementById('chkVol3dSlice');
   const vol3dFieldScale = document.getElementById('vol3dFieldScale');
   const inpLayoutRows = document.getElementById('inpLayoutRows');
@@ -2220,6 +2232,13 @@ __DATA_SCRIPTS_HTML__
     if (chkVol3dTerrain) {
       chkVol3dTerrain.addEventListener('change', () => {
         vol3dOpts.showTerrain = chkVol3dTerrain.checked;
+        if (chkVol3dTerrainOpaque) chkVol3dTerrainOpaque.disabled = !chkVol3dTerrain.checked;
+        scheduleVol3dRender();
+      });
+    }
+    if (chkVol3dTerrainOpaque) {
+      chkVol3dTerrainOpaque.addEventListener('change', () => {
+        vol3dOpts.terrainOpaque = chkVol3dTerrainOpaque.checked;
         scheduleVol3dRender();
       });
     }
@@ -3998,6 +4017,7 @@ uniform int uSliceAxis;
 uniform int uIsDiff;
 uniform int uIsMip;
 uniform int uShowTerrain;
+uniform int uTerrainOpaque;
 uniform int uShowSlice;
 uniform int uSurfaceMode;
 uniform int uColormapMode;
@@ -4168,14 +4188,14 @@ vec4 shadeTerrainHit(vec3 ro, vec3 rd, float tHit) {
     float gNorm = texture(uField, uvw.xy).r;
     vec3 fCol = bouguerMod3dColor(gNorm);
     vec3 litF = fCol * (0.68 + 0.36 * diff) + vec3(spec * 0.8);
-    float alphaF = clamp(0.42 + 0.14 * rim, 0.38, 0.58);
+    float alphaF = (uTerrainOpaque == 1) ? 1.0 : clamp(0.42 + 0.14 * rim, 0.38, 0.58);
     return vec4(clamp(litF, 0.0, 1.0), alphaF);
   }
   if (uSurfaceMode == 2) {
     float dVal = (texture(uField, uvw.xy).r * 255.0 - 128.0) / 127.0;
     vec3 dCol = diffMod3dColor(clamp(dVal, -1.0, 1.0));
     vec3 litD = dCol * (0.65 + 0.40 * diff) + vec3(spec * 0.8);
-    float alphaD = clamp(0.40 + 0.16 * rim + 0.12 * abs(dVal), 0.36, 0.62);
+    float alphaD = (uTerrainOpaque == 1) ? 1.0 : clamp(0.40 + 0.16 * rim + 0.12 * abs(dVal), 0.36, 0.62);
     return vec4(clamp(litD, 0.0, 1.0), alphaD);
   }
 
@@ -4184,7 +4204,7 @@ vec4 shadeTerrainHit(vec3 ro, vec3 rd, float tHit) {
 
   vec3 baseCol = topoColor(elev);
   vec3 litCol = baseCol * (0.50 + 0.60 * diff) + vec3(spec);
-  float alphaT = clamp(0.32 + 0.14 * rim, 0.30, 0.50);
+  float alphaT = (uTerrainOpaque == 1) ? 1.0 : clamp(0.32 + 0.14 * rim, 0.30, 0.50);
   // Depth-occluded analytical elevation isolines (0.2, 0.4, 0.6, 0.8) without non-uniform fwidth()
   if (span > 0.005 && elev > 0.06 && elev < 0.94) {
     float cPhase = elev * 5.0;
@@ -4608,7 +4628,7 @@ void main() {
       'uVol', 'uVolRef', 'uTerrain', 'uField', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
       'uTanHalfFov', 'uAspect', 'uBgColor', 'uBoxColor', 'uAccentColor', 'uTerrRange',
       'uTexelStep', 'uVmaxA', 'uVmaxB', 'uVmaxDisplay', 'uThresh', 'uOpacity',
-      'uSliceY', 'uSliceAxis', 'uIsDiff', 'uIsMip', 'uShowTerrain', 'uShowSlice', 'uSurfaceMode', 'uColormapMode', 'uSteps',
+      'uSliceY', 'uSliceAxis', 'uIsDiff', 'uIsMip', 'uShowTerrain', 'uTerrainOpaque', 'uShowSlice', 'uSurfaceMode', 'uColormapMode', 'uSteps',
       'uHasCross', 'uCrossPos', 'uCrossColor'
     ].forEach(name => { locs[name] = gl.getUniformLocation(prog, name); });
 
@@ -4857,6 +4877,7 @@ void main() {
     gl.uniform1i(L.uIsDiff, diffMode);
     gl.uniform1i(L.uIsMip, vol3dOpts.style === 'mip' ? 1 : 0);
     gl.uniform1i(L.uShowTerrain, (vol3dOpts.showTerrain && terrData) ? 1 : 0);
+    gl.uniform1i(L.uTerrainOpaque, vol3dOpts.terrainOpaque ? 1 : 0);
     gl.uniform1i(L.uShowSlice, vol3dOpts.showSlice ? 1 : 0);
     gl.uniform1i(L.uSurfaceMode, surfaceMode);
     gl.uniform1i(L.uColormapMode, colormapMode === 'lithology' ? 1 : 0);
