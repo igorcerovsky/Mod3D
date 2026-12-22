@@ -5118,21 +5118,38 @@ void main() {
         else transItems.push(it);
       }
 
-      const renderSolidPass = (list, writeDepth) => {
+      const drawSolidMesh = (it) => {
+        gl.useProgram(pm.solidProg);
+        setCam(pm.solidLocs);
+        gl.uniform4f(pm.solidLocs.uColor, it.rgb[0], it.rgb[1], it.rgb[2], it.alpha);
+        gl.uniform1f(pm.solidLocs.uDark, dark ? 1.0 : 0.0);
+        gl.bindVertexArray(pm.solidVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, pm.solidVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, it.geom.triBuf, gl.DYNAMIC_DRAW);
+        gl.drawArrays(gl.TRIANGLES, 0, it.geom.triVerts);
+      };
+
+      const renderSolidPass = (list, writeDepth, prePassDepthOnly) => {
         if (!list.length) return;
-        gl.depthMask(writeDepth);
+        for (const it of list) it.rgb = p1BodyColorRgb(it.b.rho, vmaxDisp);
+
+        // Depth pre-pass for translucent solids: rejects back-faces & occluded bodies cleanly
+        // and populates the depth buffer with exact Pred Solid depth for the GT cage & 3D crosshair.
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset(1.0, 1.0);
+        if (prePassDepthOnly) {
+          gl.colorMask(false, false, false, false);
+          gl.depthMask(true);
+          gl.depthFunc(gl.LEQUAL);
+          for (const it of list) drawSolidMesh(it);
+          gl.colorMask(true, true, true, true);
+          gl.depthMask(false);
+        } else {
+          gl.depthMask(writeDepth);
+        }
+
         for (const it of list) {
-          const rgb = p1BodyColorRgb(it.b.rho, vmaxDisp);
-          gl.useProgram(pm.solidProg);
-          setCam(pm.solidLocs);
-          gl.uniform4f(pm.solidLocs.uColor, rgb[0], rgb[1], rgb[2], it.alpha);
-          gl.uniform1f(pm.solidLocs.uDark, dark ? 1.0 : 0.0);
-          gl.bindVertexArray(pm.solidVao);
-          gl.bindBuffer(gl.ARRAY_BUFFER, pm.solidVbo);
-          gl.bufferData(gl.ARRAY_BUFFER, it.geom.triBuf, gl.DYNAMIC_DRAW);
-          gl.drawArrays(gl.TRIANGLES, 0, it.geom.triVerts);
+          drawSolidMesh(it);
 
           // Optional Pohanka triangle facet wireframe
           if (p1ShowWire) {
@@ -5142,28 +5159,37 @@ void main() {
           // Mod3D horizontal cross-section polygon rings
           if (p1ShowSections) {
             const sCol = dark
-              ? [Math.min(1.0, rgb[0] * 0.45 + 0.55), Math.min(1.0, rgb[1] * 0.45 + 0.55), Math.min(1.0, rgb[2] * 0.45 + 0.55), 0.72]
-              : [rgb[0] * 0.35, rgb[1] * 0.35, rgb[2] * 0.35, 0.68];
+              ? [Math.min(1.0, it.rgb[0] * 0.45 + 0.55), Math.min(1.0, it.rgb[1] * 0.45 + 0.55), Math.min(1.0, it.rgb[2] * 0.45 + 0.55), 0.72]
+              : [it.rgb[0] * 0.35, it.rgb[1] * 0.35, it.rgb[2] * 0.35, 0.68];
             drawLines(it.geom.secBuf, it.geom.ringOnlyVerts, sCol);
           }
         }
         gl.disable(gl.POLYGON_OFFSET_FILL);
       };
 
-      renderSolidPass(opaqueItems, true);
-      renderSolidPass(transItems, false);
+      const nonEncTrans = transItems.filter((it) => !it.enclosing);
+      const encTrans = transItems.filter((it) => it.enclosing);
+      renderSolidPass(opaqueItems, true, false);
+      renderSolidPass(nonEncTrans, false, true);
+      renderSolidPass(encTrans, false, false);
 
       // 4. Optional Ground-Truth Wireframe Cage Overlay (for Panel 3 in Polyhedra mode)
+      // Two-pass hardware depth test against Pred Solid:
+      //   - Pass 1 (GREATER): portion inside/behind Pred Solid renders softly dimmed (x-ray hint).
+      //   - Pass 2 (LEQUAL):  portion in front of/outside Pred Solid renders crisp & bright.
       if (Array.isArray(overlayCageBodies) && faces.length >= 3) {
         gl.depthMask(false);
         for (let bi = 0; bi < overlayCageBodies.length; ++bi) {
           const gb = overlayCageBodies[bi];
           if (!gb || !Array.isArray(gb.verts) || gb.verts.length < 9) continue;
           const gGeom = p1BuildBodyGeom(gb.verts, faces, nSlices, nAngles, domain);
-          const cageCol = (gb.rho >= 0)
-            ? (dark ? [1.0, 0.84, 0.24, 0.95] : [0.85, 0.12, 0.46, 0.95])
-            : (dark ? [0.18, 0.95, 0.88, 0.95] : [0.0, 0.56, 0.62, 0.95]);
-          drawLines(gGeom.secBuf, gGeom.cageVerts, cageCol);
+          const cageRgb = (gb.rho >= 0)
+            ? (dark ? [1.0, 0.84, 0.24] : [0.85, 0.12, 0.46])
+            : (dark ? [0.18, 0.95, 0.88] : [0.0, 0.56, 0.62]);
+          gl.depthFunc(gl.GREATER);
+          drawLines(gGeom.secBuf, gGeom.cageVerts, [cageRgb[0], cageRgb[1], cageRgb[2], 0.24]);
+          gl.depthFunc(gl.LEQUAL);
+          drawLines(gGeom.secBuf, gGeom.cageVerts, [cageRgb[0], cageRgb[1], cageRgb[2], 0.95]);
         }
       }
 
@@ -5226,6 +5252,8 @@ void main() {
       gl.disable(gl.BLEND);
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.colorMask(true, true, true, true);
+      gl.depthFunc(gl.LEQUAL);
       gl.depthMask(true);
       gl.bindVertexArray(r.vao);
     }
