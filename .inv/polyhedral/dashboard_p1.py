@@ -342,7 +342,7 @@ def build_p1_dashboard_html(
         html = _replace_once(
             html,
             "    currentIndex = -1;\n    syncData(window.PREVIEW_2D);\n  }",
-            "    if (typeof stopP1GrowAnim === 'function') stopP1GrowAnim();\n    p1ActiveStep = 'final';\n    currentIndex = -1;\n    syncData(window.PREVIEW_2D);\n    if (typeof syncP1AmoebaToolbar === 'function') syncP1AmoebaToolbar();\n  }",
+            "    if (typeof stopP1GrowAnim === 'function') stopP1GrowAnim();\n    p1ActiveStep = 'polish';\n    currentIndex = -1;\n    syncData(window.PREVIEW_2D);\n    if (typeof syncP1AmoebaToolbar === 'function') syncP1AmoebaToolbar();\n  }",
             "demo_activate_hook",
         )
 
@@ -356,7 +356,7 @@ def build_p1_dashboard_html(
     html = _replace_once(
         html,
         "  function resolveVol3dEpoch(sliderEp, preferTarget = false) {",
-        """  let p1ActiveStep = 'final';
+        """  let p1ActiveStep = IS_DEMO_MODE ? 'polish' : 'final';
   let p1GrowTimer = null;
   let p1RenderStyle = 'mesh'; // 'mesh' | 'voxel'
   let p1ShowWire = false;
@@ -1440,7 +1440,7 @@ void main() {
       const activeObj = (stepsObj && p1ActiveStep !== 'final') ? (stepsObj[p1ActiveStep] || rec) : rec;
       const bList = (activeObj && Array.isArray(activeObj.p1_bodies)) ? activeObj.p1_bodies[currentSampleIndex] : null;
       const misVal = (activeObj && Array.isArray(activeObj.p1_misfits)) ? activeObj.p1_misfits[currentSampleIndex] : null;
-      const stepLbl = p1ActiveStep === 'final' ? 'Final' : (p1ActiveStep === 't0' ? 't=0 Seed' : p1ActiveStep);
+      const stepLbl = p1ActiveStep === 'final' ? 'Final' : (p1ActiveStep === 'polish' ? 'Polish' : (p1ActiveStep === 't0' ? 't=0 Seed' : p1ActiveStep));
       if (Array.isArray(bList)) {
         const bodyTxt = bList.length
           ? bList.map((b, i) => `B${i} ${b.rho >= 0 ? '+' : ''}${b.rho.toFixed(2)} (z=${b.z0}..${b.z1}m, r=${b.r}m)`).join(' \u2022 ')
