@@ -252,6 +252,8 @@ def _concat_vis_bundles(
     }
     if all("scene_type_id" in s for s in syn_list):
         vis_syn["scene_type_id"] = torch.cat([s["scene_type_id"].detach().cpu() for s in syn_list], dim=0)[:max_n]
+    if all("terrain_type_id" in s for s in syn_list):
+        vis_syn["terrain_type_id"] = torch.cat([s["terrain_type_id"].detach().cpu() for s in syn_list], dim=0)[:max_n]
     n_steps = len(out_list[0]["trajectory"])
     traj = []
     for t in range(n_steps):
