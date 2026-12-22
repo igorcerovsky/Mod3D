@@ -5877,7 +5877,7 @@ void main() {
       else drawPlaceholder(cvsTruth2d, "No 2D profile slice available");
     }
     if (cvsPred2d) {
-      if (sd.predSlice.length) drawVoxelSection(cvsPred2d, sd.predSlice, sd.terrain, sd.vmax, hoverCell, false, cellM);
+      if (sd.predSlice.length) drawVoxelSection(cvsPred2d, sd.predSlice, sd.terrain, sd.vmax, hoverCell, false, cellM, sd.truthSlice);
       else drawPlaceholder(cvsPred2d, "No predicted 2D profile slice");
     }
     if (chkShowDiff && chkShowDiff.checked) {
@@ -6016,7 +6016,7 @@ void main() {
     }
 
     if (predSlice.length) {
-      drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false, cellM);
+      drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false, cellM, truthSlice);
       if (chkShowDiff.checked && truthSlice.length) {
         const diffSlice = [];
         let mn = 0.0, mx = 0.0;
@@ -6272,7 +6272,7 @@ void main() {
             else drawPlaceholder(cvsT2, "No 2D");
           }
           if (cvsP2) {
-            if (sd2.predSlice.length) drawVoxelSection(cvsP2, sd2.predSlice, sd2.terrain, sd2.vmax, null, false, sd2.cell || cellM);
+            if (sd2.predSlice.length) drawVoxelSection(cvsP2, sd2.predSlice, sd2.terrain, sd2.vmax, null, false, sd2.cell || cellM, sd2.truthSlice);
             else drawPlaceholder(cvsP2, "No pred");
           }
         }
@@ -6319,7 +6319,7 @@ void main() {
       }
       if (cvsP) {
         if (pSlice.length) {
-          drawVoxelSection(cvsP, pSlice, terrain, vmax, null, false, cellM);
+          drawVoxelSection(cvsP, pSlice, terrain, vmax, null, false, cellM, tSlice);
         } else {
           drawPlaceholder(cvsP, "No pred");
         }
@@ -6327,7 +6327,7 @@ void main() {
     }
   }
 
-  function drawVoxelSection(canvas, matrix, terrain, vmax, hCell, isDiff, cellMParam) {
+  function drawVoxelSection(canvas, matrix, terrain, vmax, hCell, isDiff, cellMParam, gtOverlayMatrix) {
     const pal = getThemePalette();
     const ctx = canvas.getContext('2d');
     const cw = canvas.width, ch = canvas.height;
@@ -6381,6 +6381,56 @@ void main() {
       ctx.strokeStyle = pal.terrainLine;
       ctx.lineWidth = 2.0;
       ctx.stroke();
+    }
+
+    // 2b. Optional Ground-Truth body contour overlay (dashed, sign-colored matching 3D GT cage)
+    if (gtOverlayMatrix && gtOverlayMatrix.length === nz && gtOverlayMatrix[0] && gtOverlayMatrix[0].length === nx) {
+      const dark = isDarkTheme();
+      const gtThresh = Math.max(0.05, 0.08 * (vmax || 1.0));
+      const gtSign = (iz, ix) => {
+        if (iz < 0 || iz >= nz || ix < 0 || ix >= nx) return 0;
+        const val = gtOverlayMatrix[iz][ix];
+        if (val >= gtThresh) return 1;
+        if (val <= -gtThresh) return -1;
+        return 0;
+      };
+      const posPath = [];
+      const negPath = [];
+      for (let iz = 0; iz < nz; ++iz) {
+        const y0 = iz * cellH, y1 = (iz + 1) * cellH;
+        for (let ix = 0; ix < nx; ++ix) {
+          const s = gtSign(iz, ix);
+          if (s === 0) continue;
+          const x0 = ix * cellW, x1 = (ix + 1) * cellW;
+          const dst = s > 0 ? posPath : negPath;
+          if (gtSign(iz, ix - 1) !== s) dst.push(x0, y0, x0, y1);
+          if (gtSign(iz, ix + 1) !== s) dst.push(x1, y0, x1, y1);
+          if (gtSign(iz - 1, ix) !== s) dst.push(x0, y0, x1, y0);
+          if (gtSign(iz + 1, ix) !== s) dst.push(x0, y1, x1, y1);
+        }
+      }
+      const strokeEdges = (segs, fgColor) => {
+        if (!segs.length) return;
+        ctx.save();
+        ctx.lineCap = 'square';
+        ctx.beginPath();
+        for (let i = 0; i < segs.length; i += 4) {
+          ctx.moveTo(segs[i], segs[i + 1]);
+          ctx.lineTo(segs[i + 2], segs[i + 3]);
+        }
+        // High-contrast backing halo so contour stays crisp over any colormap
+        ctx.strokeStyle = dark ? 'rgba(0,0,0,0.78)' : 'rgba(255,255,255,0.88)';
+        ctx.lineWidth = 3.2;
+        ctx.setLineDash([]);
+        ctx.stroke();
+        ctx.strokeStyle = fgColor;
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([5, 3]);
+        ctx.stroke();
+        ctx.restore();
+      };
+      strokeEdges(posPath, dark ? 'rgba(255, 214, 61, 0.96)' : 'rgba(217, 31, 117, 0.96)');
+      strokeEdges(negPath, dark ? 'rgba(46, 242, 224, 0.96)' : 'rgba(0, 143, 158, 0.96)');
     }
 
     // 3. Grid line indicators & depth marks
