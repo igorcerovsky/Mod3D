@@ -1,17 +1,17 @@
 window.DEMO_P_MODELS = [
   {
     "id": "p1_hard",
-    "label": "p1 Hard + SliceAttn (7 Structural Regimes + Clutter)",
+    "label": "p1 Hard + SliceAttn (7 Regimes + Rough Terrain)",
     "file": "demo_p1_hard.js",
     "best_epoch": 269,
     "n_samples": 32,
     "metrics": {
-      "iou_3d": 0.6528,
-      "cnt_acc": 0.9375,
-      "misfit_hard": 0.064,
-      "rho_mae": 0.1911,
-      "polish_iou": 0.6687,
-      "polish_misfit": 0.0265
+      "iou_3d": 0.595,
+      "cnt_acc": 0.7812,
+      "misfit_hard": 0.1026,
+      "rho_mae": 0.2172,
+      "polish_iou": 0.6054,
+      "polish_misfit": 0.0268
     }
   },
   {
@@ -31,17 +31,17 @@ window.DEMO_P_MODELS = [
   },
   {
     "id": "p2_hard",
-    "label": "p2 Hard (Residual Spawning + LW Equilibrium, T=9)",
+    "label": "p2 Hard (Residual Spawning + Rough Terrain, T=9)",
     "file": "demo_p2_hard.js",
     "best_epoch": 248,
     "n_samples": 32,
     "metrics": {
-      "iou_3d": 0.6093,
-      "cnt_acc": 0.9375,
-      "misfit_hard": 0.0662,
-      "rho_mae": 0.1861,
-      "polish_iou": 0.6166,
-      "polish_misfit": 0.0303
+      "iou_3d": 0.5878,
+      "cnt_acc": 0.875,
+      "misfit_hard": 0.0995,
+      "rho_mae": 0.231,
+      "polish_iou": 0.6115,
+      "polish_misfit": 0.0289
     }
   }
 ];

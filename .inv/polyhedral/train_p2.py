@@ -169,8 +169,8 @@ def evaluate_p2(
                 accum["ctr_dz"] += float((p_c[2] - g_c[2]).abs().item())
 
             if n_iou_done < iou_max_samples:
-                p_vol = rasterize_decoded_amoeba(final_dec, batch_idx=bi, exist_thresh=0.5)
-                g_vol = rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5)
+                p_vol = rasterize_decoded_amoeba(final_dec, batch_idx=bi, exist_thresh=0.5, terrain_hw=syn["terrain"])
+                g_vol = rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, terrain_hw=syn["terrain"])
                 accum["iou_3d"] += _compute_voxel_iou(p_vol, g_vol)
                 n_iou_done += 1
 
@@ -189,8 +189,8 @@ def evaluate_p2(
             accum["polish_misfit"] += float(p_mis)
             pol_ious = [
                 _compute_voxel_iou(
-                    rasterize_decoded_amoeba(pol["decoded"], batch_idx=bi, exist_thresh=0.5),
-                    rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5),
+                    rasterize_decoded_amoeba(pol["decoded"], batch_idx=bi, exist_thresh=0.5, terrain_hw=syn["terrain"]),
+                    rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, terrain_hw=syn["terrain"]),
                 )
                 for bi in range(b_sz)
             ]

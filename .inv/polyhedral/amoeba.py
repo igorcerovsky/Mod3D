@@ -546,14 +546,19 @@ def decode_amoeba_batch(
     x_ring = xy[..., 0:1] + radii * cos_a.view(1, 1, 1, m_n)
     y_ring = xy[..., 1:2] + radii * sin_a.view(1, 1, 1, m_n)
 
-    # 4b. Per-vertex terrain & floor clearance: anchor slice 0 on the top-ring max terrain
-    # and apply an exact piecewise-linear floor clamp above z_piv = max(z_top, max(z_req))
-    # so EVERY ring vertex is guaranteed >= z_terr + min_clearance_m AND <= z_floor_m.
+    # 4b. Full-footprint per-vertex + interior terrain & floor clearance: sample terrain across
+    # center + concentric interior rings (0.0, 0.35, 0.70, 1.00) on every slice so NO top cap or
+    # side facet can cut across an interior mountain valley/canyon, AND clamp cleanly <= z_floor_m.
     if terrain_depth_b1hw is not None:
-        ring_xy = torch.stack([x_ring, y_ring], dim=-1)  # (B, K, S, M, 2)
+        r_fracs = xy.new_tensor([0.35, 0.70, 1.00]).view(1, 1, 1, 3, 1)
+        x_int = xy[..., 0:1].unsqueeze(3) + (radii.unsqueeze(3) * r_fracs) * cos_a.view(1, 1, 1, 1, m_n)
+        y_int = xy[..., 1:2].unsqueeze(3) + (radii.unsqueeze(3) * r_fracs) * sin_a.view(1, 1, 1, 1, m_n)
+        ring_int_xy = torch.stack([x_int, y_int], dim=-1).reshape(b, k, s_n, 3 * m_n, 2)
+        ctr_xy_exp = xy.unsqueeze(3)  # (B, K, S, 1, 2)
+        sample_xy = torch.cat([ctr_xy_exp, ring_int_xy], dim=3)  # (B, K, S, 3*M + 1, 2)
         z_terr_v = sample_map_at_xy(
-            terrain_depth_b1hw, ring_xy, cfg.domain_x_m, cfg.domain_y_m,
-        ).squeeze(-1)  # (B, K, S, M)
+            terrain_depth_b1hw, sample_xy, cfg.domain_x_m, cfg.domain_y_m,
+        ).squeeze(-1)  # (B, K, S, 3*M + 1)
         z_req_s = z_terr_v.amax(dim=-1) + cfg.min_clearance_m  # (B, K, S)
         violation = (z_req_s - z_all).amax(dim=-1)             # (B, K)
         terrain_shift = F.relu(violation)
@@ -677,11 +682,14 @@ def rasterize_decoded_amoeba(
     ny: int = 64,
     nz: int = 32,
     cell: float = 50.0,
+    terrain_hw: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Rasterize active bodies of sample ``batch_idx`` from ``decode_amoeba_batch`` to ``(nz, nx, ny)``.
 
     Runs on CPU (one host transfer per call instead of hundreds of tiny MPS kernels + syncs) and is
-    vectorized over all depth layers of each body. Returns a CPU float32 tensor.
+    vectorized over all depth layers of each body. When ``terrain_hw`` is provided (shape ``(H, W)``,
+    ``(1, H, W)``, or ``(B, 1, H, W)``), strictly masks out any voxel whose top face ``iz * cell``
+    lies above the bilinearly interpolated terrain surface so voxels NEVER intersect terrain.
     """
     z_all_k = decoded["z_all"][batch_idx].detach().float().cpu()      # (K, S)
     xy_k = decoded["xy"][batch_idx].detach().float().cpu()            # (K, S, 2)
@@ -726,5 +734,18 @@ def rasterize_decoded_amoeba(
         denom = r1 * torch.sin(dtheta - a_local) + r0 * torch.sin(a_local)
         r_edge = (r0 * r1 * math.sin(dtheta)) / denom.clamp_min(1e-6)
         out[in_z] = out[in_z] + torch.where(dist <= r_edge, rho_k[ik], torch.zeros_like(dist))
+
+    if terrain_hw is not None:
+        t_arr = torch.as_tensor(terrain_hw, dtype=torch.float32).detach().cpu()
+        if t_arr.ndim == 4:
+            t_arr = t_arr[batch_idx, 0]
+        elif t_arr.ndim == 3:
+            t_arr = t_arr[0] if t_arr.shape[0] == 1 else t_arr[batch_idx]
+        if t_arr.shape != (nx, ny):
+            t_arr = F.interpolate(
+                t_arr.unsqueeze(0).unsqueeze(0), size=(nx, ny), mode="bilinear", align_corners=True,
+            )[0, 0]
+        z_vox_top = (torch.arange(nz, dtype=torch.float32) * cell).view(nz, 1, 1)
+        out = torch.where(z_vox_top >= t_arr.unsqueeze(0), out, torch.zeros_like(out))
 
     return out

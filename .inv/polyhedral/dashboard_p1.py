@@ -48,7 +48,7 @@ from polyhedral.amoeba import (
     build_stacked_prism_faces,
     rasterize_decoded_amoeba,
 )
-from polyhedral.dataset_p1 import SCENE_TYPE_LABELS, PolyhedralSceneDataset, synthesize_p1_batch
+from polyhedral.dataset_p1 import SCENE_TYPE_LABELS, TERRAIN_TYPE_LABELS, PolyhedralSceneDataset, synthesize_p1_batch
 from polyhedral.model_p1 import PolyhedralAmoebaNet, polish_amoeba_state
 from polyhedral.model_p2 import PolyhedralAmoebaNetV2
 
@@ -1543,8 +1543,10 @@ def _describe_gt_scene(
     gt_mask: torch.Tensor,
     bi: int,
     scene_type_id: int | None = None,
+    terrain_type_id: int | None = None,
+    relief_m: float | None = None,
 ) -> str:
-    """Short human-readable geological tag for a validation scene."""
+    """Short human-readable geological + terrain tag for a validation scene."""
     active = torch.nonzero(gt_mask[bi] > 0.5, as_tuple=False).flatten().tolist()
     if not active:
         return "0b: Host"
@@ -1566,7 +1568,17 @@ def _describe_gt_scene(
         else:
             lbl = "Ore"
         parts.append(f"{lbl}({rho:+.1f})")
-    prefix = f"{SCENE_TYPE_LABELS.get(int(scene_type_id), 'Scene')} · " if (scene_type_id is not None and int(scene_type_id) > 0) else ""
+    prefix_bits = []
+    if scene_type_id is not None and int(scene_type_id) > 0:
+        prefix_bits.append(SCENE_TYPE_LABELS.get(int(scene_type_id), "Scene"))
+    if terrain_type_id is not None:
+        t_lbl = TERRAIN_TYPE_LABELS.get(int(terrain_type_id), "")
+        if t_lbl:
+            if relief_m is not None and relief_m >= 25.0:
+                prefix_bits.append(f"{t_lbl} {int(round(relief_m))}m")
+            else:
+                prefix_bits.append(t_lbl)
+    prefix = (" · ".join(prefix_bits) + " · ") if prefix_bits else ""
     return f"{prefix}{len(active)}b: " + " + ".join(parts)
 
 
@@ -1646,6 +1658,7 @@ def _encode_step_bundle(
     n_samples: int,
     sample_meta_list: list[dict],
     exist_thresh: float = 0.5,
+    terrain_b1hw: torch.Tensor | None = None,
 ) -> dict:
     """Encode rasterized 3D volumes, analytical 3D meshes, 64x64 predicted gz maps, misfits, and body summaries."""
     pred_b64_list = []
@@ -1664,7 +1677,10 @@ def _encode_step_bundle(
     mis_b = (torch.sqrt((gz_pred_flat[:n_samples] - clean_f).pow(2).mean(dim=1) + 1e-12) / rms).detach().cpu().tolist()
 
     for bi in range(n_samples):
-        p_vol = rasterize_decoded_amoeba(decoded, batch_idx=bi, exist_thresh=exist_thresh, nx=NX, ny=NY, nz=NZ, cell=CELL_M).numpy()
+        p_vol = rasterize_decoded_amoeba(
+            decoded, batch_idx=bi, exist_thresh=exist_thresh, nx=NX, ny=NY, nz=NZ, cell=CELL_M,
+            terrain_hw=terrain_b1hw,
+        ).numpy()
         sm_vmax = float(sample_meta_list[bi].get("vmax", 0.6))
         vmax_s = max(0.1, sm_vmax, float(np.abs(p_vol).max()))
         p_b64, vmax_p = encode_vol3d_rle_b64(p_vol, vmax=vmax_s)
@@ -1800,9 +1816,12 @@ class PolyhedralDashboardMonitor:
         terr_64 = _upsample_2d_to_64(vis_syn["terrain"][:n_s])     # (n_s, 64, 64)
         y_km = np.arange(NY) * CELL_M / 1000.0
 
-        # Ground-truth rasterized 3D volumes
+        # Ground-truth rasterized 3D volumes (strictly masked below terrain so voxels never intersect terrain)
         vtrue_vols = [
-            rasterize_decoded_amoeba(vis_syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M).numpy()
+            rasterize_decoded_amoeba(
+                vis_syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M,
+                terrain_hw=vis_syn["terrain"],
+            ).numpy()
             for bi in range(n_s)
         ]
 
@@ -1823,6 +1842,7 @@ class PolyhedralDashboardMonitor:
             or not has_mesh_meta
         )
         scene_type_ids = vis_syn.get("scene_type_id")
+        terrain_type_ids = vis_syn.get("terrain_type_id")
         if needs_meta:
             samples_meta = []
             for bi in range(n_s):
@@ -1830,12 +1850,17 @@ class PolyhedralDashboardMonitor:
                 _, _, iy_pk = np.unravel_index(np.argmax(np.abs(tv)), tv.shape)
                 vmax_s = round(max(0.1, float(np.abs(tv).max())), 3)
                 stid = int(scene_type_ids[bi].item()) if scene_type_ids is not None else None
+                ttid = int(terrain_type_ids[bi].item()) if terrain_type_ids is not None else None
+                rel_m = float(terr_64[bi].max() - terr_64[bi].min())
                 samples_meta.append({
                     "id": bi,
                     "iy": int(iy_pk),
                     "y_km": round(float(y_km[iy_pk]), 2),
                     "vmax": vmax_s,
-                    "tag": _describe_gt_scene(vis_syn["gt_dec"], vis_syn["gt_mask"], bi, scene_type_id=stid),
+                    "tag": _describe_gt_scene(
+                        vis_syn["gt_dec"], vis_syn["gt_mask"], bi,
+                        scene_type_id=stid, terrain_type_id=ttid, relief_m=rel_m,
+                    ),
                     "truth_slice": np.round(tv[:, :, iy_pk], 3).tolist(),
                     "terrain": np.round(terr_64[bi, :, iy_pk], 1).tolist(),
                     "obs_profile": np.round(obs_64[bi, :, iy_pk], 3).tolist(),
@@ -1854,10 +1879,13 @@ class PolyhedralDashboardMonitor:
                 "samples": samples_meta,
             }
 
-        # Final predicted 3D volumes & 64x64 forward fields (hard-gated at p >= 0.5)
+        # Final predicted 3D volumes & 64x64 forward fields (hard-gated at p >= 0.5, strictly below terrain)
         final_dec = vis_out["final"]["decoded"]
         vpred_vols = [
-            rasterize_decoded_amoeba(final_dec, batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M).numpy()
+            rasterize_decoded_amoeba(
+                final_dec, batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M,
+                terrain_hw=vis_syn["terrain"],
+            ).numpy()
             for bi in range(n_s)
         ]
         final_gz_64 = _upsample_2d_to_64(vis_out["final"]["gz_pred"][:n_s].reshape(n_s, 1, grid_h, grid_w))
@@ -1942,6 +1970,7 @@ class PolyhedralDashboardMonitor:
                 n_s,
                 self.meta["samples"],
                 exist_thresh=0.5,
+                terrain_b1hw=vis_syn["terrain"],
             )
         if vis_polish is not None:
             n_pol_s = int(vis_polish["gz_pred"].shape[0])
@@ -1955,6 +1984,7 @@ class PolyhedralDashboardMonitor:
                     n_s,
                     self.meta["samples"],
                     exist_thresh=0.5,
+                    terrain_b1hw=vis_syn["terrain"],
                 )
 
         final_bodies = [_extract_bodies_summary(final_dec, bi, exist_thresh=0.5) for bi in range(n_s)]

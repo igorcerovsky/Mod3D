@@ -31,6 +31,11 @@ from .amoeba import (
     build_stacked_prism_faces,
     decode_amoeba_batch,
 )
+from .terrain_gen import (
+    TERRAIN_TYPE_LABELS,
+    TERRAIN_TYPES,
+    generate_realistic_terrain,
+)
 
 # Import v14 prior constants when available (keeps exact 7-float Mod3D prior contract)
 _INV_PY_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
@@ -107,36 +112,10 @@ def _generate_terrain_np(
     domain_m: float,
     z_floor_m: float = 1600.0,
 ) -> np.ndarray:
-    """Multi-scale random terrain depth [m] below z=0 (matching v14's random_terrain).
-
-    15% flat, 85% smooth multi-octave Gaussian-filtered relief with 30% regional planar
-    slope, amplitude up to 22% of domain depth (~35..340 m on a 1600 m deep box).
-    """
-    if rng.random() < 0.15:
-        return np.zeros((grid_n, grid_n), dtype=np.float32)
-
-    scale = max(1.0, grid_n / 24.0)
-    raw_hi = rng.standard_normal((grid_n, grid_n)).astype(np.float32)
-    raw_lo = rng.standard_normal((grid_n, grid_n)).astype(np.float32)
-    sig_hi = float(rng.uniform(2.6, 5.2)) * scale
-    sig_lo = float(rng.uniform(1.1, 2.2)) * scale
-    h = gaussian_filter(raw_hi, sigma=sig_hi, mode="reflect")
-    h = h + float(rng.uniform(0.18, 0.45)) * gaussian_filter(raw_lo, sigma=sig_lo, mode="reflect")
-
-    if rng.random() < 0.30:
-        xs = np.linspace(-0.5, 0.5, grid_n, dtype=np.float32)
-        xx, yy = np.meshgrid(xs, xs, indexing="ij")
-        ang = float(rng.uniform(0.0, 2.0 * math.pi))
-        slope = xx * math.cos(ang) + yy * math.sin(ang)
-        h_std = max(1e-5, float(np.std(h)))
-        h = h + slope * h_std * float(rng.uniform(1.2, 3.0))
-
-    h = h - float(h.min())
-    span = float(h.max())
-    if span > 1e-6:
-        max_relief = float(rng.uniform(35.0, 0.22 * z_floor_m))
-        h = (h / span) * max_relief
-    return h.astype(np.float32)
+    """Backward-compatible wrapper returning realistic geomorphological terrain depth [m]."""
+    return generate_realistic_terrain(
+        rng, grid_n=grid_n, domain_x_m=domain_m, domain_y_m=domain_m, z_floor_m=z_floor_m,
+    )["terrain"]
 
 
 def _generate_clutter_unit_np(rng: np.random.Generator, grid_n: int) -> np.ndarray:
@@ -152,11 +131,42 @@ def _generate_clutter_unit_np(rng: np.random.Generator, grid_n: int) -> np.ndarr
     return clut.astype(np.float32)
 
 
-def _local_z_terr(terrain_hw: np.ndarray, cfg: AmoebaConfig, cx: float, cy: float) -> float:
-    gn = terrain_hw.shape[0]
-    ix = int(np.clip(round((cx / cfg.domain_x_m) * (gn - 1)), 0, gn - 1))
-    iy = int(np.clip(round((cy / cfg.domain_y_m) * (gn - 1)), 0, gn - 1))
-    return float(terrain_hw[ix, iy]) + cfg.min_clearance_m
+def _sample_terrain_bilinear_np(terrain_hw: np.ndarray, cfg: AmoebaConfig, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Corner-aligned bilinear lookup on ``terrain_hw`` matching ``sample_map_at_xy``."""
+    h, w = terrain_hw.shape
+    fx = np.clip((xs / max(1e-6, cfg.domain_x_m)) * (h - 1), 0.0, h - 1.0001)
+    fy = np.clip((ys / max(1e-6, cfg.domain_y_m)) * (w - 1), 0.0, w - 1.0001)
+    ix0 = np.floor(fx).astype(np.int32)
+    iy0 = np.floor(fy).astype(np.int32)
+    ix1 = np.minimum(h - 1, ix0 + 1)
+    iy1 = np.minimum(w - 1, iy0 + 1)
+    wx = fx - ix0
+    wy = fy - iy0
+    v00 = terrain_hw[ix0, iy0]
+    v10 = terrain_hw[ix1, iy0]
+    v01 = terrain_hw[ix0, iy1]
+    v11 = terrain_hw[ix1, iy1]
+    return (1.0 - wx) * ((1.0 - wy) * v00 + wy * v01) + wx * ((1.0 - wy) * v10 + wy * v11)
+
+
+def _local_z_terr(
+    terrain_hw: np.ndarray,
+    cfg: AmoebaConfig,
+    cx: float,
+    cy: float,
+    footprint_r_m: float = 0.0,
+) -> float:
+    """Worst-case terrain depth [m] + clearance across ``(cx, cy)`` or a horizontal disk of radius ``footprint_r_m``."""
+    if footprint_r_m <= 1.0:
+        z_max = float(_sample_terrain_bilinear_np(terrain_hw, cfg, np.array([cx]), np.array([cy]))[0])
+    else:
+        angs = np.linspace(0.0, 2.0 * math.pi, 12, endpoint=False, dtype=np.float32)
+        ca, sa = np.cos(angs), np.sin(angs)
+        rs = np.array([0.35, 0.70, 1.00], dtype=np.float32) * float(footprint_r_m)
+        xs = np.concatenate([[cx], (cx + np.outer(rs, ca)).ravel()])
+        ys = np.concatenate([[cy], (cy + np.outer(rs, sa)).ravel()])
+        z_max = float(_sample_terrain_bilinear_np(terrain_hw, cfg, xs, ys).max())
+    return z_max + max(cfg.min_clearance_m, 18.0)
 
 
 def _pack_body_params(
@@ -187,23 +197,28 @@ def _pack_body_params(
     cx_c = float(np.clip(cx, m_x + 30.0, cfg.domain_x_m - m_x - 30.0))
     cy_c = float(np.clip(cy, m_y + 30.0, cfg.domain_y_m - m_y - 30.0))
 
-    z_terr = _local_z_terr(terrain_hw, cfg, cx_c, cy_c)
-    min_h = cfg.min_slice_dz_m * (s_n - 1) + 15.0
-    max_z_top = cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1) - 10.0
-    z_top_c = float(np.clip(z_top, z_terr + 6.0, max(z_terr + 10.0, max_z_top - 40.0)))
-    max_h = max(min_h, cfg.z_floor_m - z_top_c - 18.0)
-    height_c = float(np.clip(height, min_h, max_h))
-
     # Smooth dipping centerline drift (in scale_m = 100 m units, zero-mean)
     drift_xy = np.zeros((s_n, 2), dtype=np.float32)
     drift_1d = (s_u - 0.5) * float(dip_scale) * 2.0
     drift_xy[:, 0] = drift_1d * math.cos(dip_ang)
     drift_xy[:, 1] = drift_1d * math.sin(dip_ang)
 
+    # Compute worst-case terrain depth across the top-slice footprint (including drift & ellipticity)
+    top_cx = cx_c + float(drift_xy[0, 0]) * cfg.scale_m
+    top_cy = cy_c + float(drift_xy[0, 1]) * cfg.scale_m
+    r_top_est = float(r_base) * float(taper[0]) * (1.0 + 0.35 * abs(float(ellip_amp)))
+    z_terr_ctr = float(_sample_terrain_bilinear_np(terrain_hw, cfg, np.array([top_cx]), np.array([top_cy]))[0]) + cfg.min_clearance_m
+    z_terr_fp = _local_z_terr(terrain_hw, cfg, top_cx, top_cy, footprint_r_m=r_top_est)
+    min_h = cfg.min_slice_dz_m * (s_n - 1) + 15.0
+    max_z_top = cfg.z_floor_m - cfg.min_slice_dz_m * (s_n - 1) - 10.0
+    z_top_c = float(np.clip(z_top, z_terr_fp + 6.0, max(z_terr_fp + 10.0, max_z_top - 40.0)))
+    max_h = max(min_h, cfg.z_floor_m - z_top_c - 18.0)
+    height_c = float(np.clip(height, min_h, max_h))
+
     c_raw_x = _logit((cx_c - m_x) / (cfg.domain_x_m - 2.0 * m_x))
     c_raw_y = _logit((cy_c - m_y) / (cfg.domain_y_m - 2.0 * m_y))
 
-    z0_frac = (z_top_c - z_terr) / max(10.0, max_z_top - z_terr)
+    z0_frac = (z_top_c - z_terr_ctr) / max(10.0, max_z_top - z_terr_ctr)
     z_top_raw = _logit(float(np.clip(z0_frac, 0.01, 0.94)))
 
     dz_each = height_c / max(1, s_n - 1)
@@ -269,6 +284,7 @@ def _sample_single_body_params(
     forced_z_top: float | None = None,
     forced_rho: float | None = None,
     forced_r_scale: float = 1.0,
+    terrain_info: dict | None = None,
 ) -> tuple[dict, str]:
     """Sample unconstrained ``AmoebaState`` parameters for one realistic geological polyhedron."""
     arch = archetype if archetype is not None else str(rng.choice(ARCHETYPES, p=ARCHETYPE_WEIGHTS))
@@ -279,18 +295,38 @@ def _sample_single_body_params(
     if forced_xy is not None:
         cx, cy = float(forced_xy[0]), float(forced_xy[1])
     else:
+        # Geologically coupled placement: sedimentary basins prefer topographic basins/valleys;
+        # dense bedrock/ore targets occasionally anchor beneath mountain massifs.
+        hint_xy = None
+        if terrain_info is not None:
+            if arch == "sediment_basin" and terrain_info.get("basin_xy") is not None and rng.random() < 0.70:
+                hint_xy = terrain_info["basin_xy"]
+            elif arch in ("mafic_intrusion", "ore_body") and terrain_info.get("mountain_xy") is not None and rng.random() < 0.45:
+                hint_xy = terrain_info["mountain_xy"]
+
         cx, cy = cfg.domain_x_m * 0.5, cfg.domain_y_m * 0.5
-        for _ in range(30):
-            cand_x = float(rng.uniform(margin_x, cfg.domain_x_m - margin_x))
-            cand_y = float(rng.uniform(margin_y, cfg.domain_y_m - margin_y))
-            ok = True
-            for ox, oy, o_r in existing_xy:
-                if math.hypot(cand_x - ox, cand_y - oy) < max(min_sep_m, sep_rad_mult * o_r):
-                    ok = False
+        if hint_xy is not None:
+            jitter = 0.08 * min(cfg.domain_x_m, cfg.domain_y_m)
+            cand_x = float(np.clip(hint_xy[0] + rng.uniform(-jitter, jitter), margin_x, cfg.domain_x_m - margin_x))
+            cand_y = float(np.clip(hint_xy[1] + rng.uniform(-jitter, jitter), margin_y, cfg.domain_y_m - margin_y))
+            ok_hint = all(math.hypot(cand_x - ox, cand_y - oy) >= max(min_sep_m, sep_rad_mult * o_r) for ox, oy, o_r in existing_xy)
+            if ok_hint:
+                cx, cy = cand_x, cand_y
+            else:
+                hint_xy = None
+
+        if hint_xy is None:
+            for _ in range(30):
+                cand_x = float(rng.uniform(margin_x, cfg.domain_x_m - margin_x))
+                cand_y = float(rng.uniform(margin_y, cfg.domain_y_m - margin_y))
+                ok = True
+                for ox, oy, o_r in existing_xy:
+                    if math.hypot(cand_x - ox, cand_y - oy) < max(min_sep_m, sep_rad_mult * o_r):
+                        ok = False
+                        break
+                cx, cy = cand_x, cand_y
+                if ok:
                     break
-            cx, cy = cand_x, cand_y
-            if ok:
-                break
 
     z_terr = _local_z_terr(terrain_hw, cfg, cx, cy)
     s_u = np.linspace(0.0, 1.0, s_n, dtype=np.float32)
@@ -389,6 +425,7 @@ def _sample_hard_scene(
     regime_id: int,
     min_bodies: int,
     max_bodies: int,
+    terrain_info: dict | None = None,
 ) -> tuple[list[dict], list[str], int]:
     """Generate one ``v14``-difficulty multi-body structural geology scene."""
     bodies: list[dict] = []
@@ -662,16 +699,32 @@ def _sample_hard_scene(
         return bodies, archs, regime_id
 
     # 7. Broad asymmetric multi-lobed basin or deep batholith/pluton (+ optional satellite body)
-    is_basin = bool(rng.random() < 0.55)
-    cx = float(rng.uniform(0.25, 0.75) * cfg.domain_x_m)
-    cy = float(rng.uniform(0.25, 0.75) * cfg.domain_y_m)
-    z_t = _local_z_terr(terrain_hw, cfg, cx, cy)
+    has_topo_basin = terrain_info is not None and terrain_info.get("basin_xy") is not None
+    is_basin = bool(rng.random() < (0.78 if has_topo_basin else 0.55))
+    if is_basin and has_topo_basin and rng.random() < 0.80:
+        bx_h, by_h = terrain_info["basin_xy"]
+        jitter = 0.06 * min(cfg.domain_x_m, cfg.domain_y_m)
+        cx = float(np.clip(bx_h + rng.uniform(-jitter, jitter), 0.18 * cfg.domain_x_m, 0.82 * cfg.domain_x_m))
+        cy = float(np.clip(by_h + rng.uniform(-jitter, jitter), 0.18 * cfg.domain_y_m, 0.82 * cfg.domain_y_m))
+    elif (not is_basin) and terrain_info is not None and terrain_info.get("mountain_xy") is not None and rng.random() < 0.55:
+        mx_h, my_h = terrain_info["mountain_xy"]
+        jitter = 0.08 * min(cfg.domain_x_m, cfg.domain_y_m)
+        cx = float(np.clip(mx_h + rng.uniform(-jitter, jitter), 0.20 * cfg.domain_x_m, 0.80 * cfg.domain_x_m))
+        cy = float(np.clip(my_h + rng.uniform(-jitter, jitter), 0.20 * cfg.domain_y_m, 0.80 * cfg.domain_y_m))
+    else:
+        cx = float(rng.uniform(0.25, 0.75) * cfg.domain_x_m)
+        cy = float(rng.uniform(0.25, 0.75) * cfg.domain_y_m)
+    z_t = _local_z_terr(terrain_hw, cfg, cx, cy, footprint_r_m=420.0)
     if is_basin:
         arch_b = "sediment_basin"
         rho_b = float(rng.uniform(-0.68, -0.20))
-        r_b = float(rng.uniform(460.0, 740.0))
-        z_b = z_t + float(rng.uniform(8.0, 65.0))
-        h_b = float(rng.uniform(280.0, 640.0))
+        b_rad_hint = float(terrain_info.get("basin_radius_m", 0.0)) if has_topo_basin else 0.0
+        if b_rad_hint > 180.0:
+            r_b = float(np.clip(b_rad_hint * rng.uniform(0.60, 0.92), 340.0, 720.0))
+        else:
+            r_b = float(rng.uniform(460.0, 740.0))
+        z_b = z_t + float(rng.uniform(12.0, 70.0))
+        h_b = float(rng.uniform(260.0, 600.0))
         taper_b = np.linspace(1.18, 0.40, s_n, dtype=np.float32)
     else:
         arch_b = "mafic_intrusion"
@@ -795,7 +848,11 @@ class PolyhedralSceneDataset(Dataset):
         s_n = cfg.n_slices
         n_c = cfg.n_radial_coeffs
 
-        terrain = _generate_terrain_np(rng, self.grid_n, cfg.domain_x_m, cfg.z_floor_m)
+        terrain_info = generate_realistic_terrain(
+            rng, self.grid_n, cfg.domain_x_m, cfg.domain_y_m, cfg.z_floor_m,
+        )
+        terrain = terrain_info["terrain"]
+        terrain_type_id = int(terrain_info["terrain_type_id"])
 
         center_xy_raw = np.zeros((k_max, 2), dtype=np.float32)
         slice_drift_xy = np.zeros((k_max, s_n, 2), dtype=np.float32)
@@ -809,6 +866,7 @@ class PolyhedralSceneDataset(Dataset):
             regime_id = int(rng.choice(_HARD_REGIME_IDS, p=_HARD_REGIME_WEIGHTS))
             bodies_list, archs, scene_type_id = _sample_hard_scene(
                 rng, cfg, terrain, regime_id, self.min_bodies, self.max_bodies,
+                terrain_info=terrain_info,
             )
         else:
             scene_type_id = 0
@@ -817,7 +875,9 @@ class PolyhedralSceneDataset(Dataset):
             bodies_list = []
             archs = []
             for _ in range(n_bodies):
-                bp, arch = _sample_single_body_params(rng, cfg, terrain, existing_xy)
+                bp, arch = _sample_single_body_params(
+                    rng, cfg, terrain, existing_xy, terrain_info=terrain_info,
+                )
                 bodies_list.append(bp)
                 archs.append(arch)
 
@@ -865,6 +925,7 @@ class PolyhedralSceneDataset(Dataset):
             "noise_unit": torch.from_numpy(noise_unit),
             "clutter_unit": torch.from_numpy(clutter_unit),
             "scene_type_id": torch.tensor(scene_type_id, dtype=torch.long),
+            "terrain_type_id": torch.tensor(terrain_type_id, dtype=torch.long),
         }
 
 
@@ -937,4 +998,6 @@ def synthesize_p1_batch(
     }
     if "scene_type_id" in batch:
         out["scene_type_id"] = batch["scene_type_id"].to(device)
+    if "terrain_type_id" in batch:
+        out["terrain_type_id"] = batch["terrain_type_id"].to(device)
     return out

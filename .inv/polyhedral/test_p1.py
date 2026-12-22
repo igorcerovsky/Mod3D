@@ -258,8 +258,8 @@ def test_overfit_grow_shrink_and_polish(device: torch.device) -> None:
     # Sign-aware 3D voxel IoU check (unified with train_p1.py)
     ious = [
         _compute_voxel_iou(
-            rasterize_decoded_amoeba(traj[-1]["decoded"], batch_idx=bi, exist_thresh=0.5),
-            rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5),
+            rasterize_decoded_amoeba(traj[-1]["decoded"], batch_idx=bi, exist_thresh=0.5, terrain_hw=syn["terrain"]),
+            rasterize_decoded_amoeba(syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, terrain_hw=syn["terrain"]),
         )
         for bi in range(2)
     ]

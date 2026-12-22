@@ -734,6 +734,8 @@ def evaluate_p1_checkpoint_to_bundle(
     }
     if all("scene_type_id" in s for s in syn_list):
         vis_syn["scene_type_id"] = torch.cat([s["scene_type_id"].detach().cpu() for s in syn_list], dim=0)[:n_samples]
+    if all("terrain_type_id" in s for s in syn_list):
+        vis_syn["terrain_type_id"] = torch.cat([s["terrain_type_id"].detach().cpu() for s in syn_list], dim=0)[:n_samples]
 
     n_steps = len(out_list[0]["trajectory"])
     traj = []
@@ -765,13 +767,22 @@ def evaluate_p1_checkpoint_to_bundle(
     vtrue_vols = []
     vpred_vols = []
     for bi in range(n_samples):
-        tv = rasterize_decoded_amoeba(vis_syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M)
-        pv = rasterize_decoded_amoeba(final_dec, batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M)
+        tv = rasterize_decoded_amoeba(
+            vis_syn["gt_dec"], batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M,
+            terrain_hw=vis_syn["terrain"],
+        )
+        pv = rasterize_decoded_amoeba(
+            final_dec, batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M,
+            terrain_hw=vis_syn["terrain"],
+        )
         vtrue_vols.append(tv.numpy())
         vpred_vols.append(pv.numpy())
         iou_sum += _compute_voxel_iou(pv, tv)
         if vis_pol is not None:
-            pol_v = rasterize_decoded_amoeba(vis_pol["decoded"], batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M)
+            pol_v = rasterize_decoded_amoeba(
+                vis_pol["decoded"], batch_idx=bi, exist_thresh=0.5, nx=NX, ny=NY, nz=NZ, cell=CELL_M,
+                terrain_hw=vis_syn["terrain"],
+            )
             pol_iou_sum += _compute_voxel_iou(pol_v, tv)
         n_gt = int((vis_syn["gt_mask"][bi] > 0.5).sum().item())
         n_pr = int((final_dec["exist_prob"][bi] >= 0.5).sum().item())
@@ -799,6 +810,7 @@ def evaluate_p1_checkpoint_to_bundle(
     final_gz_64 = _upsample_2d_to_64(traj[-1]["gz_pred"].reshape(n_samples, 1, grid_n, grid_n))
     y_km = np.arange(NY) * CELL_M / 1000.0
     scene_type_ids = vis_syn.get("scene_type_id")
+    terrain_type_ids = vis_syn.get("terrain_type_id")
 
     preview_samples = []
     meta_samples = []
@@ -813,7 +825,12 @@ def evaluate_p1_checkpoint_to_bundle(
         iy_pk = int(iy_pk)
         vmax_s = round(max(0.1, float(np.abs(tv).max())), 3)
         stid = int(scene_type_ids[bi].item()) if scene_type_ids is not None else None
-        tag = _describe_gt_scene(vis_syn["gt_dec"], vis_syn["gt_mask"], bi, scene_type_id=stid)
+        ttid = int(terrain_type_ids[bi].item()) if terrain_type_ids is not None else None
+        rel_m = float(terr_64[bi].max() - terr_64[bi].min())
+        tag = _describe_gt_scene(
+            vis_syn["gt_dec"], vis_syn["gt_mask"], bi,
+            scene_type_id=stid, terrain_type_id=ttid, relief_m=rel_m,
+        )
 
         preview_samples.append({
             "id": bi,
@@ -863,6 +880,7 @@ def evaluate_p1_checkpoint_to_bundle(
             n_samples,
             preview_samples,
             exist_thresh=0.5,
+            terrain_b1hw=vis_syn["terrain"],
         )
     if vis_pol is not None:
         p1_steps["polish"] = _encode_step_bundle(
@@ -874,6 +892,7 @@ def evaluate_p1_checkpoint_to_bundle(
             n_samples,
             preview_samples,
             exist_thresh=0.5,
+            terrain_b1hw=vis_syn["terrain"],
         )
 
     final_bodies = [_extract_bodies_summary(final_dec, bi, exist_thresh=0.5) for bi in range(n_samples)]
