@@ -5411,6 +5411,29 @@ void main() {
     field2dLastRenderKey = renderKey;
   }
 
+  function buildPoly2dOpts(entry, sampleIdx, sd, isPredPanel) {
+    const vMeta = window.VOL3D_META;
+    if (!vMeta || !Array.isArray(vMeta.p1_faces) || vMeta.p1_faces.length < 3) return null;
+    const vs = (Array.isArray(vMeta.samples) && vMeta.samples[sampleIdx]) || null;
+    const epCur = (entry && entry.epoch != null) ? entry.epoch : (currentIndex + 1);
+    const ep3dKey = sd.from3d ? sd.ep3dKey : resolveVol3dEpoch(epCur);
+    const ep3d = (window.VOL3D_EPOCHS && window.VOL3D_EPOCHS[ep3dKey]) || null;
+    const gtMeshes = (vs && Array.isArray(vs.gt_meshes)) ? vs.gt_meshes : null;
+    const predMeshes = (ep3d && Array.isArray(ep3d.pred_meshes) && Array.isArray(ep3d.pred_meshes[sampleIdx])) ? ep3d.pred_meshes[sampleIdx] : null;
+    const faces = vMeta.p1_faces;
+    const domain = (Array.isArray(vMeta.p1_domain) && vMeta.p1_domain.length >= 3) ? vMeta.p1_domain : [3200, 3200, 1600];
+    const solidOnly = (typeof p1RenderStyle !== 'undefined' && p1RenderStyle === 'mesh');
+    return {
+      faces,
+      domain,
+      axis: sd.axis || 'ew',
+      sliceIdx: sd.sliceIdx != null ? sd.sliceIdx : ((vs && vs.iy) || 0),
+      bodies: isPredPanel ? predMeshes : gtMeshes,
+      gtContourBodies: isPredPanel ? gtMeshes : null,
+      solidOnly,
+    };
+  }
+
   function renderLinked2dProfileCanvases(entryOpt) {
     if (renderMode !== '2d3d' || getLayoutCapacity() > 1) return;
     const epochs = getEpochs();
@@ -5421,12 +5444,14 @@ void main() {
     const badgeTxt = sd.coordLabel || (sd.axis === 'sn' ? 'S\u2013N' : 'E\u2013W');
     if (profile2dTruthBadge) profile2dTruthBadge.textContent = badgeTxt;
     if (profile2dPredBadge) profile2dPredBadge.textContent = badgeTxt;
+    const polyTruth = buildPoly2dOpts(entry, currentSampleIndex, sd, false);
+    const polyPred = buildPoly2dOpts(entry, currentSampleIndex, sd, true);
     if (cvsTruth2d) {
-      if (sd.truthSlice.length) drawVoxelSection(cvsTruth2d, sd.truthSlice, sd.terrain, sd.vmax, hoverCell, false, cellM);
+      if (sd.truthSlice.length) drawVoxelSection(cvsTruth2d, sd.truthSlice, sd.terrain, sd.vmax, hoverCell, false, cellM, null, polyTruth);
       else drawPlaceholder(cvsTruth2d, "No 2D profile slice available");
     }
     if (cvsPred2d) {
-      if (sd.predSlice.length) drawVoxelSection(cvsPred2d, sd.predSlice, sd.terrain, sd.vmax, hoverCell, false, cellM, sd.truthSlice);
+      if (sd.predSlice.length) drawVoxelSection(cvsPred2d, sd.predSlice, sd.terrain, sd.vmax, hoverCell, false, cellM, sd.truthSlice, polyPred);
       else drawPlaceholder(cvsPred2d, "No predicted 2D profile slice");
     }
     if (chkShowDiff && chkShowDiff.checked) {
@@ -5537,14 +5562,16 @@ void main() {
     const predSlice = sd.predSlice;
     const cellM = sd.cell || 50.0;
 
+    const polyTruth2d = buildPoly2dOpts(entry, currentSampleIndex, sd, false);
+    const polyPred2d = buildPoly2dOpts(entry, currentSampleIndex, sd, true);
     if (truthSlice.length) {
-      drawVoxelSection(cvsTruth, truthSlice, terrain, vmax, hoverCell, false, cellM);
+      drawVoxelSection(cvsTruth, truthSlice, terrain, vmax, hoverCell, false, cellM, null, polyTruth2d);
     } else {
       drawPlaceholder(cvsTruth, "No ground truth cross-section available");
     }
 
     if (predSlice.length) {
-      drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false, cellM, truthSlice);
+      drawVoxelSection(cvsPred, predSlice, terrain, vmax, hoverCell, false, cellM, truthSlice, polyPred2d);
       if (chkShowDiff.checked && truthSlice.length) {
         const diffSlice = [];
         let mn = 0.0, mx = 0.0;
@@ -5846,7 +5873,149 @@ void main() {
     }
   }
 
-  function drawVoxelSection(canvas, matrix, terrain, vmax, hCell, isDiff, cellMParam, gtOverlayMatrix) {
+  function slicePolyMeshPlane(body, faces, axis, planeM) {
+    // Returns array of segments [u0, z0, u1, z1] where triangle intersects plane (exact analytical cross-section)
+    const verts = body && body.verts;
+    if (!verts || verts.length < 9 || !faces || faces.length < 3) return [];
+    const isSN = (axis === 'sn' || axis === 1);
+    const cIdx = isSN ? 0 : 1; // constant plane axis: x for S-N, y for E-W
+    const uIdx = isSN ? 1 : 0; // horizontal profile axis: y for S-N, x for E-W
+    const segs = [];
+    const eps = 1e-4;
+    const nF = Math.floor(faces.length / 3);
+    for (let fi = 0; fi < nF; ++fi) {
+      const i0 = faces[fi * 3] * 3;
+      const i1 = faces[fi * 3 + 1] * 3;
+      const i2 = faces[fi * 3 + 2] * 3;
+      let d0 = verts[i0 + cIdx] - planeM;
+      let d1 = verts[i1 + cIdx] - planeM;
+      let d2 = verts[i2 + cIdx] - planeM;
+      if (Math.abs(d0) < eps) d0 = (d0 >= 0 ? eps : -eps);
+      if (Math.abs(d1) < eps) d1 = (d1 >= 0 ? eps : -eps);
+      if (Math.abs(d2) < eps) d2 = (d2 >= 0 ? eps : -eps);
+      const s0 = d0 > 0, s1 = d1 > 0, s2 = d2 > 0;
+      if (s0 === s1 && s1 === s2) continue;
+      const pts = [];
+      if (s0 !== s1) {
+        const t = d0 / (d0 - d1);
+        pts.push(verts[i0 + uIdx] + t * (verts[i1 + uIdx] - verts[i0 + uIdx]), verts[i0 + 2] + t * (verts[i1 + 2] - verts[i0 + 2]));
+      }
+      if (s1 !== s2) {
+        const t = d1 / (d1 - d2);
+        pts.push(verts[i1 + uIdx] + t * (verts[i2 + uIdx] - verts[i1 + uIdx]), verts[i1 + 2] + t * (verts[i2 + 2] - verts[i1 + 2]));
+      }
+      if (s2 !== s0) {
+        const t = d2 / (d2 - d0);
+        pts.push(verts[i2 + uIdx] + t * (verts[i0 + uIdx] - verts[i2 + uIdx]), verts[i2 + 2] + t * (verts[i0 + 2] - verts[i2 + 2]));
+      }
+      if (pts.length >= 4) segs.push([pts[0], pts[1], pts[2], pts[3]]);
+    }
+    return segs;
+  }
+
+  function chainSegmentsToLoops(segs, tolM) {
+    if (!segs.length) return { loops: [], open: [] };
+    const used = new Uint8Array(segs.length);
+    const loops = [];
+    const open = [];
+    const near = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by) <= tolM;
+    for (let s = 0; s < segs.length; ++s) {
+      if (used[s]) continue;
+      used[s] = 1;
+      const poly = [[segs[s][0], segs[s][1]], [segs[s][2], segs[s][3]]];
+      let closed = false;
+      for (let guard = 0; guard < segs.length + 2; ++guard) {
+        const tail = poly[poly.length - 1];
+        const head = poly[0];
+        if (poly.length >= 3 && near(tail[0], tail[1], head[0], head[1])) { closed = true; break; }
+        let found = -1, flip = false;
+        for (let j = 0; j < segs.length; ++j) {
+          if (used[j]) continue;
+          const sg = segs[j];
+          if (near(tail[0], tail[1], sg[0], sg[1])) { found = j; flip = false; break; }
+          if (near(tail[0], tail[1], sg[2], sg[3])) { found = j; flip = true; break; }
+        }
+        if (found < 0) break;
+        used[found] = 1;
+        const sg = segs[found];
+        poly.push(flip ? [sg[0], sg[1]] : [sg[2], sg[3]]);
+      }
+      if (closed && poly.length >= 3) loops.push(poly);
+      else open.push(poly);
+    }
+    return { loops, open };
+  }
+
+  function drawExactPolySlice(ctx, cw, ch, bodies, faces, domain, axis, sliceIdx, cellM, totalDepth, vmax, opts) {
+    if (!Array.isArray(bodies) || !bodies.length || !Array.isArray(faces) || faces.length < 3) return;
+    const isSN = (axis === 'sn' || axis === 1);
+    const domainU = isSN ? (domain[1] || 3200.0) : (domain[0] || 3200.0);
+    const planeM = (sliceIdx + 0.5) * cellM;
+    const dark = isDarkTheme();
+    const sorted = bodies.slice().sort((a, b) => (Number(b.vol) || 0) - (Number(a.vol) || 0)); // outer host first, nested core on top
+
+    const px = (u) => (u / Math.max(1.0, domainU)) * cw;
+    const py = (z) => (z / Math.max(1.0, totalDepth)) * ch;
+
+    for (const body of sorted) {
+      const segs = slicePolyMeshPlane(body, faces, axis, planeM);
+      if (!segs.length) continue;
+      const rho = Number(body.rho) || 0.0;
+      const { loops, open } = chainSegmentsToLoops(segs, 0.75);
+
+      ctx.save();
+      if (opts && opts.isGtContour) {
+        const fg = (rho >= 0)
+          ? (dark ? 'rgba(255, 214, 61, 0.96)' : 'rgba(217, 31, 117, 0.96)')
+          : (dark ? 'rgba(46, 242, 224, 0.96)' : 'rgba(0, 143, 158, 0.96)');
+        ctx.beginPath();
+        for (const sg of segs) { ctx.moveTo(px(sg[0]), py(sg[1])); ctx.lineTo(px(sg[2]), py(sg[3])); }
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = dark ? 'rgba(0,0,0,0.80)' : 'rgba(255,255,255,0.90)';
+        ctx.lineWidth = 3.4;
+        ctx.setLineDash([]);
+        ctx.stroke();
+        ctx.strokeStyle = fg;
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 3]);
+        ctx.stroke();
+      } else {
+        const fillCol = (colormapMode === 'lithology') ? getLithologyColor(rho) : getCoolwarmColor(rho, vmax);
+        const fillAlpha = (opts && opts.fillAlpha != null) ? opts.fillAlpha : 0.88;
+        if (fillAlpha > 0 && loops.length) {
+          ctx.beginPath();
+          for (const lp of loops) {
+            ctx.moveTo(px(lp[0][0]), py(lp[0][1]));
+            for (let i = 1; i < lp.length; ++i) ctx.lineTo(px(lp[i][0]), py(lp[i][1]));
+            ctx.closePath();
+          }
+          ctx.globalAlpha = fillAlpha;
+          ctx.fillStyle = fillCol;
+          ctx.fill('evenodd');
+          ctx.globalAlpha = 1.0;
+        }
+        ctx.beginPath();
+        for (const lp of loops) {
+          ctx.moveTo(px(lp[0][0]), py(lp[0][1]));
+          for (let i = 1; i < lp.length; ++i) ctx.lineTo(px(lp[i][0]), py(lp[i][1]));
+          ctx.closePath();
+        }
+        for (const op of open) {
+          if (op.length < 2) continue;
+          ctx.moveTo(px(op[0][0]), py(op[0][1]));
+          for (let i = 1; i < op.length; ++i) ctx.lineTo(px(op[i][0]), py(op[i][1]));
+        }
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = dark ? 'rgba(241,245,249,0.88)' : 'rgba(15,23,42,0.82)';
+        ctx.lineWidth = (opts && opts.strokeWidth) || 1.6;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawVoxelSection(canvas, matrix, terrain, vmax, hCell, isDiff, cellMParam, gtOverlayMatrix, polyOpts) {
     const pal = getThemePalette();
     const ctx = canvas.getContext('2d');
     const cw = canvas.width, ch = canvas.height;
@@ -5858,15 +6027,33 @@ void main() {
 
     ctx.clearRect(0, 0, cw, ch);
 
-    // 1. Draw raw numerical voxel cells
-    const useLitho = (colormapMode === 'lithology' && !isDiff);
-    for (let iz = 0; iz < nz; ++iz) {
-      for (let ix = 0; ix < nx; ++ix) {
-        const v = matrix[iz][ix];
-        ctx.fillStyle = isDiff
-          ? getDiffVolColor(v, vmax)
-          : (useLitho ? getLithologyColor(v) : getCoolwarmColor(v, vmax));
-        ctx.fillRect(ix * cellW, iz * cellH, cellW + 0.5, cellH + 0.5);
+    const hasPolySolid = Boolean(polyOpts && polyOpts.solidOnly && !isDiff && Array.isArray(polyOpts.faces));
+    if (hasPolySolid) {
+      // Clean analytical background (no stair-stepped voxels in Polyhedra mode)
+      ctx.fillStyle = isDarkTheme() ? '#111827' : '#f8fafc';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.strokeStyle = isDarkTheme() ? 'rgba(148,163,184,0.12)' : 'rgba(100,116,139,0.14)';
+      ctx.lineWidth = 1.0;
+      for (let g = 1; g < 4; ++g) {
+        const y = (g / 4) * ch;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cw, y); ctx.stroke();
+      }
+      drawExactPolySlice(ctx, cw, ch, polyOpts.bodies, polyOpts.faces, polyOpts.domain, polyOpts.axis, polyOpts.sliceIdx, cellM, totalDepth, vmax, { fillAlpha: 0.90, strokeWidth: 1.7 });
+    } else {
+      // 1. Draw raw numerical voxel cells
+      const useLitho = (colormapMode === 'lithology' && !isDiff);
+      for (let iz = 0; iz < nz; ++iz) {
+        for (let ix = 0; ix < nx; ++ix) {
+          const v = matrix[iz][ix];
+          ctx.fillStyle = isDiff
+            ? getDiffVolColor(v, vmax)
+            : (useLitho ? getLithologyColor(v) : getCoolwarmColor(v, vmax));
+          ctx.fillRect(ix * cellW, iz * cellH, cellW + 0.5, cellH + 0.5);
+        }
+      }
+      // Optional crisp analytical polygon outline overlay in Voxel mode
+      if (polyOpts && !isDiff && Array.isArray(polyOpts.bodies) && Array.isArray(polyOpts.faces)) {
+        drawExactPolySlice(ctx, cw, ch, polyOpts.bodies, polyOpts.faces, polyOpts.domain, polyOpts.axis, polyOpts.sliceIdx, cellM, totalDepth, vmax, { fillAlpha: 0.0, strokeWidth: 1.4 });
       }
     }
 
@@ -5902,8 +6089,11 @@ void main() {
       ctx.stroke();
     }
 
-    // 2b. Optional Ground-Truth body contour overlay (dashed, sign-colored matching 3D GT cage)
-    if (gtOverlayMatrix && gtOverlayMatrix.length === nz && gtOverlayMatrix[0] && gtOverlayMatrix[0].length === nx) {
+    // 2b. Ground-Truth contour overlay: use EXACT analytical polyhedron-plane intersection when
+    // available (p-class), otherwise fall back to voxel boundary contour (v-class).
+    if (polyOpts && !isDiff && Array.isArray(polyOpts.gtContourBodies) && Array.isArray(polyOpts.faces)) {
+      drawExactPolySlice(ctx, cw, ch, polyOpts.gtContourBodies, polyOpts.faces, polyOpts.domain, polyOpts.axis, polyOpts.sliceIdx, cellM, totalDepth, vmax, { isGtContour: true });
+    } else if (gtOverlayMatrix && gtOverlayMatrix.length === nz && gtOverlayMatrix[0] && gtOverlayMatrix[0].length === nx) {
       const dark = isDarkTheme();
       const gtThresh = Math.max(0.05, 0.08 * (vmax || 1.0));
       const gtSign = (iz, ix) => {
