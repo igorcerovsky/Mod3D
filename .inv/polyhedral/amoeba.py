@@ -648,13 +648,13 @@ def amoeba_batch_smoothness(state: AmoebaState, cfg: AmoebaConfig, weights_bk: t
     w = torch.ones((b, k), device=state.z_top_raw.device, dtype=state.z_top_raw.dtype) if weights_bk is None else weights_bk
     w_sum = w.sum().clamp_min(1.0)
 
-    # 1. Angular harmonic roughness weighted by h^2
+    # 1. Angular harmonic roughness weighted by h^1.5 (prevents star-spikes while allowing blocky H=4 & rugged lobes)
     h_pen = state.radial_coeffs.new_zeros((b, k))
     for h in range(1, cfg.n_harmonics + 1):
         ch = state.radial_coeffs[:, :, :, 2 * h - 1 : 2 * h + 1]
-        h_pen = h_pen + (h * h) * (ch * ch).mean(dim=(-1, -2))
+        h_pen = h_pen + (float(h) ** 1.5) * (ch * ch).mean(dim=(-1, -2))
 
-    # 2. Slice-to-slice second-order curvature & drift smoothness
+    # 2. Slice-to-slice second-order curvature & drift smoothness (gentle enough for listric bends & stepped shoulders)
     if cfg.n_slices >= 3:
         r_d2 = state.radial_coeffs[:, :, 2:, :] - 2.0 * state.radial_coeffs[:, :, 1:-1, :] + state.radial_coeffs[:, :, :-2, :]
         r_curv = (r_d2 * r_d2).mean(dim=(-1, -2))
@@ -665,11 +665,10 @@ def amoeba_batch_smoothness(state: AmoebaState, cfg: AmoebaConfig, weights_bk: t
         c_curv = h_pen.new_zeros((b, k))
     c_d1 = state.slice_drift_xy[:, :, 1:, :] - state.slice_drift_xy[:, :, :-1, :]
     c_shear = (c_d1 * c_d1).mean(dim=(-1, -2))
-    # Encourage reasonable per-slice dz uniformity (avoid collapsed paper-thin slices)
     dz_d1 = state.dz_raw[:, :, 1:] - state.dz_raw[:, :, :-1]
     dz_var = (dz_d1 * dz_d1).mean(dim=-1)
 
-    per_body = 0.04 * h_pen + 0.20 * r_curv + 0.40 * c_curv + 0.04 * c_shear + 0.05 * dz_var
+    per_body = 0.03 * h_pen + 0.14 * r_curv + 0.28 * c_curv + 0.03 * c_shear + 0.03 * dz_var
     return (per_body * w).sum() / w_sum
 
 

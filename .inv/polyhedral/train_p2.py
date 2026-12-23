@@ -245,6 +245,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--ema-decay", type=float, default=0.995)
 
     p.add_argument("--grid-n", type=int, default=24)
+    p.add_argument("--n-slices", type=int, default=6, help="Horizontal stacked polygon sections per body")
+    p.add_argument("--n-angles", type=int, default=12, help="Angular vertices per horizontal section")
+    p.add_argument("--n-harmonics", type=int, default=3, help="Fourier radial harmonics (3=7 coeffs, 4=9 coeffs boxy/faceted)")
+    p.add_argument("--rugged-prob", type=float, default=0.75, help="Probability of rugged geological body morphologies")
     p.add_argument("--min-bodies", type=int, default=1)
     p.add_argument("--max-bodies", type=int, default=4)
     p.add_argument("--k-init", type=int, default=3, help="Primary seeds dropped at t=0 on 24x24 salience map")
@@ -296,6 +300,7 @@ def main(argv: list[str] | None = None) -> None:
     explicit_train_range = any(a == "--train-evo-range" or a.startswith("--train-evo-range=") for a in raw_argv)
     explicit_eval_max = any(a == "--eval-max-steps" or a.startswith("--eval-max-steps=") for a in raw_argv)
     explicit_stop_flag = any(a == "--no-adaptive-stop" for a in raw_argv)
+    explicit_rugged = any(a == "--rugged-prob" or a.startswith("--rugged-prob=") for a in raw_argv)
     eval_adaptive_stop = not bool(args.no_adaptive_stop)
     if explicit_evo_steps and not explicit_train_range:
         args.train_evo_range = (int(args.evo_steps), int(args.evo_steps))
@@ -309,7 +314,11 @@ def main(argv: list[str] | None = None) -> None:
     os.makedirs(args.save_dir, exist_ok=True)
 
     device = resolve_device(args.device)
-    cfg = AmoebaConfig()
+    cfg = AmoebaConfig(
+        n_slices=int(args.n_slices),
+        n_angles=int(args.n_angles),
+        n_harmonics=int(args.n_harmonics),
+    )
 
     ckpt = None
     if args.resume:
@@ -334,6 +343,11 @@ def main(argv: list[str] | None = None) -> None:
             eval_adaptive_stop = bool(ckpt["eval_adaptive_stop"])
         if "train_evo_range" in ckpt and not explicit_train_range and isinstance(ckpt["train_evo_range"], (list, tuple)):
             tr_t_min, tr_t_max = int(ckpt["train_evo_range"][0]), int(ckpt["train_evo_range"][1])
+        dk = ckpt.get("data_kwargs", {})
+        if not explicit_rugged and isinstance(dk, dict) and "rugged_prob" in dk:
+            args.rugged_prob = float(dk["rugged_prob"])
+        elif not explicit_rugged and not args.warm_restart:
+            args.rugged_prob = 0.0
 
     model = PolyhedralAmoebaNetV2(
         cfg=cfg,
@@ -359,6 +373,7 @@ def main(argv: list[str] | None = None) -> None:
     stop_lbl = "Morozov LW stop" if eval_adaptive_stop else "fixed full T"
     print(
         f"p2 PolyhedralAmoebaNetV2 | device={device} | params={n_params / 1e6:.2f}M | "
+        f"mesh={cfg.n_slices}x{cfg.n_angles} H={cfg.n_harmonics} ({cfg.n_faces} tris) | rugged={args.rugged_prob:.2f} | "
         f"grid={args.grid_n}x{args.grid_n} | nms={args.nms_radius:.0f}m | slots={args.k_init}->{args.max_slots} (spawn@{list(model.spawn_before_steps)}) | "
         f"bodies={args.min_bodies}..{args.max_bodies} | hard={args.hard_prob:.2f} clutter={args.clutter_prob:.2f} | "
         f"train_T={tr_t_min}..{tr_t_max} eval_T<={eval_t_max} ({stop_lbl}) | batch={args.batch_size}x{args.grad_accum}",
@@ -439,7 +454,7 @@ def main(argv: list[str] | None = None) -> None:
         n_samples=args.val_samples, cfg=cfg, grid_n=args.grid_n,
         min_bodies=args.min_bodies, max_bodies=args.max_bodies, max_slots=args.max_slots,
         hard_prob=args.hard_prob, clutter_prob=args.clutter_prob,
-        prior_dropout=args.prior_dropout, seed=100000 + args.seed,
+        prior_dropout=args.prior_dropout, rugged_prob=args.rugged_prob, seed=100000 + args.seed,
     )
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
     val_batches = [synthesize_p1_batch(b, cfg, device, station_chunk=args.station_chunk) for b in val_loader]
@@ -448,7 +463,7 @@ def main(argv: list[str] | None = None) -> None:
         n_samples=args.steps * args.batch_size, cfg=cfg, grid_n=args.grid_n,
         min_bodies=args.min_bodies, max_bodies=args.max_bodies, max_slots=args.max_slots,
         hard_prob=args.hard_prob, clutter_prob=args.clutter_prob,
-        prior_dropout=args.prior_dropout, seed=None,
+        prior_dropout=args.prior_dropout, rugged_prob=args.rugged_prob, seed=None,
     )
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=False,
@@ -605,6 +620,7 @@ def main(argv: list[str] | None = None) -> None:
                 "hard_prob": args.hard_prob,
                 "clutter_prob": args.clutter_prob,
                 "prior_dropout": args.prior_dropout,
+                "rugged_prob": args.rugged_prob,
                 "seed": args.seed,
             },
             "model_state": model.state_dict(),

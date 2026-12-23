@@ -668,6 +668,7 @@ def evaluate_p1_checkpoint_to_bundle(
     hard_prob = float(dk.get("hard_prob", 0.0))
     clutter_prob = float(dk.get("clutter_prob", 0.0))
     prior_dropout = float(dk.get("prior_dropout", 0.35))
+    rugged_prob = float(dk.get("rugged_prob", 0.0))
 
     is_p2 = ckpt.get("arch") == "p2"
     p2_eval_steps = int(ckpt.get("eval_max_steps", mk.get("n_evo_steps", 9)))
@@ -688,6 +689,7 @@ def evaluate_p1_checkpoint_to_bundle(
         hard_prob=hard_prob,
         clutter_prob=clutter_prob,
         prior_dropout=prior_dropout,
+        rugged_prob=rugged_prob,
         seed=seed,
     )
     loader = DataLoader(ds, batch_size=min(batch_size, n_samples), shuffle=False, num_workers=0)

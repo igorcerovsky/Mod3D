@@ -31,6 +31,7 @@ from .amoeba import (
     build_stacked_prism_faces,
     decode_amoeba_batch,
 )
+from .body_gen import sample_rugged_body_geometry
 from .terrain_gen import (
     TERRAIN_TYPE_LABELS,
     TERRAIN_TYPES,
@@ -349,8 +350,18 @@ def _pack_body_params(
     lobe3_amp: float = 0.0,
     lobe3_ang: float = 0.0,
     twist_rad: float = 0.0,
+    rng: np.random.Generator | None = None,
+    rugged_prob: float = 0.0,
+    arch: str = "mafic_intrusion",
+    rugged_geom: dict | None = None,
 ) -> dict:
-    """Encode physical polyhedron geometry into unconstrained ``AmoebaState`` coordinates."""
+    """Encode physical polyhedron geometry into unconstrained ``AmoebaState`` coordinates.
+
+    When ``rugged_geom`` is supplied (or sampled with probability ``rugged_prob`` via ``rng``),
+    uses realistic rugged geological section geometry (blocky horsts, half-grabens, listric/folded
+    dikes, laccoliths, crinkled diapirs, irregular karst caverns) projected onto ``cfg``'s exact
+    mesh resolution.
+    """
     s_n = cfg.n_slices
     n_coeff = cfg.n_radial_coeffs
     s_u = np.linspace(0.0, 1.0, s_n, dtype=np.float32)
@@ -360,16 +371,46 @@ def _pack_body_params(
     cx_c = float(np.clip(cx, m_x + 30.0, cfg.domain_x_m - m_x - 30.0))
     cy_c = float(np.clip(cy, m_y + 30.0, cfg.domain_y_m - m_y - 30.0))
 
-    # Smooth dipping centerline drift (in scale_m = 100 m units, zero-mean)
-    drift_xy = np.zeros((s_n, 2), dtype=np.float32)
-    drift_1d = (s_u - 0.5) * float(dip_scale) * 2.0
-    drift_xy[:, 0] = drift_1d * math.cos(dip_ang)
-    drift_xy[:, 1] = drift_1d * math.sin(dip_ang)
+    if len(taper) != s_n:
+        taper = np.interp(s_u, np.linspace(0.0, 1.0, len(taper)), taper).astype(np.float32)
 
-    # Compute worst-case terrain depth across the top-slice footprint (including drift & ellipticity)
+    rg = rugged_geom
+    if rg is None and rng is not None and rugged_prob > 0.0 and float(rng.random()) < rugged_prob:
+        rg = sample_rugged_body_geometry(
+            rng, cfg, arch=arch, r_base=r_base, height=height, taper_base=taper,
+            dip_scale=dip_scale, dip_ang=dip_ang, ellip_amp=ellip_amp, ellip_ang=ellip_ang,
+            lobe3_amp=lobe3_amp, lobe3_ang=lobe3_ang, twist_rad=twist_rad,
+        )
+
+    if rg is not None:
+        drift_xy = rg["slice_drift_xy"].astype(np.float32, copy=True)
+        r_top_est = float(rg["r_top_est"])
+        dz_weights = rg["dz_weights"]
+        radial_coeffs = rg["radial_coeffs"].astype(np.float32, copy=True)
+    else:
+        drift_xy = np.zeros((s_n, 2), dtype=np.float32)
+        drift_1d = (s_u - 0.5) * float(dip_scale) * 2.0
+        drift_xy[:, 0] = drift_1d * math.cos(dip_ang)
+        drift_xy[:, 1] = drift_1d * math.sin(dip_ang)
+        r_top_est = float(r_base) * float(taper[0]) * (1.0 + 0.35 * abs(float(ellip_amp)))
+        dz_weights = None
+        radial_coeffs = np.zeros((s_n, n_coeff), dtype=np.float32)
+        for s in range(s_n):
+            rs = float(np.clip(r_base * float(taper[s]), cfg.min_radius_m + 14.0, cfg.max_radius_m - 40.0))
+            r_frac = (rs - cfg.min_radius_m) / (cfg.max_radius_m - cfg.min_radius_m)
+            radial_coeffs[s, 0] = _logit(float(np.clip(r_frac, 0.025, 0.92)))
+            ang_e = ellip_ang + (float(s_u[s]) - 0.5) * twist_rad
+            if cfg.n_harmonics >= 2:
+                radial_coeffs[s, 3] = ellip_amp * math.cos(2.0 * ang_e)
+                radial_coeffs[s, 4] = ellip_amp * math.sin(2.0 * ang_e)
+            if cfg.n_harmonics >= 3:
+                ang_l = lobe3_ang + (float(s_u[s]) - 0.5) * 0.5 * twist_rad
+                radial_coeffs[s, 5] = lobe3_amp * math.cos(3.0 * ang_l)
+                radial_coeffs[s, 6] = lobe3_amp * math.sin(3.0 * ang_l)
+
+    # Compute worst-case terrain depth across the top-slice footprint (including drift & ruggedness)
     top_cx = cx_c + float(drift_xy[0, 0]) * cfg.scale_m
     top_cy = cy_c + float(drift_xy[0, 1]) * cfg.scale_m
-    r_top_est = float(r_base) * float(taper[0]) * (1.0 + 0.35 * abs(float(ellip_amp)))
     z_terr_ctr = float(_sample_terrain_bilinear_np(terrain_hw, cfg, np.array([top_cx]), np.array([top_cy]))[0]) + cfg.min_clearance_m
     z_terr_fp = _local_z_terr(terrain_hw, cfg, top_cx, top_cy, footprint_r_m=r_top_est)
     min_h = cfg.min_slice_dz_m * (s_n - 1) + 15.0
@@ -384,26 +425,14 @@ def _pack_body_params(
     z0_frac = (z_top_c - z_terr_ctr) / max(10.0, max_z_top - z_terr_ctr)
     z_top_raw = _logit(float(np.clip(z0_frac, 0.01, 0.94)))
 
-    dz_each = height_c / max(1, s_n - 1)
-    dz_frac = (dz_each - cfg.min_slice_dz_m) / max(1.0, cfg.max_slice_dz_m - cfg.min_slice_dz_m)
-    dz_raw = np.full((s_n - 1,), _logit(float(np.clip(dz_frac, 0.02, 0.96))), dtype=np.float32)
-
-    if len(taper) != s_n:
-        taper = np.interp(s_u, np.linspace(0.0, 1.0, len(taper)), taper).astype(np.float32)
-
-    radial_coeffs = np.zeros((s_n, n_coeff), dtype=np.float32)
-    for s in range(s_n):
-        rs = float(np.clip(r_base * float(taper[s]), cfg.min_radius_m + 14.0, cfg.max_radius_m - 40.0))
-        r_frac = (rs - cfg.min_radius_m) / (cfg.max_radius_m - cfg.min_radius_m)
-        radial_coeffs[s, 0] = _logit(float(np.clip(r_frac, 0.025, 0.92)))
-        ang_e = ellip_ang + (float(s_u[s]) - 0.5) * twist_rad
-        if cfg.n_harmonics >= 2:
-            radial_coeffs[s, 3] = ellip_amp * math.cos(2.0 * ang_e)
-            radial_coeffs[s, 4] = ellip_amp * math.sin(2.0 * ang_e)
-        if cfg.n_harmonics >= 3:
-            ang_l = lobe3_ang + (float(s_u[s]) - 0.5) * 0.5 * twist_rad
-            radial_coeffs[s, 5] = lobe3_amp * math.cos(3.0 * ang_l)
-            radial_coeffs[s, 6] = lobe3_amp * math.sin(3.0 * ang_l)
+    if dz_weights is not None:
+        dz_each_arr = np.clip(height_c * dz_weights, cfg.min_slice_dz_m + 3.0, cfg.max_slice_dz_m - 5.0)
+        dz_frac_arr = (dz_each_arr - cfg.min_slice_dz_m) / max(1.0, cfg.max_slice_dz_m - cfg.min_slice_dz_m)
+        dz_raw = np.array([_logit(float(np.clip(f, 0.02, 0.96))) for f in dz_frac_arr], dtype=np.float32)
+    else:
+        dz_each = height_c / max(1, s_n - 1)
+        dz_frac = (dz_each - cfg.min_slice_dz_m) / max(1.0, cfg.max_slice_dz_m - cfg.min_slice_dz_m)
+        dz_raw = np.full((s_n - 1,), _logit(float(np.clip(dz_frac, 0.02, 0.96))), dtype=np.float32)
 
     rho_c = float(np.clip(rho, cfg.rho_min + 0.01, cfg.rho_max - 0.01))
     rho_mid = 0.5 * (cfg.rho_min + cfg.rho_max)
@@ -431,6 +460,7 @@ def _pack_body_params(
         "lobe3_amp": float(lobe3_amp),
         "lobe3_ang": float(lobe3_ang),
         "taper": taper.astype(np.float32),
+        "rugged_geom": rg,
     }
     bp["_geom"] = _decode_body_slices_np(bp, cfg, terrain_hw)
     return bp
@@ -452,6 +482,7 @@ def _sample_single_body_params(
     terrain_info: dict | None = None,
     existing_bodies: list[dict] | None = None,
     overlap_margin_m: float = 26.0,
+    rugged_prob: float = 0.75,
 ) -> tuple[dict | None, str]:
     """Sample unconstrained ``AmoebaState`` parameters for one strictly non-overlapping geological polyhedron."""
     arch = archetype if archetype is not None else str(rng.choice(ARCHETYPES, p=ARCHETYPE_WEIGHTS))
@@ -565,6 +596,7 @@ def _sample_single_body_params(
         bp = _pack_body_params(
             cfg, terrain_hw, cx, cy, z_top, height, r_try, taper, rho,
             dip_scale, dip_ang, ellip_amp, ellip_ang, lobe3_amp, lobe3_ang, twist_rad,
+            rng=rng, rugged_prob=rugged_prob, arch=arch,
         )
         if existing_bodies and _overlaps_any(bp, existing_bodies, margin_m=overlap_margin_m):
             continue
@@ -582,6 +614,7 @@ def _sample_hard_scene(
     min_bodies: int,
     max_bodies: int,
     terrain_info: dict | None = None,
+    rugged_prob: float = 0.75,
 ) -> tuple[list[dict], list[str], int]:
     """Generate one ``v14``-difficulty multi-body structural geology scene."""
     bodies: list[dict] = []
@@ -602,6 +635,7 @@ def _sample_hard_scene(
         cy1 = float(rng.uniform(0.28, 0.72) * cfg.domain_y_m)
         bp1, arch1 = _sample_single_body_params(
             rng, cfg, terrain_hw, existing_xy, archetype=a1, forced_xy=(cx1, cy1), forced_r_scale=0.88,
+            rugged_prob=rugged_prob,
         )
         bodies.append(bp1)
         archs.append(arch1)
@@ -627,7 +661,7 @@ def _sample_hard_scene(
                 cand, arch2 = _sample_single_body_params(
                     rng, cfg, terrain_hw, existing_xy, archetype=a2,
                     forced_xy=(cx2, cy2), forced_z_top=z_top2, forced_rho=rho2, forced_r_scale=0.84,
-                    existing_bodies=bodies, overlap_margin_m=26.0,
+                    existing_bodies=bodies, overlap_margin_m=26.0, rugged_prob=rugged_prob,
                 )
                 if cand is not None:
                     bp2_ok = (cand, arch2)
@@ -640,6 +674,7 @@ def _sample_hard_scene(
         if max_bodies >= 3 and rng.random() < 0.40:
             bp3, arch3 = _sample_single_body_params(
                 rng, cfg, terrain_hw, existing_xy, min_sep_m=420.0, existing_bodies=bodies,
+                rugged_prob=rugged_prob,
             )
             if bp3 is not None:
                 bodies.append(bp3)
@@ -653,6 +688,7 @@ def _sample_hard_scene(
         cy0 = float(rng.uniform(0.30, 0.70) * cfg.domain_y_m)
         bp_base, arch = _sample_single_body_params(
             rng, cfg, terrain_hw, existing_xy, archetype=arch, forced_xy=(cx0, cy0), forced_r_scale=0.72,
+            rugged_prob=rugged_prob,
         )
         existing_xy.pop()
         r_max_base = float(bp_base["_geom"][2].max())
@@ -685,12 +721,14 @@ def _sample_hard_scene(
                     shift_down = (zt2 + 35.0) - z2
                     z1 += shift_down
                     z2 += shift_down
+                rg_shared = bp_base.get("rugged_geom")
                 bp1 = _pack_body_params(
                     cfg, terrain_hw, x1, y1, z1, bp_base["height"],
                     bp_base["r_base"], bp_base["taper"], rho_shared,
                     bp_base["dip_scale"], bp_base["dip_ang"],
                     bp_base["ellip_amp"], bp_base["ellip_ang"],
                     bp_base["lobe3_amp"], bp_base["lobe3_ang"],
+                    rugged_geom=rg_shared,
                 )
                 bp2 = _pack_body_params(
                     cfg, terrain_hw, x2, y2, z2,
@@ -700,6 +738,7 @@ def _sample_hard_scene(
                     bp_base["dip_scale"], bp_base["dip_ang"],
                     bp_base["ellip_amp"], bp_base["ellip_ang"],
                     bp_base["lobe3_amp"], bp_base["lobe3_ang"],
+                    rugged_geom=rg_shared,
                 )
                 if not _bodies_overlap_3d(bp1, bp2, margin_m=26.0):
                     pair_ok = (bp1, bp2)
@@ -718,6 +757,7 @@ def _sample_hard_scene(
         if max_bodies >= 3 and rng.random() < 0.35:
             bp3, arch3 = _sample_single_body_params(
                 rng, cfg, terrain_hw, existing_xy, min_sep_m=420.0, existing_bodies=bodies,
+                rugged_prob=rugged_prob,
             )
             if bp3 is not None:
                 bodies.append(bp3)
@@ -744,6 +784,7 @@ def _sample_hard_scene(
             float(rng.uniform(0.0, 0.8)), float(rng.uniform(0.0, 2.0 * math.pi)),
             float(rng.uniform(0.0, 0.55)), float(rng.uniform(0.0, math.pi)),
             float(rng.uniform(0.0, 0.20)), float(rng.uniform(0.0, 2.0 * math.pi)),
+            rng=rng, rugged_prob=rugged_prob, arch=a_sh,
         )
         bodies.append(bp_sh)
         archs.append(a_sh)
@@ -775,6 +816,7 @@ def _sample_hard_scene(
                 float(rng.uniform(0.1, 1.3)), float(rng.uniform(0.0, 2.0 * math.pi)),
                 float(rng.uniform(0.0, 0.55)), float(rng.uniform(0.0, math.pi)),
                 float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                rng=rng, rugged_prob=rugged_prob, arch=a_dp,
             )
             if not _overlaps_any(bp_dp, bodies, margin_m=26.0):
                 existing_xy.append((bp_dp["cx"], bp_dp["cy"], bp_dp["r_base"]))
@@ -783,6 +825,7 @@ def _sample_hard_scene(
         if max_bodies >= 3 and rng.random() < 0.35:
             bp3, arch3 = _sample_single_body_params(
                 rng, cfg, terrain_hw, existing_xy, min_sep_m=460.0, existing_bodies=bodies,
+                rugged_prob=rugged_prob,
             )
             if bp3 is not None:
                 bodies.append(bp3)
@@ -817,6 +860,7 @@ def _sample_hard_scene(
                 float(rng.uniform(0.0, 0.8)), float(rng.uniform(0.0, 2.0 * math.pi)),
                 float(rng.uniform(0.0, 0.40)), float(rng.uniform(0.0, math.pi)),
                 float(rng.uniform(0.0, 0.20)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                rng=rng, rugged_prob=rugged_prob, arch=arch_h,
             )
             bodies.append(bp_host)
             archs.append(arch_h)
@@ -836,6 +880,7 @@ def _sample_hard_scene(
                     z_core, h_core, r_core, taper_c, rho_core,
                     float(rng.uniform(0.0, 0.5)), float(rng.uniform(0.0, 2.0 * math.pi)),
                     float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
+                    rng=rng, rugged_prob=rugged_prob, arch=arch_c,
                 )
                 if not _overlaps_any(bp_core, bodies, margin_m=26.0):
                     bodies.append(bp_core)
@@ -852,6 +897,7 @@ def _sample_hard_scene(
                 float(rng.uniform(0.0, 0.8)), float(rng.uniform(0.0, 2.0 * math.pi)),
                 float(rng.uniform(0.0, 0.40)), float(rng.uniform(0.0, math.pi)),
                 float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
+                rng=rng, rugged_prob=rugged_prob, arch=arch_h,
             )
             bodies.append(bp_host)
             archs.append(arch_h)
@@ -876,6 +922,7 @@ def _sample_hard_scene(
                         h_core, r_core, taper_c, rho_core,
                         float(rng.uniform(0.0, 0.5)), float(rng.uniform(0.0, 2.0 * math.pi)),
                         float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
+                        rng=rng, rugged_prob=rugged_prob, arch=arch_c,
                     )
                     if not _overlaps_any(bp_core, bodies, margin_m=26.0):
                         bodies.append(bp_core)
@@ -889,6 +936,7 @@ def _sample_hard_scene(
         if max_bodies >= 3 and rng.random() < 0.35:
             bp3, arch3 = _sample_single_body_params(
                 rng, cfg, terrain_hw, existing_xy, min_sep_m=480.0, existing_bodies=bodies,
+                rugged_prob=rugged_prob,
             )
             if bp3 is not None:
                 bodies.append(bp3)
@@ -910,6 +958,7 @@ def _sample_hard_scene(
             float(rng.uniform(0.0, 0.9)), float(rng.uniform(0.0, 2.0 * math.pi)),
             float(rng.uniform(0.0, 0.35)), float(rng.uniform(0.0, math.pi)),
             float(rng.uniform(0.0, 0.22)), float(rng.uniform(0.0, 2.0 * math.pi)),
+            rng=rng, rugged_prob=rugged_prob, arch="salt_dome",
         )
         existing_xy.append((bp_salt["cx"], bp_salt["cy"], bp_salt["r_base"]))
         bodies.append(bp_salt)
@@ -928,6 +977,7 @@ def _sample_hard_scene(
             bp_cap = _pack_body_params(
                 cfg, terrain_hw, cx, cy, z_cap, h_cap, r_cap, taper_cap, rho_cap,
                 0.0, 0.0, float(rng.uniform(0.0, 0.25)), float(rng.uniform(0.0, math.pi)),
+                rng=rng, rugged_prob=0.5 * rugged_prob, arch="caprock",
             )
             if not _overlaps_any(bp_cap, bodies, margin_m=24.0):
                 bodies.append(bp_cap)
@@ -948,7 +998,7 @@ def _sample_hard_scene(
                     bp_rim, arch_rim = _sample_single_body_params(
                         rng, cfg, terrain_hw, existing_xy, archetype="sediment_basin",
                         forced_xy=(cx_r, cy_r), forced_r_scale=0.76,
-                        existing_bodies=bodies, overlap_margin_m=26.0,
+                        existing_bodies=bodies, overlap_margin_m=26.0, rugged_prob=rugged_prob,
                     )
                     if bp_rim is not None:
                         bodies.append(bp_rim)
@@ -975,14 +1025,14 @@ def _sample_hard_scene(
                     continue
                 bp, arch = _sample_single_body_params(
                     rng, cfg, terrain_hw, existing_xy, forced_xy=(bx, by), forced_r_scale=0.72,
-                    existing_bodies=bodies, overlap_margin_m=26.0,
+                    existing_bodies=bodies, overlap_margin_m=26.0, rugged_prob=rugged_prob,
                 )
                 if bp is not None:
                     bodies.append(bp)
                     archs.append(arch)
                     break
         if not bodies:
-            bp0, arch0 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy)
+            bp0, arch0 = _sample_single_body_params(rng, cfg, terrain_hw, existing_xy, rugged_prob=rugged_prob)
             if bp0 is not None:
                 bodies.append(bp0)
                 archs.append(arch0)
@@ -1031,6 +1081,7 @@ def _sample_hard_scene(
         float(rng.uniform(0.12, 0.38)) if cfg.n_harmonics >= 3 else 0.0,
         float(rng.uniform(0.0, 2.0 * math.pi)),
         float(rng.uniform(-0.4, 0.4)),
+        rng=rng, rugged_prob=rugged_prob, arch=arch_b,
     )
     existing_xy.append((bp_big["cx"], bp_big["cy"], bp_big["r_base"]))
     bodies.append(bp_big)
@@ -1039,7 +1090,7 @@ def _sample_hard_scene(
         sat_arch = str(rng.choice(["ore_body", "dike_sill", "air_cavity", "water_cavity", "coal_light"]))
         bp_sat, arch_sat = _sample_single_body_params(
             rng, cfg, terrain_hw, existing_xy, archetype=sat_arch, min_sep_m=480.0, forced_r_scale=0.82,
-            existing_bodies=bodies, overlap_margin_m=26.0,
+            existing_bodies=bodies, overlap_margin_m=26.0, rugged_prob=rugged_prob,
         )
         if bp_sat is not None:
             bodies.append(bp_sat)
@@ -1105,6 +1156,7 @@ class PolyhedralSceneDataset(Dataset):
         max_bodies: int = 4,
         max_slots: int = 5,
         hard_prob: float = 0.55,
+        rugged_prob: float = 0.0,
         clutter_prob: float = 0.75,
         clutter_rel_range: tuple[float, float] = (0.015, 0.060),
         noise_rel_range: tuple[float, float] = (0.005, 0.045),
@@ -1119,6 +1171,7 @@ class PolyhedralSceneDataset(Dataset):
         self.max_bodies = min(int(max_slots), max(self.min_bodies, int(max_bodies)))
         self.max_slots = int(max_slots)
         self.hard_prob = float(np.clip(hard_prob, 0.0, 1.0))
+        self.rugged_prob = float(np.clip(rugged_prob, 0.0, 1.0))
         self.clutter_prob = float(np.clip(clutter_prob, 0.0, 1.0))
         self.clutter_rel_range = (float(clutter_rel_range[0]), float(clutter_rel_range[1]))
         self.noise_rel_range = (float(noise_rel_range[0]), float(noise_rel_range[1]))
@@ -1158,7 +1211,7 @@ class PolyhedralSceneDataset(Dataset):
             regime_id = int(rng.choice(_HARD_REGIME_IDS, p=_HARD_REGIME_WEIGHTS))
             bodies_list, archs, scene_type_id = _sample_hard_scene(
                 rng, cfg, terrain, regime_id, self.min_bodies, self.max_bodies,
-                terrain_info=terrain_info,
+                terrain_info=terrain_info, rugged_prob=self.rugged_prob,
             )
         else:
             scene_type_id = 0
@@ -1170,6 +1223,7 @@ class PolyhedralSceneDataset(Dataset):
                 bp, arch = _sample_single_body_params(
                     rng, cfg, terrain, existing_xy, terrain_info=terrain_info,
                     existing_bodies=bodies_list, overlap_margin_m=26.0,
+                    rugged_prob=self.rugged_prob,
                 )
                 if bp is not None:
                     bodies_list.append(bp)

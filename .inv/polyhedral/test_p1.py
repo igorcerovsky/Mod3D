@@ -351,11 +351,11 @@ def test_train_cli_smoke(device: torch.device) -> None:
 
 
 def test_hard_scenes_and_nested_repulsion(device: torch.device) -> None:
-    """Verify all 7 v-type hard geological regimes, terrain/floor safety, clutter, and nested repulsion."""
-    cfg = AmoebaConfig()
+    """Verify all 7 hard geological regimes, H=4 rugged bodies, terrain/floor safety, clutter, and 3D non-overlap."""
+    cfg = AmoebaConfig(n_slices=6, n_angles=12, n_harmonics=4)
     ds = PolyhedralSceneDataset(
         n_samples=64, cfg=cfg, grid_n=24, min_bodies=1, max_bodies=4, max_slots=5,
-        hard_prob=0.85, clutter_prob=0.90, clean_prob=0.0, seed=777,
+        hard_prob=0.85, rugged_prob=0.75, clutter_prob=0.90, clean_prob=0.0, seed=777,
     )
     raw = next(iter(DataLoader(ds, batch_size=64, shuffle=False)))
     syn = synthesize_p1_batch(raw, cfg, device, station_chunk=192)
@@ -379,19 +379,36 @@ def test_hard_scenes_and_nested_repulsion(device: torch.device) -> None:
     pert_rms = float((syn["obs_gz"] - syn["clean_gz"]).pow(2).mean().sqrt().item())
     assert pert_rms > 1e-3, f"Expected non-trivial clutter/noise perturbation, got {pert_rms}"
 
-    # Volume-aware repulsion: identical-size clones strongly repel; 10x nested core-in-host is attenuated
-    ctr = torch.tensor([[[1600.0, 1600.0, 500.0], [1610.0, 1600.0, 500.0]]], device=device)
+    # Exact 3D non-overlapping invariant across all 64 generated hard rugged scenes
+    gt_ov = float(_pairwise_repulsion_loss(gt_dec, cfg, margin_m=0.0).item())
+    assert gt_ov < 1e-6, f"Generated hard scenes contain 3D body overlap: {gt_ov:.6f}"
+
+    # Exact 3D repulsion unit check: intersecting pair repels strongly; disjoint lateral/vertical pairs are 0
+    s_n, m_n = cfg.n_slices, cfg.n_angles
+    z_a = torch.linspace(200.0, 600.0, s_n, device=device)
+    z_b_ov = torch.linspace(250.0, 650.0, s_n, device=device)
+    z_b_disj = torch.linspace(680.0, 1080.0, s_n, device=device)
+    rad = torch.full((1, 2, s_n, m_n), 200.0, device=device)
     prob = torch.ones((1, 2), device=device)
-    rep_clone = float(_pairwise_repulsion_loss({"centroid": ctr, "exist_prob": prob, "volume": torch.tensor([[1e8, 1e8]], device=device)}).item())
-    rep_nested = float(_pairwise_repulsion_loss({"centroid": ctr, "exist_prob": prob, "volume": torch.tensor([[1e8, 1e7]], device=device)}).item())
-    assert rep_clone > 0.80 and rep_nested < 0.15 * rep_clone, (
-        f"Volume-aware repulsion failed: clone={rep_clone:.3f}, nested={rep_nested:.3f}"
+    xy_ov = torch.stack([
+        torch.tensor([1600.0, 1600.0], device=device).expand(s_n, 2),
+        torch.tensor([1720.0, 1600.0], device=device).expand(s_n, 2),
+    ], dim=0).unsqueeze(0)
+    xy_sep = torch.stack([
+        torch.tensor([1600.0, 1600.0], device=device).expand(s_n, 2),
+        torch.tensor([2100.0, 1600.0], device=device).expand(s_n, 2),
+    ], dim=0).unsqueeze(0)
+    rep_ov = float(_pairwise_repulsion_loss({"xy": xy_ov, "z_all": torch.stack([z_a, z_b_ov])[None], "radii": rad, "exist_prob": prob}, cfg, margin_m=15.0).item())
+    rep_sep = float(_pairwise_repulsion_loss({"xy": xy_sep, "z_all": torch.stack([z_a, z_b_ov])[None], "radii": rad, "exist_prob": prob}, cfg, margin_m=15.0).item())
+    rep_stack = float(_pairwise_repulsion_loss({"xy": xy_ov, "z_all": torch.stack([z_a, z_b_disj])[None], "radii": rad, "exist_prob": prob}, cfg, margin_m=15.0).item())
+    assert rep_ov > 0.50 and rep_sep < 1e-6 and rep_stack < 1e-6, (
+        f"3D repulsion check failed: ov={rep_ov:.3f}, sep={rep_sep:.3f}, stack={rep_stack:.3f}"
     )
     n_active = int((gt_mask > 0.5).sum().item())
     print(
         f"[Test 2b] 64 v-type hard scenes ({n_active} polyhedra, regimes={len(st_ids)}/{len(SCENE_TYPE_LABELS)}) | "
         f"min_clr={float(clearance.min().item()):.1f}m | max_z={float(max_z.max().item()):.1f}m | "
-        f"rep_clone={rep_clone:.3f} vs rep_nested={rep_nested:.3f} OK"
+        f"gt_ov={gt_ov:.4f} | rep_ov={rep_ov:.3f} rep_sep={rep_sep:.3f} rep_stack={rep_stack:.3f} OK"
     )
 
 
