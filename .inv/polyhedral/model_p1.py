@@ -1010,7 +1010,7 @@ def polish_amoeba_state(
         rel_l1 = diff.abs().mean(dim=1) / rms
         l_data = (rel_l2 + 0.25 * rel_l1).mean()
         l_sm = amoeba_batch_smoothness(st, cfg, weights_bk=active_w)
-        l_ov = amoeba_pairwise_overlap_loss(dec, cos_a, sin_a, margin_m=15.0)
+        l_ov = amoeba_pairwise_overlap_loss(dec, cos_a, sin_a, margin_m=10.0)
         l_tshift = (dec["terrain_shift"] * active_w).mean() * 0.002
 
         loss = l_data + lambda_smooth * l_sm + lambda_overlap * l_ov + l_tshift

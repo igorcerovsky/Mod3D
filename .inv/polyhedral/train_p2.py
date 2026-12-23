@@ -272,6 +272,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-binary", type=float, default=0.5)
     p.add_argument("--binary-ramp", type=float, nargs=2, default=(0.4, 0.8), metavar=("START", "END"))
     p.add_argument("--lambda-res-sal", type=float, default=1.0)
+    p.add_argument("--lambda-rho", type=float, default=1.50)
+    p.add_argument("--lambda-repulse", type=float, default=0.70)
+    p.add_argument("--overlap-margin", type=float, default=8.0)
 
     p.add_argument("--save-dir", type=str, default="./checkpoints_p2_hard")
     p.add_argument("--vol3d-stride", type=int, default=10)
@@ -344,7 +347,13 @@ def main(argv: list[str] | None = None) -> None:
     ).to(device)
     ema_model = deepcopy(model).to(device)
     ema_model.eval()
-    criterion = PolyhedralAmoebaLossV2(cfg=cfg, lambda_res_sal=args.lambda_res_sal).to(device)
+    criterion = PolyhedralAmoebaLossV2(
+        cfg=cfg,
+        lambda_rho=args.lambda_rho,
+        lambda_repulse=args.lambda_repulse,
+        overlap_margin_m=args.overlap_margin,
+        lambda_res_sal=args.lambda_res_sal,
+    ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     stop_lbl = "Morozov LW stop" if eval_adaptive_stop else "fixed full T"

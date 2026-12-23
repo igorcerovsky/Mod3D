@@ -96,16 +96,20 @@ class PolyhedralAmoebaLossV2(nn.Module):
         cfg: AmoebaConfig,
         lambda_data: float = 2.0,
         lambda_geom: float = 1.5,
-        lambda_rho: float = 1.0,
+        lambda_rho: float = 1.50,
         lambda_exist: float = 1.0,
         lambda_smooth: float = 0.08,
-        lambda_repulse: float = 1.50,
+        lambda_repulse: float = 0.70,
+        overlap_margin_m: float = 8.0,
         lambda_prior: float = 0.50,
         lambda_salience: float = 1.20,
         lambda_res_sal: float = 1.00,
         lambda_binary: float = 0.0,
         lambda_mono: float = 0.65,
         unmatched_exist_weight: float = 0.5,
+        step_decay: float = 0.82,
+        seed_step_min_w: float = 0.08,
+        spawn_step_min_w: float = 0.06,
     ):
         super().__init__()
         self.cfg = cfg
@@ -115,12 +119,16 @@ class PolyhedralAmoebaLossV2(nn.Module):
         self.lambda_exist = float(lambda_exist)
         self.lambda_smooth = float(lambda_smooth)
         self.lambda_repulse = float(lambda_repulse)
+        self.overlap_margin_m = float(overlap_margin_m)
         self.lambda_prior = float(lambda_prior)
         self.lambda_salience = float(lambda_salience)
         self.lambda_res_sal = float(lambda_res_sal)
         self.lambda_binary = float(lambda_binary)
         self.lambda_mono = float(lambda_mono)
         self.unmatched_exist_weight = float(unmatched_exist_weight)
+        self.step_decay = float(step_decay)
+        self.seed_step_min_w = float(seed_step_min_w)
+        self.spawn_step_min_w = float(spawn_step_min_w)
 
     def _step_loss(
         self,
@@ -189,7 +197,7 @@ class PolyhedralAmoebaLossV2(nn.Module):
         t_shift = pred_dec.get("terrain_shift")
         l_tshift = (t_shift * matched_mask.clamp_min(0.15)).mean() * 0.025 if t_shift is not None else gz_pred.new_zeros(())
         l_smooth = amoeba_batch_smoothness(state, cfg, weights_bk=matched_mask.clamp_min(0.15)) + l_tshift
-        l_rep = _pairwise_repulsion_loss(pred_dec)
+        l_rep = _pairwise_repulsion_loss(pred_dec, cfg=cfg, margin_m=self.overlap_margin_m)
         l_prior = _prior_bounds_loss(pred_dec, prior_vec)
         p_ex = pred_dec["exist_prob"]
         l_bin = (p_ex * (1.0 - p_ex)).mean() if is_final_step else gz_pred.new_zeros(())
@@ -238,9 +246,21 @@ class PolyhedralAmoebaLossV2(nn.Module):
         n_steps = len(trajectory)
         matches = hungarian_match_amoebas(trajectory[-1]["decoded"], gt_dec, gt_mask, self.cfg)
 
-        raw_w = [0.60 ** (n_steps - 1 - t) for t in range(n_steps)]
+        # Horizon-invariant step weighting: slow geometric decay + explicit supervision floors on
+        # t=0 (SeedInitHeadV2) and post-spawn steps (ResidualSpawnHead) so long horizons T=7..11
+        # never starve early anchors or spawned slots.
+        raw_w = [self.step_decay ** (n_steps - 1 - t) for t in range(n_steps)]
         w_sum = sum(raw_w)
         step_weights = [w / w_sum for w in raw_w]
+        if n_steps >= 2:
+            step_weights[0] = max(step_weights[0], self.seed_step_min_w)
+            if spawn_events:
+                for ev in spawn_events:
+                    t_sp = int(ev.get("before_step", -1))
+                    if 0 < t_sp < n_steps:
+                        step_weights[t_sp] = max(step_weights[t_sp], self.spawn_step_min_w)
+            sw_norm = sum(step_weights)
+            step_weights = [w / sw_norm for w in step_weights]
 
         total_loss = clean_gz.new_zeros(())
         step_misfits: list[float] = []
